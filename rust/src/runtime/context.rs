@@ -6,6 +6,11 @@ use crate::runtime::obj;
 use crate::runtime::obj::Obj;
 use crate::runtime::scope::Scope;
 use crate::source::Source;
+/// A transient marker on the shared call stack. It records the call site's
+/// source and span; `name` is filled lazily by the error path so successful
+/// calls do not allocate it. Distinct from [`TraceEntry`] (a persistent trace
+/// record), `function::CallFrame` (interpreter call bookkeeping) and
+/// `vm::TryEntry` (an exception-handler record), which merely share the word.
 pub struct Frame {
     pub name: String,
     pub source: Rc<Source>,

@@ -177,6 +177,9 @@ pub fn bind_self(fn_obj: &Obj, receiver: &Obj) {
         d.super_ = receiver.borrow().super_.clone();
     }
 }
+/// Interpreter bookkeeping for one Un call: the callee context/scope plus the
+/// closure and pre-call depth needed to restore state in `end_call`. This is
+/// neither a trace frame (`context::Frame`) nor an argument container (`Args`).
 pub struct CallFrame {
     pub ctx: Context,
     pub scope: Scope,

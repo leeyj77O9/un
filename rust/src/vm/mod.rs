@@ -55,6 +55,9 @@ pub enum Outcome {
     Error(LangError),
 }
 
+/// One `try` region on the VM's handler stack. `acc_depth` snapshots the
+/// argument-stack depth so handler entry can truncate it (TD-12). Despite the
+/// name it is not a call frame — see `context::Frame` and `function::CallFrame`.
 #[derive(Debug, Clone, Copy)]
 pub struct TryEntry {
     pub kind: ExcKind,
@@ -65,11 +68,6 @@ pub struct TryEntry {
     pub var_slot: Option<usize>,
 }
 
-struct ArgFrame {
-    values: Vec<Obj>,
-    names: Vec<String>,
-}
-
 pub struct VM {
     pub ctx: Context,
     pub ip: usize,
@@ -77,7 +75,7 @@ pub struct VM {
     proto_idx: usize,
     plan: Rc<Plan>,
     regs: Vec<Obj>,
-    args: Vec<ArgFrame>,
+    args: Vec<Args>,
     tries: Vec<TryEntry>,
     slot_scope: Option<scope::Scope>,
     pending: Option<LangError>,
@@ -891,7 +889,7 @@ impl VM {
 
             Op::ArgBegin => {
                 let n = ins.d as usize;
-                self.args.push(ArgFrame {
+                self.args.push(Args {
                     values: Vec::with_capacity(n),
                     names: Vec::with_capacity(n),
                 });
@@ -961,10 +959,7 @@ impl VM {
             }
 
             Op::Call => {
-                let frame = self.args.pop().unwrap_or(ArgFrame {
-                    values: Vec::new(),
-                    names: Vec::new(),
-                });
+                let frame = self.args.pop().unwrap_or_else(|| Args::positional(Vec::new()));
                 let callable = self.regs[ins.a as usize].clone();
                 let values = frame.values;
                 let names = frame.names;
