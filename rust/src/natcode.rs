@@ -503,6 +503,128 @@ fn tir_has_parallel_ops(tir: &TirProgram) -> bool {
     })
 }
 
+/// Indices of `go`-synthesized task thunks under `un build --parallel`.
+///
+/// They share the `__lambda_N` name shape with ordinary lambdas so traceback
+/// frames match the VM, but they must stay in the direct-call `propagate` set:
+/// NRT invokes them as tasks and needs the trailing i64 error flag to park a
+/// failed task's error for `unrt_wait` instead of dumping it on the worker.
+fn tir_parallel_task_indices(tir: &TirProgram) -> HashSet<usize> {
+    fn expr_collect(e: &TirExpr, out: &mut HashSet<usize>) {
+        match e {
+            TirExpr::MakeClosure { func_index, parallel: true, .. } => {
+                out.insert(*func_index as usize);
+            }
+            TirExpr::MakeClosure { .. } => {}
+            TirExpr::Await { operand, .. } => expr_collect(operand, out),
+            TirExpr::Promote(a) | TirExpr::BoxObj(a) | TirExpr::Un(_, a) | TirExpr::CastInt(a)
+            | TirExpr::CastFloat(a) | TirExpr::Len(a) | TirExpr::ListPop(a)
+            | TirExpr::ListPopAt(a, _) | TirExpr::ListContains(a, _) | TirExpr::ListIndexOf(a, _)
+            | TirExpr::ListRemove(a, _) | TirExpr::DictKeys(a) | TirExpr::DictValues(a)
+            | TirExpr::ListGet(a, _) | TirExpr::DictGet(a, _) | TirExpr::MemberGet { receiver: a, .. }
+            | TirExpr::CallObj { callee: a, .. } | TirExpr::Located { inner: a, .. } => {
+                expr_collect(a, out)
+            }
+            TirExpr::Select { cond, then_expr, else_expr } => {
+                expr_collect(cond, out);
+                expr_collect(then_expr, out);
+                expr_collect(else_expr, out);
+            }
+            TirExpr::Bin(_, a, b) | TirExpr::Cmp(_, a, b)
+            | TirExpr::ListRepeat { value: a, len: b, .. } => {
+                expr_collect(a, out);
+                expr_collect(b, out);
+            }
+            TirExpr::List(elems) | TirExpr::Call(_, elems) | TirExpr::Math(_, elems)
+            | TirExpr::NativeCallExpr { args: elems, .. } | TirExpr::ClassNew { args: elems, .. }
+            | TirExpr::MethodCall { args: elems, .. } => {
+                for e in elems { expr_collect(e, out); }
+            }
+            TirExpr::Dict(entries) => {
+                for (k, v) in entries { expr_collect(k, out); expr_collect(v, out); }
+            }
+            TirExpr::Slice { list, start, end, step } => {
+                expr_collect(list, out);
+                if let Some(e) = start { expr_collect(e, out); }
+                if let Some(e) = end { expr_collect(e, out); }
+                if let Some(e) = step { expr_collect(e, out); }
+            }
+            TirExpr::Int(_) | TirExpr::Float(_) | TirExpr::Bool(_) | TirExpr::Str(_)
+            | TirExpr::Local(_) | TirExpr::GlobalGet(_) | TirExpr::NoneValue
+            | TirExpr::EmptyCollection { .. } => {}
+        }
+    }
+    fn stmt_collect(s: &TirStmt, out: &mut HashSet<usize>) {
+        match s {
+            TirStmt::Let(_, e) | TirStmt::Set(_, e) | TirStmt::ExprStmt(e)
+            | TirStmt::Throw(e) | TirStmt::GlobalSet(_, e) | TirStmt::Return(Some(e)) => {
+                expr_collect(e, out)
+            }
+            TirStmt::If { cond, then_body, else_body } => {
+                expr_collect(cond, out);
+                for s in then_body { stmt_collect(s, out); }
+                for s in else_body { stmt_collect(s, out); }
+            }
+            TirStmt::While { cond, body } | TirStmt::ForEach { collection: cond, body, .. } => {
+                expr_collect(cond, out);
+                for s in body { stmt_collect(s, out); }
+            }
+            TirStmt::ForRange { start, end, step, body, .. } => {
+                expr_collect(start, out);
+                expr_collect(end, out);
+                expr_collect(step, out);
+                for s in body { stmt_collect(s, out); }
+            }
+            TirStmt::ListSet { list, index, value } | TirStmt::DictSet { dict: list, key: index, value } => {
+                expr_collect(list, out);
+                expr_collect(index, out);
+                expr_collect(value, out);
+            }
+            TirStmt::MemberSet { receiver, value, .. } => {
+                expr_collect(receiver, out);
+                expr_collect(value, out);
+            }
+            TirStmt::ListAdd { receiver, arg } | TirStmt::ListInsert { receiver, arg, .. } => {
+                expr_collect(receiver, out);
+                expr_collect(arg, out);
+            }
+            TirStmt::ListReverse { receiver } | TirStmt::ListSort { receiver }
+            | TirStmt::ListClear { receiver } | TirStmt::DictClear { receiver } => {
+                expr_collect(receiver, out)
+            }
+            TirStmt::Try { body, catch_body, finally_body, .. } => {
+                for s in body { stmt_collect(s, out); }
+                for s in catch_body { stmt_collect(s, out); }
+                if let Some(b) = finally_body { for s in b { stmt_collect(s, out); } }
+            }
+            TirStmt::Match { scrutinee, arms, result, .. } => {
+                let _ = (scrutinee, result);
+                for arm in arms {
+                    if let Some(g) = &arm.guard { expr_collect(g, out); }
+                    for s in &arm.body { stmt_collect(s, out); }
+                }
+            }
+            TirStmt::SetSlice { list, value, start, end, step } => {
+                expr_collect(list, out);
+                expr_collect(value, out);
+                if let Some(e) = start { expr_collect(e, out); }
+                if let Some(e) = end { expr_collect(e, out); }
+                if let Some(e) = step { expr_collect(e, out); }
+            }
+            TirStmt::NativeCall { args, .. } => {
+                for a in args { expr_collect(a, out); }
+            }
+            TirStmt::Return(None) | TirStmt::Break | TirStmt::Skip => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for f in &tir.functions {
+        for s in &f.body { stmt_collect(s, &mut out); }
+        for d in f.defaults.iter().flatten() { expr_collect(d, &mut out); }
+    }
+    out
+}
+
 pub fn obj_compile(
     _program_id: u64,
     tir: &TirProgram,
@@ -544,10 +666,16 @@ pub fn obj_compile(
         .iter()
         .flat_map(|m| m.keys().map(String::as_str))
         .collect();
+    let parallel_tasks = if parallel {
+        tir_parallel_task_indices(tir)
+    } else {
+        HashSet::new()
+    };
     let propagate: HashSet<usize> = (0..tir.functions.len())
         .filter(|&i| {
             i != entry_index
-                && !tir.functions[i].name.starts_with("__lambda_")
+                && (parallel_tasks.contains(&i)
+                    || !tir.functions[i].name.starts_with("__lambda_"))
                 && !method_names.contains(tir.functions[i].name.as_str())
         })
         .collect();
@@ -3620,6 +3748,12 @@ fn emit_expr<M: Module>(
                 // handle produced by `unrt_go` (not an NRT closure object), and
                 // the scheduler does the waiting on worker threads.
                 let (handle, _) = emit_expr(operand, emitter, builder, module, f);
+                // TD-55: keep the wait-site frame. `unrt_wait` captures the
+                // waiter's frames at call time (`install_merged`), so this
+                // `main` frame is what puts `<module> -> main` in front of the
+                // worker frames on the error path. It is popped only on the
+                // success path; popping before the error branch would discard
+                // the innermost worker frame (`boom`).
                 if emitter.mode == NativeMode::Obj && emitter.needs_frame {
                     if let Some(push) = emitter.nrt_push_frame {
                         let gv = embed_str_bytes(emitter, module, builder, f.name.as_bytes());
@@ -3644,11 +3778,6 @@ fn emit_expr<M: Module>(
                 let wait_ref = module.declare_func_in_func(wait_id, builder.func);
                 let wait_call = builder.ins().call(wait_ref, &[handle, value_ptr, tag_ptr]);
                 let status = builder.inst_results(wait_call)[0];
-                // The frame pushed above is popped on the success path. On the
-                // failure path `unrt_wait` has installed the worker's trace
-                // frames; popping here would discard one of them before
-                // `dump_uncaught` snapshots them.
-
                 let result_ty = match *ret {
                     TirTy::Float => types::F64,
                     TirTy::Bool => types::I8,
@@ -3690,15 +3819,66 @@ fn emit_expr<M: Module>(
                 builder.seal_block(synth_blk);
                 builder.switch_to_block(gate_blk);
                 let err_obj = builder.block_params(gate_blk)[0];
-                emit_error_gate(emitter, builder, module, err_obj);
-                // The gate normally transfers control; if it falls through,
-                // produce a neutral value so the block is well formed.
+                // TD-55: inline the gate instead of calling `emit_error_gate`.
+                // `unrt_wait` already restored the worker's error site and
+                // trace frames; `emit_set_error_site` here would overwrite the
+                // throw location with the `wait` location. Panics keep the
+                // same priority handling as `emit_error_gate` (write error,
+                // then drain defers; no catch handler).
+                if let Some(id) = emitter.unrt_obj_is_panic {
+                    let r = module.declare_func_in_func(id, builder.func);
+                    let res = builder.ins().call(r, &[err_obj]);
+                    let raw_flag = builder.inst_results(res)[0];
+                    let flag = builder.ins().ireduce(types::I8, raw_flag);
+                    let panic_blk = builder.create_block();
+                    let cont_blk = builder.create_block();
+                    builder.ins().brif(flag, panic_blk, &[], cont_blk, &[]);
+                    builder.seal_block(panic_blk);
+                    builder.switch_to_block(panic_blk);
+                    if let Some(w) = emitter.unrt_write_error {
+                        let wref = module.declare_func_in_func(w, builder.func);
+                        let _ = builder.ins().call(wref, &[err_obj]);
+                    }
+                    builder.ins().jump(emitter.defer_drain_blk, &[]);
+                    builder.seal_block(cont_blk);
+                    builder.switch_to_block(cont_blk);
+                }
+                // Regular catchable error: park the object returned by
+                // `unrt_wait` without touching the restored error site. Keep
+                // `emit_error_gate`'s branch shape (err / ok blocks) so the
+                // dispatch terminator and the neutral fall-through value live
+                // in separate blocks.
+                let err_blk = builder.create_block();
+                let ok_blk = builder.create_block();
+                if let Some(id) = emitter.unrt_obj_is_err {
+                    let r = module.declare_func_in_func(id, builder.func);
+                    let res = builder.ins().call(r, &[err_obj]);
+                    let raw = builder.inst_results(res)[0];
+                    let flag = builder.ins().ireduce(types::I8, raw);
+                    builder.ins().brif(flag, err_blk, &[], ok_blk, &[]);
+                } else {
+                    builder.ins().jump(err_blk, &[]);
+                }
+                builder.seal_block(ok_blk);
+                builder.switch_to_block(err_blk);
+                let wid = emitter.unrt_write_error.expect("unrt import required");
+                let wref = module.declare_func_in_func(wid, builder.func);
+                let _ = builder.ins().call(wref, &[err_obj]);
+                emit_error_dispatch(emitter, builder, module);
+                builder.seal_block(err_blk);
+                builder.switch_to_block(ok_blk);
+                // The dispatch normally transfers control; this neutral value
+                // only keeps the fall-through block well formed.
                 let zero = builder.ins().iconst(types::I64, 0);
                 let zero_val = raw_value_for_ty(zero, *ret, builder);
                 builder.ins().jump(done_blk, &[zero_val.into()]);
+                builder.seal_block(ok_blk);
                 builder.seal_block(wait_err_blk);
 
                 builder.switch_to_block(wait_ok_blk);
+                // Balance the wait-site frame pushed above. The error path
+                // deliberately leaves it in place: `install_merged` has already
+                // appended the worker frames behind it.
                 if emitter.mode == NativeMode::Obj && emitter.needs_frame {
                     if let Some(pop) = emitter.nrt_pop_frame {
                         let pop_ref = module.declare_func_in_func(pop, builder.func);

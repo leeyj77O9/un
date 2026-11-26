@@ -2973,9 +2973,10 @@ struct LowerCtx<'a> {
     tir_index: &'a HashMap<usize, usize>,
     /// Call node start -> mangled callee name for generic instantiations.
     call_names: &'a HashMap<usize, String>,
-    /// Opt-in `un build --parallel`. When true, `go` synthesizes an `__task_N`
-    /// thunk and `MakeClosure`/`Await` carry `parallel: true`; otherwise the
-    /// original deferred cooperative thunk is produced byte-for-byte.
+    /// Opt-in `un build --parallel`. When true, `go` synthesizes a `__lambda_N`
+    /// thunk (same name shape as the default path so tracebacks match) and
+    /// `MakeClosure`/`Await` carry `parallel: true`; otherwise the original
+    /// deferred cooperative thunk is produced byte-for-byte.
     parallel: bool,
     /// Name of the function currently being lowered; dependency markers resolve through it.
     current_instance: String,
@@ -2991,7 +2992,7 @@ struct LowerCtx<'a> {
     /// Local slot -> (synthesized lambda function index, captured local slots).
     lambda_vars: HashMap<u16, (u32, Vec<u16>)>,
     /// Synthesized `go` thunk index -> (result type, parallel). The deferred
-    /// thunk returns a boxed handle typed `Obj`; the parallel `__task_N`
+    /// thunk returns a boxed handle typed `Obj`; the parallel `__lambda_N`
     /// returns the operand's natural type. Lets `wait` recover both facts.
     future_rets: HashMap<u32, (TirTy, bool)>,
     /// Local slot holding a future -> (thunk index, result type, parallel). Typeck gives
@@ -3844,9 +3845,10 @@ fn synthesize_go(node: &Node, ctx: &mut LowerCtx<'_>) -> Result<(TirExpr, CoreTy
 /// Opt-in counterpart of [`synthesize_go`] for `un build --parallel`.
 ///
 /// There is no memo cell: `unrt_go` submits the task immediately, so a
-/// `__task_N` thunk just runs the operand once with its captured locals and
+/// `__lambda_N` thunk just runs the operand once with its captured locals and
 /// returns the natural value. `unrt_wait` memoizes the result (RFC §3.2), so
-/// repeated `wait` still yields the same value without re-execution.
+/// repeated `wait` still yields the same value without re-execution. The name
+/// matches the default thunk so a parallel traceback has identical frames.
 fn synthesize_go_parallel(node: &Node, ctx: &mut LowerCtx<'_>) -> Result<(TirExpr, CoreTy), String> {
     let operand = node
         .children
@@ -3895,7 +3897,7 @@ fn synthesize_go_parallel(node: &Node, ctx: &mut LowerCtx<'_>) -> Result<(TirExp
     let params = capture_tys.clone();
     let kinds: Vec<u8> = params.iter().copied().map(abi_kind).collect();
     let defaults = vec![None; params.len()];
-    let symbol = format!("__task_{func_index}");
+    let symbol = format!("__lambda_{func_index}");
 
     // Reserve the slot before lowering the operand (nested go/lambda append
     // further synthesized functions), exactly like `synthesize_lambda`.
@@ -8539,13 +8541,12 @@ mod parallel_lower_tests {
         }
         assert!(ty == CoreTy::Lambda(0));
         let thunk = &fx.lambdas[0];
-        assert!(thunk.name.starts_with("__lambda_"), "deferred thunk name changed");
-        assert!(!thunk.name.starts_with("__task_"));
+        assert_eq!(thunk.name, "__lambda_0", "deferred thunk name changed");
         assert_eq!(thunk.params.len(), 2, "flag/value cells must stay leading params");
         assert!(thunk.body.iter().any(|s| matches!(s, TirStmt::If { .. })), "memo guard lost");
     }
 
-    /// Opt-in smoke test: no memo cells, `__task_N`, natural return type and
+    /// Opt-in smoke test: no memo cells, `__lambda_N`, natural return type and
     /// `parallel: true` recorded end-to-end (go -> future_rets -> wait).
     #[test]
     fn parallel_go_lowers_task_without_memo_cells() {
@@ -8562,7 +8563,7 @@ mod parallel_lower_tests {
         }
         assert!(ty == CoreTy::Lambda(0));
         let task = &fx.lambdas[0];
-        assert_eq!(task.name, "__task_0");
+        assert_eq!(task.name, "__lambda_0");
         assert!(task.params.is_empty());
         assert_eq!(task.ret, Some(TirTy::Int));
         assert_eq!(task.body.len(), 1, "task body is just the operand");
