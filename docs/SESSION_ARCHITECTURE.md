@@ -6,7 +6,7 @@
 > 스크립트 본문을 직접 조사한 근거에 기반한다. 문서의 주장과 코드가 다르면 차이를 명시했다.
 >
 > **(2026-11-27 각주 — historical 스냅샷 보존)** 아래 파일 수·테스트 수·스텝 수 등은 2026-11-23 분석 시점 값이다.
-> 현재 게이트 기준은 `cargo test` **430 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
+> 현재 게이트 기준은 `cargo test` **435 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
 > `compile-check` **42/0**, `exe-diff` **78/0**, `differential` **102/0** (`docs/project/REFACTOR_SUMMARY.md`).
 > CI 스텝 수는 고정하지 않고 `.github/workflows/build.yml`을 기준으로 한다(P08 `488bf0b`가 opt-in 게이트 스텝 추가).
 

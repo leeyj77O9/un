@@ -10,7 +10,7 @@
 | 게이트 | 기준 |
 |---|---|
 | `cargo build --release` | 오류 0, 경고 0 |
-| `cargo test --release --workspace` | **430 passed** (crate별: nrt 92 + nrt scheduler_spike 5 + lib 301 + un bin 24 + playground 8) |
+| `cargo test --release --workspace` | **435 passed** (crate별: nrt 97 + nrt scheduler_spike 5 + lib 301 + un bin 24 + playground 8) |
 | `scripts/test.ps1` | Positive **51 files / 1638 passed / 0 failed / 0 crashed**, Negative 51 matched, Known 0 |
 | JIT differential | **102 files / 0 differences** |
 | `.unbc` round-trip | Positive **51/51**, Negative **42 identical** (9 compile-rejected skip) |

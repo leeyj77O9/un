@@ -72,12 +72,12 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
   exe contains no VM; `--embed` is the escape hatch for dynamic cases);
   `dict[int,int]`, `un lsp`, and the 6-lane benchmark suite.
 
-## Current baseline (verified 2026-11-27, after P06/P07 opt-in parallel)
+## Current baseline (verified 2026-11-27, after P06/P07/P08 and TD-20/21/54/55/56)
 
 | Gate | Result |
 | --- | --- |
 | `cargo build --release` | 0 errors, **0 warnings** |
-| `cargo test --release --workspace` | **430 passed / 0 failed** (nrt 92 + nrt scheduler_spike 5 + lib 301 + un bin 24 + playground 8; includes P05/P02B/P03/P04/P06/P07 unit tests) |
+| `cargo test --release --workspace` | **435 passed / 0 failed** (nrt 97 + nrt scheduler_spike 5 + lib 301 + un bin 24 + playground 8; includes P05/P02B/P03/P04/P06/P07 unit tests + 5 NRT tests from TD-54/55/56) |
 | `scripts/test.ps1` | Positive **51 files / 1638 passed** / 0 failed / 0 crashed; Negative **51 matched / 0 divergences**; Known **0**; exit **0** |
 | `scripts/differential.ps1` | **102 files, 0 differences** (JIT on vs off, byte-identical) |
 | `scripts/unbc-roundtrip.ps1 -IncludeNegative` | Positive **51/51**; Negative compilable **42/42** identical (+ 9 compile-rejected skip) |

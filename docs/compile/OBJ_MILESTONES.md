@@ -70,7 +70,7 @@ plain `un build`도 임의의 annotated 클래스를 지원한다(클래스는 T
 
 2026-11-27 기준 재측정: compile-check 42 passed / 0 failed
 (`test/compile/*.un` 19 + untyped 1 + `test/compile/errors/*.un` 22),
-exe-diff 78 passed / 0 failed, `cargo test --release --workspace` 430 passed.
+exe-diff 78 passed / 0 failed, `cargo test --release --workspace` 435 passed.
 
 `scripts\exe-diff.ps1`은 **exe 검증**을 담당한다 — `test/compile/*.un`을 `un build --embed`로
 링크한 exe와, `test/compile/build/*.un`(plain native 빌드 가능 프로그램만 두는 디렉터리)을

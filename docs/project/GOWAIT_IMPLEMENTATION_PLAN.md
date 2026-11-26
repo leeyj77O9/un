@@ -128,9 +128,11 @@ P00 → P01 ─┬─→ P02 ─┬─→ P04 ─→ P06 ─→ P07 ─→ P08 �
 | `scripts/unbc-roundtrip.ps1 -IncludeNegative` | Positive 51/51 + Negative 42 identical(9 skip) | 변경 없음. opcode 0x63/0x64 유지(I3) 확인 | QA-09(무변경) |
 | `scripts/edge-fuzz.ps1` | 5레인 크로스 언어 `RESULT|` 비교 | **기본 5레인 무변경.** 병렬 레인은 새 게이트의 별도 케이스로만 추가 | QA-09(무변경) |
 | strict canary (`UV_JIT=2`) | 3스텝, 신규 task wrapper가 fallback stub 되면 exit 2 | 변경 없음. 새 wrapper가 JIT 대상 밖임을 확인하는 수준(무영향 확인만) | QA-09(무변경) |
-| `cargo test --release --workspace` | **430 passed (2026-11-27 실측)**; 과거 표기 352(AGENTS.md 당시)/314(RFC 당시)는 작성 시점 스냅샷 | 변경 없음, 새 경고 0 유지 | 각 소유 세션 |
+| `cargo test --release --workspace` | **435 passed (2026-11-27 실측)**; 과거 표기 352(AGENTS.md 당시)/314(RFC 당시)는 작성 시점 스냅샷 | 변경 없음, 새 경고 0 유지 | 각 소유 세션 |
 | **`scripts/gowait-parallel.ps1` (신규)** | 없음 | opt-in 전용: `un build --parallel` 산출 exe를 `test/parallel/manifest.txt`에 따라 실행 | QA-09 |
 | `.github/workflows/build.yml` | **스텝 수는 고정하지 않고 파일 자체를 기준으로 함** | `.github/workflows/build.yml`의 `Test (go/wait opt-in parallel gate)` 스텝 추가 완료(`488bf0b`); 기존 스텝 하나도 약화·삭제 금지 | TOOL-08 + ARC-00 |
+
+> **소유권 해석 (W-2026-11-27-002)**: `OPENCODE_SESSION_SYSTEM.md` §3.1에 따라 `.github/workflows/**`의 **파일 소유권은 ARC-00**이다. P08의 "QA-09 주 + TOOL-08(CI 스텝)"은 게이트 설계·작성·검증 역할 분담을 뜻하며, 워크플로 파일 자체의 변경·통합은 ARC-00 승인 하에 수행한다. 두 문서가 상충하는 것으로 읽히지 않도록 이 각주가 기준이다.
 
 > 기준 수치의 71/0 ↔ 78/0, 314/352 ↔ 430 불일치는 문서 간 시점 차이다. OPENCODE_SESSION_SYSTEM §8.3 지시에 따라
 > **실제 게이트 실행 전 스크립트와 최신 AGENTS.md에서 다시 읽어 확정**한다. 위 표의 "현재" 열만 2026-11-27 실측값으로 갱신했고, 과거 수치는 각주로 보존했다(이 계획의 원래 숫자는 바꾸지 않음).
@@ -152,9 +154,11 @@ P00 → P01 ─┬─→ P02 ─┬─→ P04 ─→ P06 ─→ P07 ─→ P08 �
 
 `scripts/bench.ps1`의 6레인과 `BENCHMARK.md` geomean은 **현재 정의를 유지**한다. 병렬 측정은 `-Group parallel` 별도 그룹으로 추가하고, BENCH-10이 단일 소유자로 리포트를 생성한다(SESSION_SYSTEM §9-11). 비결정 병렬 레인을 기존 geomean에 섞지 않는다.
 
-### 3.5 opt-in 경로의 documented divergence와 잠재 이슈 (2026-11-27 관측, P09 문서화 잔여)
+### 3.5 opt-in 경로의 divergence 기록 → 2026-11-27 해결
 
-P08(`488bf0b`) 완료 후 opt-in 전용 게이트가 관찰한 차이를 여기에 기록한다. **기본 deferred 경로와 byte-identical 게이트는 변하지 않는다.** 상세 항목은 `docs/project/TECHNICAL_DEBT.md` TD-54 / TD-55 / TD-56에 낮은 심각도로 등록했다.
+P08(`488bf0b`) 완료 후 opt-in 전용 게이트가 관찰한 차이를 아래에 **관측 기록으로 보존**한다. **2026-11-27 W-2026-11-27-002에서 세 항목 모두 해결**했고, 상세 상태는 `docs/project/TECHNICAL_DEBT.md` TD-54 / TD-55 / TD-56의 Status 열이 기준이다. 기본 deferred 경로와 byte-identical 게이트는 변하지 않았다.
+
+- **해결 요약**: TD-54는 `unrt_call_obj`가 flow future를 join하도록 해 VM·default·`--parallel` 모두 `wait`가 동일 동작. TD-55는 `install_merged` + natcode error-site 유지 + thunk 이름 통일로 traceback byte-identical. TD-56은 `completion_seq` 기반 wait_while로 lost-wakeup 경로 제거(2000태스크 테스트 + 20회 스트레스 통과).
 
 1. **TD-54 — future 결과 조회 API 차이 (documented divergence)**: 병렬 plain exe의 `pool.submit` future는 **`.value()`만 지원**하고, VM(`un run`)은 **`wait`만 지원**한다. opt-in 경로에서 `wait`를 쓰는 프로그램은 기본 경로와 동일하게 동작하지 않으므로, `--parallel` 문서화 시 이 차이를 명시해야 한다(P09 잔여).
 2. **TD-55 — task 내부 throw의 traceback 프레임 차이 (documented divergence)**: 병렬 task 안에서 throw된 예외는 `wait` 지점의 **error 메시지가 동일**하지만, VM의 traceback 프레임(`-> <module>`, `-> go`)이 **누락될 수 있다**. `scripts/gowait-parallel.ps1` 게이트는 error 문구만 검증하므로 프레임 차이는 회귀 실패로 잡히지 않는다(P09 잔여).
