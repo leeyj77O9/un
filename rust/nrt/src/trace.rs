@@ -262,6 +262,52 @@ pub(crate) fn install(snap: &TraceSnapshot) {
     pending_error_set(snap.pending_error);
 }
 
+/// TD-55: reinstall a worker snapshot on the waiter while *keeping* the
+/// waiter's frames in front of it.
+///
+/// [`install`] replaces the caller's frames wholesale; `unrt_wait` used it and
+/// therefore dropped the `<module>`/`main` frames that were already on the
+/// waiting thread, so a parallel task throw printed only
+/// `__task_2 -> boom` instead of the VM's `<module> -> main -> __task_2 ->
+/// boom`. This variant leaves slots `0..waiter_depth` untouched, appends the
+/// worker frames behind them (capped at `MAX_FRAMES`) and still takes the
+/// error site and pending error from the worker snapshot so the caret points
+/// at the original `throw` site rather than the `wait` line.
+///
+/// It is additive: the default (non-parallel) traceback path and [`install`]'s
+/// other callers are unchanged.
+pub(crate) fn install_merged(snap: &TraceSnapshot) {
+    let waiter_depth = FRAME_DEPTH.with(|cell| cell.get().min(MAX_FRAMES));
+    if waiter_depth == 0 {
+        // Nothing to preserve — reuse `install` verbatim (it remains the
+        // single implementation for the no-waiter case and keeps its other
+        // callers/tests meaningful).
+        install(snap);
+        return;
+    }
+    FRAME_SLOTS.with(|slots| {
+        for (offset, frame) in snap.frames.iter().enumerate() {
+            let index = waiter_depth + offset;
+            if index >= MAX_FRAMES {
+                break;
+            }
+            // Same process-lifetime leak policy as `install`: FRAME_SLOTS
+            // stores raw pointers, so the name bytes must outlive this call.
+            let leaked: &'static str = Box::leak(frame.name.clone().into_boxed_str());
+            let slot = &slots[index];
+            slot[0].set(leaked.as_ptr() as u64);
+            slot[1].set(leaked.len() as u64);
+            slot[2].set(frame.start as u64);
+            // `len` is never read by the formatter (see `install`).
+            slot[3].set(0);
+        }
+    });
+    let merged_depth = waiter_depth.saturating_add(snap.frames.len()).min(MAX_FRAMES);
+    FRAME_DEPTH.with(|cell| cell.set(merged_depth));
+    error_site_set(snap.error_site);
+    pending_error_set(snap.pending_error);
+}
+
 /// Set the calling thread's error site from a snapshot or an explicit value.
 pub(crate) fn error_site_set(site: Option<(usize, usize)>) {
     ERROR_SITE.with(|cell| cell.set(site));
@@ -579,6 +625,54 @@ mod tests {
         assert_eq!(restored.error_site, Some((31, 3)));
         assert_eq!(restored.pending_error, 77);
         assert_eq!(take_error(), 77);
+    }
+
+    /// TD-55: the wait point's frames must precede the worker's frames, and
+    /// the caret must point at the worker's `throw` site rather than the
+    /// wait line (CMP-05 drops its own frame push and error-site write).
+    #[test]
+    fn install_merged_keeps_waiter_frames_and_uses_worker_error_site() {
+        take_error();
+        let (p, n) = name("main");
+        nrt_push_frame(p, n, 10, 1);
+        let (p, n) = name("lambda");
+        nrt_push_frame(p, n, 20, 1);
+        // Stale waiter state that must be overridden by the worker snapshot.
+        nrt_set_error_site(11, 1);
+        pending_error_set(999);
+
+        let worker = TraceSnapshot {
+            frames: vec![
+                FrameSnap { name: "__task_2".to_string(), start: 30 },
+                FrameSnap { name: "boom".to_string(), start: 40 },
+            ],
+            error_site: Some((41, 3)),
+            pending_error: 77,
+        };
+        install_merged(&worker);
+
+        let merged = snapshot();
+        assert_eq!(merged.frames.len(), 4);
+        assert_eq!(merged.frames[0].name, "main");
+        assert_eq!(merged.frames[0].start, 10);
+        assert_eq!(merged.frames[1].name, "lambda", "raw names are formatted at print time");
+        assert_eq!(merged.frames[1].start, 20);
+        assert_eq!(merged.frames[2].name, "__task_2");
+        assert_eq!(merged.frames[2].start, 30);
+        assert_eq!(merged.frames[3].name, "boom");
+        assert_eq!(merged.frames[3].start, 40);
+        assert_eq!(merged.error_site, Some((41, 3)), "worker throw site wins");
+        assert_eq!(merged.pending_error, 77);
+        assert_eq!(take_error(), 77);
+
+        // `install` stays a wholesale replacement (other callers rely on it).
+        take_error();
+        let (p, n) = name("stale");
+        nrt_push_frame(p, n, 5, 1);
+        install(&worker);
+        assert_eq!(snapshot().frames.len(), 2);
+        assert_eq!(snapshot().frames[0].name, "__task_2");
+        take_error();
     }
 
     #[test]

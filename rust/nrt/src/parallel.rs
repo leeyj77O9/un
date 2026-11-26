@@ -179,7 +179,10 @@ pub extern "C" fn unrt_wait(handle: u64, out_value: *mut u64, out_tag: *mut u64)
 
     match globals().handle.join_full(entry.id) {
         Ok(result) => {
-            crate::trace::install(&result.trace);
+            // TD-55: keep this thread's `<module>`/`main` frames in front of
+            // the worker's frames (CMP-05 removes the redundant wait-site
+            // frame push), and take the error site from the worker snapshot.
+            crate::trace::install_merged(&result.trace);
             let err = crate::obj::ensure_error_obj(result.error);
             crate::trace::pending_error_set(err);
             // A task that `throw`s does not panic the worker: `unrt_call_obj`
@@ -198,7 +201,8 @@ pub extern "C" fn unrt_wait(handle: u64, out_value: *mut u64, out_tag: *mut u64)
             0
         }
         Err(failure) => {
-            crate::trace::install(&failure.trace);
+            // Same merge contract as the success path (TD-55).
+            crate::trace::install_merged(&failure.trace);
             let err = crate::obj::ensure_error_obj(failure.error);
             crate::trace::pending_error_set(err);
             unsafe { if !out_value.is_null() { *out_value = err; } }

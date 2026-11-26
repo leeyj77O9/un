@@ -136,6 +136,19 @@ pub extern "C" fn unrt_call_obj(
     args: *const u64,
     argc: usize,
 ) -> u64 {
+    // TD-54: the general `Await` path calls `unrt_call_obj` on its operand
+    // (natcode's WAITGUARD happy path). A `flow.pool.submit` future is tag 16,
+    // not a tag-8 closure, so the old tag check rejected `wait pool_future`
+    // with `value is not callable` / `'wait' requires Future`. Join the future
+    // through the existing `flow_method("wait")` bridge instead. Both the
+    // default cooperative future and the opt-in parallel future are handled
+    // there; a non-future handle keeps the exact legacy behaviour. `argc > 0`
+    // is not a future call and stays on the original path.
+    if argc == 0 {
+        if let Some(value) = crate::native::flow_future_wait(callable) {
+            return value;
+        }
+    }
     unsafe {
         if obj(callable).tag != 8 {
             return err("value is not callable");

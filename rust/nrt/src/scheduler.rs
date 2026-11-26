@@ -191,6 +191,25 @@ struct Shared {
     slots: HashMap<u64, Arc<Mutex<TaskSlot>>>,
     closed: bool,
     next_id: u64,
+    /// TD-56: bumped under `Shared`'s mutex immediately before every
+    /// completion `notify_all`. A joiner records it before waiting and
+    /// re-checks on wake, so a notify racing ahead of `Condvar::wait`
+    /// registration cannot be lost: the counter changed even if the wakeup
+    /// itself was missed.
+    completion_seq: u64,
+}
+
+/// Publish a task completion: bump the sequence under the shared lock, then
+/// wake everyone. Taking the lock *before* notifying is what closes the
+/// lost-wakeup window — a joiner either sees the new sequence or is already
+/// registered with the condvar when the notify is delivered.
+fn notify_completion(shared: &(Mutex<Shared>, Condvar)) {
+    let (lock, cv) = shared;
+    {
+        let mut state = lock.lock().unwrap();
+        state.completion_seq = state.completion_seq.wrapping_add(1);
+    }
+    cv.notify_all();
 }
 
 thread_local! {
@@ -422,9 +441,18 @@ impl SchedulerHandle {
             };
             if let Some(task) = inline_task {
                 let _guard = CurrentTaskGuard::new(id);
+                // TD-55: `run_task` clears the executing thread's task-local
+                // trace at entry. On the inline fallback that thread *is* the
+                // waiter, so save and restore its frames afterwards; otherwise
+                // `unrt_wait`'s `install_merged` would have no waiter frames
+                // left to merge the worker's frames behind.
+                let caller_trace = crate::trace::snapshot();
                 run_task(&task);
-                // Another joiner may be blocked on the same future.
-                cv.notify_all();
+                crate::trace::install(&caller_trace);
+                // Another joiner may be blocked on the same future. TD-56:
+                // publish the completion under the shared lock before waking
+                // it, so the seq it recorded cannot miss this result.
+                notify_completion(&*self.shared);
                 return finish(read_slot(&slot));
             }
         }
@@ -433,11 +461,24 @@ impl SchedulerHandle {
         // slot. Panics never cross this boundary: the slot records them.
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let mut state = lock.lock().unwrap();
+        // TD-56: baseline while-loop condition. A completion increments
+        // `completion_seq` under this same lock before notifying, so if a
+        // wakeup was delivered before `cv.wait` registered us, the changed
+        // counter still forces another slot check. This is the `wait_while`
+        // form: wait only while the slot is Pending *and* no completion has
+        // been published since the last observation.
+        let mut seen_seq = state.completion_seq;
         loop {
             match read_slot(&slot) {
                 TaskSlot::Ready(result) => return Ok(result),
                 ref panicked @ TaskSlot::Panicked { .. } => return finish(panicked.clone()),
                 TaskSlot::Pending => {}
+            }
+            if state.completion_seq != seen_seq {
+                // A completion of some task arrived since our last check;
+                // re-examine our slot before deciding to sleep again.
+                seen_seq = state.completion_seq;
+                continue;
             }
             state = match deadline {
                 Some(deadline) => {
@@ -453,6 +494,7 @@ impl SchedulerHandle {
                 }
                 None => cv.wait(state).unwrap(),
             };
+            seen_seq = state.completion_seq;
         }
     }
 }
@@ -477,6 +519,7 @@ impl Scheduler {
                 slots: HashMap::new(),
                 closed: false,
                 next_id: 0,
+                completion_seq: 0,
             }),
             Condvar::new(),
         ));
@@ -594,7 +637,9 @@ fn worker_loop(shared: Arc<(Mutex<Shared>, Condvar)>) {
         };
         let _guard = CurrentTaskGuard::new(queued.id);
         run_task(&queued.task);
-        cv.notify_all(); // wake joiners (and idle workers, harmlessly)
+        // TD-56: wake joiners (and idle workers, harmlessly) only after
+        // publishing the completion under the shared lock.
+        notify_completion(&*shared);
     }
 }
 
@@ -828,6 +873,37 @@ mod tests {
         let mut scheduler = Scheduler::new(1);
         let id = scheduler.submit_task(task).unwrap();
         assert_eq!(scheduler.join(id).expect("native task").value, 123);
+        scheduler.close();
+    }
+
+    /// TD-56: every completion publishes a sequence bump under the shared
+    /// lock. A 2000-task round trip must not hang (the original symptom was
+    /// an occasional lost wakeup) and must keep duplicate joins memoized.
+    #[test]
+    fn completion_seq_round_trip_2000_tasks_and_duplicate_wait() {
+        const N: u64 = 2_000;
+        let mut scheduler = Scheduler::new(4);
+        let futures: Vec<FutureId> = (0..N)
+            .map(|i| scheduler.submit(move || work(i, 4)).expect("submit"))
+            .collect();
+
+        let got: Vec<u64> = futures
+            .iter()
+            .map(|id| scheduler.join(*id).expect("join must not lose a wakeup").value)
+            .collect();
+        assert_eq!(multiset(&got), multiset(&sequential(N, 4)));
+
+        // Duplicate wait reuses the memoized slot and cannot re-run a task.
+        let first = scheduler.join(futures[0]).expect("first join");
+        let again = scheduler.join(futures[0]).expect("duplicate join");
+        assert_eq!(first, again);
+        assert_eq!(scheduler.executed_count(), N as usize);
+
+        let seq = {
+            let (lock, _) = &*scheduler.handle.shared;
+            lock.lock().unwrap().completion_seq
+        };
+        assert!(seq >= N, "each of the {N} completions must bump completion_seq");
         scheduler.close();
     }
 }

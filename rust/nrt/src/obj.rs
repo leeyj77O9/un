@@ -406,7 +406,13 @@ pub extern "C" fn unrt_obj_type_name(value: u64, name_ptr: *const u8, name_len: 
         "none" => tag == 4,
         "str" => tag == 6,
         "dict" => tag == 7,
-        "func" => tag == 8,
+        // TD-54: the general Await path's WAITGUARD probes `func` on the
+        // operand. A flow future is tag 16 (not a tag-8 closure), so without
+        // this arm `wait pool_future` was rejected with `'wait' requires
+        // Future`. `native::type_name_of` still returns "future", so `type()`
+        // and `repr()` are unchanged. This is only the exact-name ABI used by
+        // WAITGUARD/class patterns; `unrt_is` below is deliberately untouched.
+        "func" => tag == 8 || crate::native::is_flow_future(value),
         "bytes" => tag == 13,
         "tuple" => tag == 14,
         "set" => tag == 15,

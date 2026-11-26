@@ -321,6 +321,24 @@ fn flow_type_name(p: u64) -> Option<&'static str> {
     }
 }
 
+/// TD-54: `true` when `p` is a flow future, in either the default cooperative
+/// representation or the opt-in parallel one. `type_name_of` is deliberately
+/// left alone: `type()`/`repr()` keep reporting "future". This helper exists
+/// only for `unrt_obj_type_name`'s "func" probe (WAITGUARD) and for the
+/// zero-argument `unrt_call_obj` join path.
+pub(crate) fn is_flow_future(p: u64) -> bool {
+    flow_kind(p) == Some(FLOW_FUTURE)
+}
+
+/// TD-54: join a flow future through the existing `flow_method` bridge.
+/// `flow_method` already dispatches `("wait")` for both `FlowState::Future`
+/// (cooperative) and `FlowState::ParallelFuture` (opt-in), so no parallel
+/// state is duplicated here. `None` means the handle is not a flow future and
+/// the caller keeps its previous behaviour.
+pub(crate) fn flow_future_wait(p: u64) -> Option<u64> {
+    if is_flow_future(p) { flow_method(p, "wait", &[]) } else { None }
+}
+
 /// The VM's rest argument arrives either as a tuple handle (`vargs`) or as
 /// plain trailing handles. Flatten both shapes before invoking the closure.
 fn flow_values(args: &[u64]) -> Vec<u64> {
@@ -1799,5 +1817,76 @@ mod tests {
                 "{member} after close"
             );
         }
+    }
+
+    // ---- TD-54: `wait pool_future` from the general Await path -------------
+    //
+    // natcode's WAITGUARD probes `unrt_obj_type_name(fut, "func")` and then
+    // calls `unrt_call_obj(fut, [], 0)`. Both must work for a flow future even
+    // though its tag is 16 rather than 8 — in the default cooperative build
+    // and in the opt-in parallel build.
+
+    #[test]
+    fn cooperative_pool_future_joins_via_unrt_call_obj_and_stays_typed_future() {
+        let pool = dispatch("flow", "spawn", &[]);
+        let f = flow_lambda(9201, flow_add_one);
+        let fut = dispatch("flow", "pool.submit", &[pool, f, int(5)]);
+
+        // WAITGUARD's exact probe and the general Await happy path.
+        assert_eq!(
+            crate::obj::unrt_obj_type_name(fut, b"func".as_ptr(), 4),
+            1,
+            "WAITGUARD must accept a cooperative flow future"
+        );
+        let empty = [0u64];
+        assert_eq!(display(crate::closure::unrt_call_obj(fut, empty.as_ptr(), 0)), "6");
+
+        // `type()`/`repr()` must keep reporting "future" (type_name_of is
+        // deliberately not touched by TD-54).
+        assert_eq!(display(dispatch("types", "type", &[fut])), "<type: future>");
+        assert_eq!(display(dispatch("types", "repr", &[fut])), "future");
+        // Non-zero args still take the legacy path instead of joining.
+        let one = [int(1)];
+        assert_eq!(
+            display(crate::closure::unrt_call_obj(fut, one.as_ptr(), 1)),
+            "value is not callable"
+        );
+    }
+
+    #[test]
+    fn parallel_pool_future_joins_via_unrt_call_obj_and_stays_typed_future() {
+        extern "C-unwind" fn value_task(_: *mut u8) -> u64 {
+            crate::obj::unrt_obj_int(37)
+        }
+        let mut task = crate::scheduler::Task::new(value_task, std::sync::Arc::new(()));
+        task.tag_mode = crate::scheduler::TagMode::Obj;
+        let (id, _) = crate::parallel::submit_flow_task(task).expect("parallel submit");
+        let fut = super::flow_new(super::FLOW_FUTURE, super::FlowState::ParallelFuture { id });
+
+        assert_eq!(
+            crate::obj::unrt_obj_type_name(fut, b"func".as_ptr(), 4),
+            1,
+            "WAITGUARD must accept a parallel flow future"
+        );
+        let empty = [0u64];
+        // Obj-tag tasks unbox Int to raw bits, so the join result is 37.
+        assert_eq!(crate::closure::unrt_call_obj(fut, empty.as_ptr(), 0), 37);
+        // Duplicate join stays memoized through the same bridge.
+        assert_eq!(super::flow_future_wait(fut), Some(37));
+        assert_eq!(display(dispatch("types", "type", &[fut])), "<type: future>");
+        assert_eq!(display(dispatch("types", "repr", &[fut])), "future");
+    }
+
+    #[test]
+    fn non_future_handles_are_not_mistaken_for_funcs_by_waitguard() {
+        // Use a registered zero-arg lambda so the `func` probe is meaningful.
+        extern "C" fn zero() -> u64 { 0 }
+        let none: [u8; 0] = [];
+        crate::closure::nrt_register_lambda(9203, zero as *const () as usize, none.as_ptr(), 0, 0);
+        let ordinary = crate::closure::unrt_obj_closure(9203, std::ptr::null(), 0);
+        assert_eq!(crate::obj::unrt_obj_type_name(ordinary, b"func".as_ptr(), 4), 1);
+        assert_eq!(crate::obj::unrt_obj_type_name(int(1), b"func".as_ptr(), 4), 0);
+        assert!(super::flow_future_wait(int(1)).is_none());
+        assert_ne!(ordinary, 0);
     }
 }
