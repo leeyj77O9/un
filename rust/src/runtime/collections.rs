@@ -16,6 +16,19 @@ fn primitive_payload(o: &Obj) -> bool {
     )
 }
 
+/// Reduce a boolean-producing comparison (`==` for membership, `!=` for
+/// structural equality) to `Result<bool, Obj>`. The original comparison error
+/// is propagated unchanged; a non-boolean result keeps the legacy message.
+/// Callers decide the polarity, so `==` / `!=` semantics stay at the call site.
+fn bool_compare(a: &Obj, op: BinOp, b: &Obj) -> Result<bool, Obj> {
+    let result = obj::binop(a, op, b);
+    match obj::payload(&result) {
+        Payload::Bool(v) => Ok(v),
+        Payload::Error { .. } => Err(result),
+        _ => Err(obj::err("equals operand is must be a boolean")),
+    }
+}
+
 enum ProbeOutcome {
     Hit(usize),
     Miss,
@@ -667,15 +680,10 @@ fn element_eq(
         return obj::boolean(false);
     }
     for i in 0..mine.len() {
-        let neq = obj::binop(&mine[i], BinOp::NEq, &theirs[i]);
-        match obj::payload(&neq) {
-            Payload::Bool(v) => {
-                if v {
-                    return obj::boolean(false);
-                }
-            }
-            Payload::Error { .. } => return neq,
-            _ => return obj::err("equals operand is must be a boolean"),
+        match bool_compare(&mine[i], BinOp::NEq, &theirs[i]) {
+            Ok(false) => {}
+            Ok(true) => return obj::boolean(false),
+            Err(neq) => return neq,
         }
     }
     obj::boolean(true)
@@ -1146,15 +1154,10 @@ pub fn tup_slice(
 }
 pub fn tup_in(vals: &Rc<Vec<Obj>>, other: &Obj) -> Obj {
     for value in vals.iter() {
-        let eq = obj::binop(value, BinOp::Eq, other);
-        match obj::payload(&eq) {
-            Payload::Bool(v) => {
-                if v {
-                    return obj::boolean(true);
-                }
-            }
-            Payload::Error { .. } => return eq,
-            _ => return obj::err("equals operand is must be a boolean"),
+        match bool_compare(value, BinOp::Eq, other) {
+            Ok(true) => return obj::boolean(true),
+            Ok(false) => {}
+            Err(eq) => return eq,
         }
     }
     obj::boolean(false)
@@ -1633,15 +1636,10 @@ pub fn stru_eq(o: &Obj, other: &Obj) -> Obj {
             Some(v) => v,
             None => return obj::key_not_found(&name),
         };
-        let neq = obj::binop(&mine, BinOp::NEq, &theirs);
-        match obj::payload(&neq) {
-            Payload::Bool(v) => {
-                if v {
-                    return obj::boolean(false);
-                }
-            }
-            Payload::Error { .. } => return neq,
-            _ => return obj::err("equals operand is must be a boolean"),
+        match bool_compare(&mine, BinOp::NEq, &theirs) {
+            Ok(false) => {}
+            Ok(true) => return obj::boolean(false),
+            Err(neq) => return neq,
         }
     }
     obj::boolean(true)
