@@ -3005,6 +3005,12 @@ impl TirProgram {
             parallel,
         };
         program.pad_default_args();
+        // Opt-in RFC step 1: the pass runs only under `UV_TIR_SSA=1` and never
+        // touches bytecode/opcodes. Validate the rewritten program as well so
+        // a broken transformation fails loudly instead of changing output.
+        if crate::ir_opt::enabled() {
+            crate::ir_opt::optimize_program(&mut program);
+        }
         program.validate()?;
         Ok(program)
     }

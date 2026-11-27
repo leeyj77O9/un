@@ -2,6 +2,7 @@
 pub mod bytecode;
 pub mod compiler;
 pub mod error;
+pub mod ir_opt;
 pub mod jit_bc;
 pub mod jit_cache;
 pub mod jit_fast;
