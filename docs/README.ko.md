@@ -892,6 +892,9 @@ class Heap
 - 바이트 리터럴(`b"..."`), 12개 함수의 `bytes` 모듈, `fs.read_bytes`/`fs.write_bytes` 바이너리 파일 I/O — plain `un build`에서 네이티브 지원
 - 페이로드를 갖는 enum variant(`Test.a(42)`)와 `match` 분해
 - Compile Mode(`un check`/`un native`)와 VM 없는 독립 실행형 `un build`/`un obj` (libnrt.a)
+- 완료된 컴파일 언어 항목(`docs/project/COMPILER_LANGUAGE_ROADMAP.md`): named field/spread를
+  포함한 class/variant pattern AOT, `func(..)` 반환 타입, CLI 빌드 캐시
+  (진짜 `go`/`wait` 병렬은 위의 `un build --parallel` 항목 참조)
 - LSP 언어 서버(`un lsp`)와 VS Code 확장 `un-language`
 - `un build`(plain·`--embed`)의 기본 fully typed mode와 escape hatch `--allow-dynamic` (`un run`은 동적 유지)
 - no-VM AOT 커버리지 확대: `bytes` 모듈·바이트 리터럴, `http`/`ws`, tuple/set, 슬라이스 읽기·할당, FString·삼항, 빈 리터럴, `list.clear()`/`list.resize()`
@@ -918,9 +921,6 @@ class Heap
 
 - 더 강한 정적 타입 검사
 - 패키지 매니저
-- 컴파일 언어 잔여 항목(`docs/project/COMPILER_LANGUAGE_ROADMAP.md`): class/variant pattern AOT와
-  named field/spread, `func(..)` 반환 타입, 상속/`__is__` 타입 패턴, `go`/`wait` 진짜 병렬
-  (plain `un build --parallel` opt-in으로 구현; 기본 경로는 deferred 유지), 빌드 캐시
 
 ## 기여하기
 

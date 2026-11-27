@@ -70,3 +70,7 @@ Wave 1(LANG3, LANG4) 완료. Wave 2: LANG1 완료, LANG5는 opt-level 완료 + *
   `docs/compile/OBJ_MILESTONES.md:211`과 충돌한다. `docs/guides/CLI.md:271-273`와
   `OBJ_MILESTONES.md:259-261`은 동적 타입을 `--embed` 필요로 적지만 코드는 `--allow-dynamic`으로
   plain emit한다(`tir.rs:1113-1117`).
+  **(2026-11-27 현재 상태)** 위 불일치는 모두 정정됐다. `docs/guides/COMPILED_LANGUAGE.md:226`은
+  바이트 리터럴 `b"..."`를 **지원**으로 갱신했고, `docs/guides/CLI.md:273-277`와
+  `docs/compile/OBJ_MILESTONES.md:232`는 `--allow-dynamic` escape hatch를 명시한다.
+  위의 라인 번호와 `26d457f`는 작성 시점(2026-11-24) 스냅샷 기록으로 보존한다.

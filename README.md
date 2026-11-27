@@ -926,6 +926,9 @@ Implemented:
 - Byte literals (`b"..."`), the 12-function `bytes` module, and `fs.read_bytes` / `fs.write_bytes` for binary file I/O — now native in plain `un build`
 - Data-carrying enum variants (`Test.a(42)`) with `match` destructuring
 - Compile Mode (`un check`/`un native`) and standalone `un build`/`un obj` (libnrt.a, no VM)
+- Completed compiler-language work tracked in `docs/project/COMPILER_LANGUAGE_ROADMAP.md`:
+  class/variant pattern AOT with named field/spread, `func(..)` return types, and the
+  CLI build cache (real `go`/`wait` parallelism is listed above under `un build --parallel`)
 - LSP language server (`un lsp`) and the `un-language` VS Code extension
 - Fully typed `un build` (plain and `--embed`) by default, with `--allow-dynamic` as the escape hatch; `un run` stays dynamic
 - Expanded no-VM AOT coverage: `bytes` module and byte literals, `http`/`ws`, tuple/set, slice reads and assignment, FString/ternary, empty literals, `list.clear()`/`list.resize()`
@@ -953,11 +956,6 @@ Planned:
 
 - Stronger static type checking
 - Package manager
-- Remaining compiler-language work tracked in `docs/project/COMPILER_LANGUAGE_ROADMAP.md`:
-  class/variant pattern AOT and named field/spread, `func(..)` return types,
-  inherited/`__is__` type patterns, real `go`/`wait` parallelism (implemented as the
-  opt-in plain `un build --parallel`; the default path stays deferred cooperative),
-  and the build cache
 
 ## Contributing
 

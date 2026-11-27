@@ -830,7 +830,7 @@ ARC-00은 기능 요청을 받으면 다음 형식으로 작업을 분배한다.
 6. **NRT 지원 allowlist**: CMP-05와 NRT-06이 경계를 함께 검증한다.
 7. **Regex 중복 구현**: native와 NRT의 포크가 동기화되어야 한다.
 8. **LSP/Playground 타입 추론 중복**: 한쪽 변경 시 다른 쪽도 확인한다.
-9. **CI workspace 테스트 범위**: `--workspace` 누락으로 playground 테스트가 빠지는지 현재 CI를 재확인한다.
+9. **CI workspace 테스트 범위**: **해결(2026-11-27)** — `.github/workflows/build.yml:44-47`이 `cargo test --release --workspace`를 실행해 playground 8 tests 포함. 재확인 불필요.
 10. **문서 기준 수치 중복**: 기준 숫자는 측정 시점과 실행 명령을 함께 기록한다.
 11. **벤치마크 결과 충돌**: 결과 디렉터리와 리포트 생성은 단일 소유자가 관리한다.
 12. **공유 실행 파일 경쟁**: rebuild와 테스트를 동시에 실행하지 않는다.
@@ -877,11 +877,11 @@ docs/OPENCODE_SESSION_SYSTEM.md를 읽고,
 |---|---|
 | VM-02 / RT-03 분리 | 우선 분리 운영하되 Runtime SCC 내부 변경은 RT-03 단일 소유 |
 | CMP-05 / NRT-06 ABI | 선언과 구현을 분리 소유하되 ABI 변경은 공동 승인 |
-| CI `--workspace` | 현재 CI 동작을 재현한 뒤 수정 여부 결정 |
+| CI `--workspace` | **해결(2026-11-27)**: `build.yml:44-47`이 `--workspace` 실행 — 초기 원칙은 historical로 보존 |
 | 상태 파일 위치 | `.opencode/SESSION_STATUS.md` (gitignored, 로컬 전용)로 확정 — 2026-11-23 사용자 결정 |
 | VS Code 확장 | 외부 경로 접근 권한과 변경 상태 확인 후 작업 |
 | 기준치 재측정 | QA-09가 현재 HEAD에서 재측정하기 전까지 문서 수치를 확정값으로 사용하지 않음 |
-| WASM build gate | 현재 CI 범위를 확인하고 ARC-00과 TOOL-08이 추가 여부 결정 |
+| WASM build gate | **해결(2026-11-27)**: 사용자 승인으로 `build.yml:34-37`에 wasm32-unknown-unknown 빌드 스텝 추가(총 16스텝) |
 | 커밋 정책 | 에이전트는 커밋·푸시하지 않고 사용자가 수행 |
 
 ## 12. 최종 운영 원칙

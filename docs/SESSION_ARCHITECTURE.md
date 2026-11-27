@@ -38,7 +38,7 @@ Un은 들여쓰기 기반 문법·패턴 매칭·명시적 `go`/`wait`를 제공
 | 코드 라인 | 64,378 (`src` 57,383 + `nrt` 6,995) | AGENTS.md 2026-11-23 재측정 |
 | `.un` 테스트 | 175 | `test/` 재귀 열거 (compile 64, negative 48, unit 44, ...) |
 | Rust `#[test]` | 223(`src`) + 3(`nrt`) + 8(`playground`) = 234 | 정적 열거 |
-| 워크플로 스텝 | 12 (build.yml) + 별도 dispatch-playground.yml | 파일 직접 확인 |
+| 워크플로 스텝 | 16 (build.yml, WASM playground 빌드 포함) + 별도 dispatch-playground.yml | `.github/workflows/build.yml` `- name:` 16개 실측 (`:34-37` WASM 빌드, `:44-47` `cargo test --release --workspace`) |
 | 벤치 워크로드 | 24 트리플렛 + 7 edge 케이스 | `scripts/bench.ps1` `$Pairs`, `bench/edge/` |
 
 ### 1.3 개발 상태 요약 (추측 없이 근거 제시)
@@ -57,7 +57,7 @@ Un은 들여쓰기 기반 문법·패턴 매칭·명시적 `go`/`wait`를 제공
 | 제네릭 클래스의 TIR 모노모피제이션 | 미구현 | `body_is_core`가 제네릭 클래스 프로그램을 TIR에서 제외, `nrt_supported` 경계 |
 | HKT / 명시적 variance | 미구현 | 코드에 대응 타입·문법 없음 |
 | 데이터 variant의 plain build | 미구현(거부) | `nrt_supported`가 제외, `--embed` 안내 |
-| 상위 8개 Rust 테스트의 CI 실행 | 부분(불일치) | CI 스텝 5가 `--workspace` 생략 → playground 8개 미실행 |
+| 상위 8개 Rust 테스트의 CI 실행 | 완료 | `.github/workflows/build.yml:44-47`이 `cargo test --release --workspace` 실행 → playground 8개 포함 (현재 16스텝, WASM 스텝 포함) |
 | 사용자 모듈/순환 import | 완성 | `module.rs`, `test/fixtures/`, negative manifest |
 | 네이티브 모듈 23개 | 완성 | `native/mod.rs:33-60` 등록, `test/unit/native/` 20개 |
 | 메트릭/프로파일링 | 사용 여부 불명확 | `native/inspect.rs`, `native/stopwatch.rs`는 있으나 전용 게이트 없음 |
