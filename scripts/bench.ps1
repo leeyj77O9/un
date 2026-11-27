@@ -21,7 +21,7 @@
     group은 언어 레인을, Only는 벤치마크를 고른다.
 
 .PARAMETER Group
-    all(기본) | un | unvm | unjit | unnative | unbuild | native | node | python
+    all(기본) | un | unvm | unjit | unnative | unbuild | native | node | python | parallel
     all      = Un VM + Un JIT + Compile Mode(un native) + standalone exe(un build) + Python + Node
     un       = Un JIT만 (하위 호환)
     unvm     = Un VM만 (UV_JIT=0)
@@ -31,6 +31,9 @@
     native   = unnative + unbuild (compile mode 전체)
     node     = Node만
     python   = Python만
+    parallel = opt-in 전용: `un build --parallel` exe를 test/parallel/manifest.txt의 run 케이스마다
+               빌드·실행해 시간을 재고, RESULT|case|value 집합을 gowait-parallel.ps1과 같은 규칙으로 검증한다.
+               다른 그룹과 조합할 수 없고, 6레인 표/CSV/JSON/geomean/BENCHMARK.md에 절대 섞지 않는다.
 
 .PARAMETER Rebuild
     cargo build --release를 먼저 실행한다.
@@ -49,6 +52,7 @@
     powershell -File scripts/bench.ps1
     powershell -File scripts/bench.ps1 -Group unjit -NoSave
     powershell -File scripts/bench.ps1 -Group all -Report
+    powershell -File scripts/bench.ps1 -Group parallel -NoSave
 #>
 param(
     [string]$Group = "all",
@@ -299,7 +303,9 @@ $Pairs = @(
 )
 
 # ---------- 옵션: 벤치마크 필터 ----------
-if ($Only -ne "") {
+# 병렬 레인은 $Pairs(6레인)가 아니라 test/parallel/manifest.txt의 픽스처를 고른다(아래 분기에서 검증).
+$parallelRequested = @($Group -split ',' | ForEach-Object { $_.Trim().ToLower() }) -contains "parallel"
+if ($Only -ne "" -and -not $parallelRequested) {
     $wanted = $Only -split ',' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ }
     $known = $Pairs | ForEach-Object { $_.label }
     $missing = $wanted | Where-Object { $_ -notin $known }
@@ -326,11 +332,17 @@ foreach ($g in ($Group -split ',' | ForEach-Object { $_.Trim().ToLower() })) {
         "native"   { $eachMode += @("unnative", "unbuild") }
         "node"  { $eachMode += "node" }
         "python"{ $eachMode += "python" }
+        "parallel" { $eachMode += "parallel" }
         default {
-            Write-Host "unknown group: $g (valid: all | un | unvm | unjit | unnative | unbuild | native | node | python)"
+            Write-Host "unknown group: $g (valid: all | un | unvm | unjit | unnative | unbuild | native | node | python | parallel)"
             exit 2
         }
     }
+}
+# 병렬 레인은 비결정적이므로 6레인과 절대 섞지 않는다. 조합 요청은 명시적으로 거부한다.
+if ($eachMode -contains "parallel" -and @($eachMode | Select-Object -Unique).Count -gt 1) {
+    Write-Host "-Group parallel is opt-in only and cannot be combined with other groups" -ForegroundColor Red
+    exit 2
 }
 
 if ($Rebuild) {
@@ -345,6 +357,211 @@ if ($Rebuild) {
 if (-not (Test-Path $Exe)) {
     Write-Host "missing executable: $Exe (use -Rebuild)" -ForegroundColor Red
     exit 1
+}
+
+# ---------- opt-in 병렬 레인 (6레인과 완전 격리) ----------
+if ($eachMode -contains "parallel") {
+    $ParallelManifest = Join-Path $Root "test\parallel\manifest.txt"
+    if (-not (Test-Path $ParallelManifest)) {
+        Write-Host "missing parallel manifest: $ParallelManifest" -ForegroundColor Red
+        exit 2
+    }
+
+    # gowait-parallel.ps1의 Get-Results와 같은 규칙: case=value 쌍을 trim 후 정렬해 multiset 비교.
+    function Get-ParallelResults([string]$text) {
+        $pairs = @()
+        foreach ($line in (($text -replace "`r`n", "`n") -split "`n")) {
+            if ($line -match '^RESULT\|([^|]+)\|(.*)$') {
+                $pairs += ($Matches[1].Trim() + "=" + $Matches[2].Trim())
+            }
+        }
+        return @($pairs | Sort-Object)
+    }
+    function Expected-ParallelResults([string]$field) {
+        if ($field -eq "-") { return @() }
+        return @($field.Split(";") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" } | Sort-Object)
+    }
+    function Invoke-ParallelExe([string]$FilePath, [int]$TimeoutMs = 30000) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $FilePath
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.WorkingDirectory = $Root
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        if (-not $p.Start()) {
+            $sw.Stop()
+            return @{ code = -1; out = ""; err = ""; ms = $sw.Elapsed.TotalMilliseconds; timeout = $false }
+        }
+        $outMs = New-Object IO.MemoryStream
+        $errMs = New-Object IO.MemoryStream
+        $tOut = $p.StandardOutput.BaseStream.CopyToAsync($outMs)
+        $tErr = $p.StandardError.BaseStream.CopyToAsync($errMs)
+        if (-not $p.WaitForExit($TimeoutMs)) {
+            try { $p.Kill() } catch {}
+            $p.WaitForExit(5000) | Out-Null
+            [Threading.Tasks.Task]::WaitAll(@($tOut, $tErr), 5000) | Out-Null
+            $sw.Stop()
+            return @{ code = 124; out = ""; err = ""; ms = $sw.Elapsed.TotalMilliseconds; timeout = $true }
+        }
+        [Threading.Tasks.Task]::WaitAll(@($tOut, $tErr))
+        $sw.Stop()
+        return @{
+            code    = $p.ExitCode
+            out     = [Text.Encoding]::UTF8.GetString($outMs.ToArray())
+            err     = [Text.Encoding]::UTF8.GetString($errMs.ToArray())
+            ms      = $sw.Elapsed.TotalMilliseconds
+            timeout = $false
+        }
+    }
+
+    $wanted = @()
+    if ($Only -ne "") { $wanted = @($Only -split ',' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ }) }
+    $validParallel = @()
+    foreach ($line in (Get-Content $ParallelManifest)) {
+        $entry = $line.Trim()
+        if ($entry -eq "" -or $entry.StartsWith("#")) { continue }
+        $f = $entry.Split("|")
+        if ($f.Length -eq 5 -and $f[4].Trim() -eq "run") { $validParallel += [IO.Path]::GetFileNameWithoutExtension($f[0].Trim()).ToLower() }
+    }
+    $unknownParallel = @($wanted | Where-Object { $_ -notin $validParallel })
+    if ($unknownParallel.Count -gt 0) {
+        Write-Host "unknown parallel benchmark label(s): $($unknownParallel -join ', ')"
+        Write-Host "valid labels: $($validParallel -join ', ')"
+        exit 2
+    }
+
+    $ParallelStamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $ParallelDir = Join-Path $Root "bench\results\$ParallelStamp-parallel"
+    if (-not $NoSave) { New-Item -ItemType Directory -Path $ParallelDir -Force | Out-Null }
+    $ParallelTmp = Join-Path $env:TEMP ("un_bench_parallel_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $ParallelTmp -Force | Out-Null
+
+    Write-Host "Un benchmark runner - opt-in lane: parallel (`un build --parallel`)"
+    Write-Host "executable: $Exe"
+    Write-Host "manifest:   test\parallel\manifest.txt (mode=run only; reject rows are covered by scripts/gowait-parallel.ps1)"
+
+    $prevCache = $env:UV_BUILD_CACHE
+    $Failures = 0
+    $PRows = @()
+    try {
+        $env:UV_BUILD_CACHE = "0"   # gowait-parallel.ps1과 동일하게 빌드 캐시 영향을 제거
+        $caseNo = 0
+        foreach ($line in (Get-Content $ParallelManifest)) {
+            $entry = $line.Trim()
+            if ($entry -eq "" -or $entry.StartsWith("#")) { continue }
+            $parts = $entry.Split("|")
+            if ($parts.Length -ne 5) {
+                Write-Host "[BAD]  parallel manifest row (expected 5 fields): $entry" -ForegroundColor Red
+                $Failures += 1
+                continue
+            }
+            $fixture = $parts[0].Trim()
+            $wantExit = [int]$parts[1].Trim()
+            $wantResults = Expected-ParallelResults $parts[2].Trim()
+            $wantError = $parts[3].Trim()
+            $mode = $parts[4].Trim()
+            if ($mode -ne "run") { continue }   # reject는 시간 측정 대상이 아니다(별도 게이트가 검증)
+            $label = [IO.Path]::GetFileNameWithoutExtension($fixture)
+            if ($wanted.Count -gt 0 -and $wanted -notcontains $label.ToLower()) { continue }
+
+            $caseNo += 1
+            $src = Join-Path $Root ("test\parallel\" + $fixture)
+            $exePath = Join-Path $ParallelTmp ($label + "_" + $caseNo + ".exe")
+            if (-not (Test-Path $src)) {
+                Write-Host "[BAD]  parallel $label (missing fixture)" -ForegroundColor Red
+                $Failures += 1
+                continue
+            }
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & $Exe build --parallel ("test\parallel\" + $fixture) -o $exePath *> $null
+            $buildCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEAP
+            if ($buildCode -ne 0 -or -not (Test-Path $exePath)) {
+                Write-Host "[BAD]  parallel $label (build exit $buildCode)" -ForegroundColor Red
+                $Failures += 1
+                continue
+            }
+
+            $warm = Invoke-ParallelExe $exePath
+            $samples = @()
+            $problems = @()
+            $firstKey = $null
+            $actual = @()
+            for ($r = 0; $r -lt 7; $r++) {
+                $one = Invoke-ParallelExe $exePath
+                $samples += $one.ms
+                if ($r -eq 0) {
+                    # 모든 실행이 같은 RESULT| 집합을 내는지 확인(비결정 병렬 레인의 핵심 검증).
+                    $first = Get-ParallelResults $one.out
+                    $firstKey = $first -join "`t"
+                    $actual = $first
+                }
+                if ($one.timeout) { $problems += "run timeout"; continue }
+                if ($one.code -ne $wantExit) { $problems += "exit $($one.code) != $wantExit" }
+                $observed = Get-ParallelResults $one.out
+                if (($observed -join "`t") -ne $firstKey) { $problems += "unstable RESULT| across runs" }
+                $combined = $one.out + "`n" + $one.err
+                if ($wantError -eq "-") {
+                    if ($one.err.Trim() -ne "") { $problems += "unexpected stderr: $($one.err.Trim())" }
+                    if ($combined -match '(?m)^error:') { $problems += "unexpected error text" }
+                } elseif (-not $combined.Contains($wantError)) {
+                    $problems += "missing '$wantError'"
+                }
+            }
+            if (($actual -join "`t") -ne ($wantResults -join "`t")) {
+                $problems += "RESULT mismatch: got [$($actual -join ', ')] expected [$($wantResults -join ', ')]"
+            }
+            $problems = @($problems | Select-Object -Unique)
+            if ($problems.Count -gt 0) {
+                Write-Host "[BAD]  parallel $label ($($problems -join '; '))" -ForegroundColor Red
+                $Failures += 1
+            }
+            $stats = Parse-BareBench (($samples | ForEach-Object { Fmt $_ "F6" }) -join "`n") 1 7 1
+            $PRows += [pscustomobject]@{
+                label = $label; fixture = $fixture; stats = $stats
+                resultCount = $wantResults.Count; validation = if ($problems.Count -eq 0) { "ok" } else { $problems -join '; ' }
+            }
+            Write-Host ("  {0,-20} median={1,10:F3} ms   RESULT| count={2}   {3}" -f `
+                $label, $stats.median, $wantResults.Count, $(if ($problems.Count -eq 0) { "ok" } else { "FAILED" }))
+        }
+    } finally {
+        if ($null -ne $prevCache) { $env:UV_BUILD_CACHE = $prevCache } else { Remove-Item Env:UV_BUILD_CACHE -ErrorAction SilentlyContinue }
+        Remove-Item $ParallelTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($PRows.Count -eq 0) {
+        Write-Host "parallel lane: no run cases selected (check -Group/-Only)" -ForegroundColor Yellow
+    }
+    if (-not $NoSave) {
+        $csv = @("label,fixture,min_ms,median_ms,avg_ms,max_ms,stddev_ms,ops,reps,warmup,result_count,validation")
+        foreach ($row in $PRows) {
+            $s = $row.stats
+            $csv += ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11}" -f `
+                $row.label, $row.fixture, (Fmt $s.min "F6"), (Fmt $s.median "F6"),
+                (Fmt $s.avg "F6"), (Fmt $s.max "F6"), (Fmt $s.stddev "F6"), (Fmt $s.ops "F1"),
+                $s.reps, $s.warmup, $row.resultCount, $row.validation)
+        }
+        Set-Content -Path (Join-Path $ParallelDir "parallel-results.csv") -Value $csv -Encoding utf8
+        $md = @("# Parallel benchmark results ($ParallelStamp)", "")
+        $md += "- Runner: ``scripts\bench.ps1 -Group parallel`` (opt-in, isolated from the six lanes)."
+        $md += "- Build: ``un build --parallel`` per mode=run row of ``test\parallel\manifest.txt``; 1 warmup + 7 timed process runs."
+        $md += "- RESULT| validation: sorted ``case=value`` multiset, same rule as ``scripts\gowait-parallel.ps1``."
+        $md += "- Not comparable with the six-lane medians (startup is included, parallel results are non-deterministic)."
+        $md += ""
+        $md += "| label | median (ms) | RESULT| count | validation |"
+        $md += "|---|---:|---:|---|"
+        foreach ($row in $PRows) { $md += "| $($row.label) | $(Fmt $row.stats.median 'F4') | $($row.resultCount) | $($row.validation) |" }
+        Set-Content -Path (Join-Path $ParallelDir "parallel-results.md") -Value $md -Encoding utf8
+        Write-Host "parallel results saved to $ParallelDir (parallel-results.csv / .md; no results.json or results.csv)"
+    }
+    Write-Host ""
+    Write-Host "parallel lane: $($PRows.Count) case(s), $Failures failure(s)"
+    if ($Failures -gt 0) { exit 1 }
+    exit 0
 }
 
 # ---------- 인터프리터 탐지 ----------

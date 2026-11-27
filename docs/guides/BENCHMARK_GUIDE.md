@@ -48,6 +48,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group pyt
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group node
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group all -Report   # also regenerate BENCHMARK.md
 
+# Opt-in parallel lane (isolated; never merged into the six-lane geomean or BENCHMARK.md)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group parallel
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group parallel -Only go_int,submit_set
+
 # Only selected benchmarks (names = the labels in the table below)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group all -Only qsort500,mergesort1000
 
@@ -182,6 +186,31 @@ The runner pairs results by label, prints a table, and saves `results.csv`,
   from the same `-Group`/`-Only` set for meaningful numbers.
 - Cross-lane `RESULT|` mismatches are caught earlier by `bench.ps1` (`[XLANE]`)
   and by `scripts/edge-fuzz.ps1`, not by this gate.
+
+### Opt-in parallel lane (`-Group parallel`)
+
+`scripts/bench.ps1 -Group parallel` implements the separate parallel group promised
+in `docs/project/GOWAIT_IMPLEMENTATION_PLAN.md` §3.4. It is an opt-in lane and is
+never combined with the six lanes above.
+
+- It reads the `mode=run` rows of `test/parallel/manifest.txt` (QA-09-owned, read-only
+  here) and builds each fixture with `un build --parallel`, using `UV_BUILD_CACHE=0`
+  and a fresh temp output directory as in `scripts/gowait-parallel.ps1`. `mode=reject`
+  rows are not timed; they remain in the `gowait-parallel.ps1` gate.
+- Each case runs once as warmup and seven times timed. Wall-clock process time
+  (startup included) gives min / median / avg / max / stddev / ops. These numbers are
+  not comparable to the self-timed six-lane medians.
+- `RESULT|case|value` is parsed with the same normalized rule as
+  `scripts/gowait-parallel.ps1`: trim each `case=value`, sort and compare as a
+  multiset (order-free, duplicates preserved). Exit code and expected error text
+  are checked per row, and `RESULT|` stability across the seven runs is checked too.
+  Failures print `[BAD]` and exit 1; no six-lane count or threshold changes.
+- `-Only` filters fixture names (`-Only go_int,submit_set`). The group is exclusive:
+  combining it with other `-Group` values is rejected with exit 2.
+- Results go to `bench/results/<stamp>-parallel/parallel-results.csv` and
+  `parallel-results.md` (nothing is written with `-NoSave`). No `results.json` or
+  `results.csv` is produced, so `bench-report.ps1` and the `-Compare` baseline cannot
+  pick up this lane. `BENCHMARK.md` and the six-lane geomean stay untouched.
 
 ### Edge cases
 

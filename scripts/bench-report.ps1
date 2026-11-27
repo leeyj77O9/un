@@ -33,7 +33,12 @@ if (Test-Path $ResultsRoot) {
         }
     } | Sort-Object Stamp)
 }
-if ($runs.Count -eq 0) { Write-Error "no results.json found in bench/results"; exit 2 }
+if ($runs.Count -eq 0) {
+    # 문서화된 exit 2(비교할 결과 없음)를 유지한다. Write-Error는 $ErrorActionPreference="Stop"에서
+    # 예외로 바뀌어 exit 1로 끝나므로 게이트 실패(1)와 구분되지 않았다.
+    Write-Host "no results.json found in bench/results" -ForegroundColor Red
+    exit 2
+}
 
 function Esc([string]$s) { [System.Net.WebUtility]::HtmlEncode($s) }
 
