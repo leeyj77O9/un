@@ -1,31 +1,48 @@
-//! Minimal Debug Adapter Protocol server over stdio — bytecode-only phase 1.
+//! Minimal Debug Adapter Protocol server over stdio — bytecode-only phase 2.
 //!
 //! This is an **opt-in** CLI (`un dap`) and does not change any default
 //! execution path. The adapter accepts DAP's `Content-Length` framed JSON
-//! messages, launches scripts through the ordinary `un run` entry point as a
-//! child process, and forwards its stdout/stderr as `output` events.
+//! messages and launches the requested `.un` script as a child process. The
+//! child attaches the bytecode VM to a [`debug::Session`], so breakpoint,
+//! step and pause requests suspend the interpreter at an instruction boundary
+//! and publish a plain-data snapshot back to the adapter.
 //!
-//! Phase 1 deliberately stops short of debugger-grade control: the VM has no
-//! pause/step hooks and there are no native debug symbols, so requests that
-//! would need a suspended debuggee (`stackTrace`, `scopes`, `variables`,
-//! stepping, `evaluate`, …) answer with an explicit `unsupported` failure
-//! instead of returning fabricated empty results. Breakpoints are **verified
-//! against the `.unbc` source map** (source line -> instruction span) and are
-//! never "hit": they are a static mapping check only.
+//! The child uses a private line protocol (`UNDBG:` + JSON) on its stdout for
+//! control traffic; plain program output is forwarded as DAP `output` events.
+//! This keeps the adapter's own stdout free of script output, which would
+//! otherwise corrupt DAP framing (`io.write` flushes to process stdout).
+//!
+//! Phase 2 supports `stackTrace` / `scopes` / `variables` from the current VM
+//! frame, scope slots and globals, plus `continue` / `next` / `stepIn` /
+//! `stepOut` / `pause` at bytecode-PC granularity. Values are summarised and
+//! sensitive names are redacted; no object graph is executed while paused.
+//! Breakpoints are verified against the `.unbc` source map before being
+//! installed. Native symbols, DWARF and expression evaluation stay explicitly
+//! `unsupported` (phase 3).
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use unvm::json::write_json_string;
+use unvm::runtime::world;
 use unvm::source::Source;
+use unvm::vm::debug::{self, Command as DebugCommand, DebugSnapshot, Session};
+use unvm::vm::{Outcome, VM};
 
 const UNSUPPORTED_ID: i64 = 2001;
+const NOT_PAUSED_ID: i64 = 2002;
 const DRAIN_MS: u64 = 300;
+const POLL_MS: u64 = 20;
+const CHILD_MARKER: &str = "UNDBG:";
+const CHILD_ENV: &str = "UN_DAP_CHILD";
+const CHILD_PROGRAM_ENV: &str = "UN_DAP_PROGRAM";
 
 // ---- JSON (small self-contained reader/writer, same wire format as LSP) ---
 
@@ -73,6 +90,13 @@ impl Json {
     fn as_arr(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn as_obj(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(entries) => Some(entries),
             _ => None,
         }
     }
@@ -342,10 +366,12 @@ fn take_message(buffer: &mut Vec<u8>) -> Option<String> {
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-// ---- Debuggee supervision --------------------------------------------------
+// ---- Debuggee child --------------------------------------------------------
 
 enum AdapterEvent {
     Message(String),
+    CommandFromParent(Json),
+    ChildMessage(Json),
     InputClosed,
     Output { category: &'static str, text: String },
     DebuggeeExited { code: Option<i32> },
@@ -368,37 +394,370 @@ fn forward_output<R: Read>(stream: Option<R>, category: &'static str, tx: Sender
     }
 }
 
-/// Owns the child for its whole lifetime. A `()` on `kill_rx` requests a
-/// terminate (used by `disconnect`); exit is then reported to the protocol
-/// loop so it can emit `terminated` / `exited` before shutting down.
-fn monitor_child(mut child: Child, kill_rx: Receiver<()>, tx: Sender<AdapterEvent>) {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_tx = tx.clone();
-    let out_thread = thread::spawn(move || forward_output(stdout, "stdout", out_tx));
-    let err_tx = tx.clone();
-    let err_thread = thread::spawn(move || forward_output(stderr, "stderr", err_tx));
+fn finish_debuggee(session: &Session, events: &Sender<AdapterEvent>, code: i32) {
+    let text = world::stdout_text();
+    if !text.is_empty() {
+        world::stdout_clear();
+        session.push_output(&text);
+    }
+    debug::detach();
+    session.mark_done();
+    let _ = events.send(AdapterEvent::DebuggeeExited { code: Some(code) });
+}
 
-    loop {
-        match kill_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(()) => {
-                let _ = child.kill();
-                break;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(5)),
+/// Runs the script in-process under the debug session inside the child.
+/// `World` is thread local, so `native::init` and the compile/run path all
+/// happen on this thread.
+fn run_debuggee(program: String, session: Arc<Session>, events: Sender<AdapterEvent>) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    unvm::native::init(cwd.to_str().unwrap_or("."));
+    debug::attach(session.clone());
+
+    let text = match std::fs::read_to_string(&program) {
+        Ok(text) => text,
+        Err(error) => {
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("cannot read {program}: {error}\n"),
+            });
+            finish_debuggee(&session, &events, 1);
+            return;
         }
-        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-            break;
+    };
+    let source = Rc::new(Source::new(&program, &text));
+    let compiled = match unvm::runner::compile_source(&source) {
+        Ok(program) => program,
+        Err(error) => {
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("{}\n", error.message()),
+            });
+            finish_debuggee(&session, &events, 1);
+            return;
+        }
+    };
+    let mut vm = match VM::new(Rc::new(compiled), source.clone()) {
+        Ok(vm) => vm,
+        Err(message) => {
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("vm: {message}\n"),
+            });
+            finish_debuggee(&session, &events, 1);
+            return;
+        }
+    };
+
+    let outcome = vm.run();
+    let code = match outcome {
+        Outcome::Value(_) => 0,
+        Outcome::Error(error) => {
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("{}\n", error.display(&source)),
+            });
+            1
+        }
+        Outcome::Propagate(value, start, _length) => {
+            let error = unvm::error::LangError::new(start, 0, unvm::vm::err_message(&value));
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("{}\n", error.display(&source)),
+            });
+            1
+        }
+        Outcome::Return(_, start, _length) => {
+            let error = unvm::error::LangError::new(start, 0, "'->' outside function");
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("{}\n", error.display(&source)),
+            });
+            1
+        }
+        Outcome::Break(start, _length) | Outcome::Skip(start, _length) => {
+            let detail = if matches!(outcome, Outcome::Break(..)) {
+                "'break' outside loop"
+            } else {
+                "'skip' outside loop"
+            };
+            let error = unvm::error::LangError::new(start, 0, detail);
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("{}\n", error.display(&source)),
+            });
+            1
+        }
+        Outcome::Panic(value) => {
+            let _ = events.send(AdapterEvent::Output {
+                category: "stderr",
+                text: format!("{}\n", unvm::vm::panic_display(&value)),
+            });
+            1
+        }
+    };
+    finish_debuggee(&session, &events, code);
+}
+
+// ---- Snapshot wire format (child -> adapter) --------------------------------
+
+fn json_u64(value: Option<&Json>, key: &str) -> u64 {
+    value
+        .and_then(|object| object.get(key))
+        .and_then(Json::as_f64)
+        .unwrap_or(0.0) as u64
+}
+
+fn json_usize(value: Option<&Json>, key: &str) -> usize {
+    json_u64(value, key) as usize
+}
+
+fn json_text(value: Option<&Json>, key: &str) -> String {
+    value
+        .and_then(|object| object.get(key))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn snapshot_to_json(snapshot: &DebugSnapshot) -> Json {
+    let frames: Vec<Json> = snapshot
+        .frames
+        .iter()
+        .map(|frame| {
+            let scopes: Vec<Json> = frame
+                .scopes
+                .iter()
+                .map(|scope| {
+                    Json::obj(vec![
+                        ("name", Json::from(scope.name.as_str())),
+                        (
+                            "variables_reference",
+                            Json::Num(scope.variables_reference as f64),
+                        ),
+                        ("expensive", Json::Bool(scope.expensive)),
+                        (
+                            "named_variables",
+                            Json::Num(scope.named_variables as f64),
+                        ),
+                        (
+                            "indexed_variables",
+                            Json::Num(scope.indexed_variables as f64),
+                        ),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("id", Json::Num(frame.id as f64)),
+                ("name", Json::from(frame.name.as_str())),
+                ("path", Json::from(frame.path.as_str())),
+                ("line", Json::Num(frame.line as f64)),
+                ("column", Json::Num(frame.column as f64)),
+                ("scopes", Json::Arr(scopes)),
+            ])
+        })
+        .collect();
+    let refs: Vec<(String, Json)> = snapshot
+        .refs
+        .iter()
+        .map(|(reference, variables)| {
+            let variables: Vec<Json> = variables
+                .iter()
+                .map(|variable| {
+                    Json::obj(vec![
+                        ("name", Json::from(variable.name.as_str())),
+                        ("value", Json::from(variable.value.as_str())),
+                        ("type_name", Json::from(variable.type_name.as_str())),
+                        (
+                            "variables_reference",
+                            Json::Num(variable.variables_reference as f64),
+                        ),
+                    ])
+                })
+                .collect();
+            (reference.to_string(), Json::Arr(variables))
+        })
+        .collect();
+    Json::obj(vec![
+        ("reason", Json::from(snapshot.reason.as_str())),
+        ("thread_id", Json::Num(snapshot.thread_id as f64)),
+        (
+            "breakpoint_id",
+            match snapshot.breakpoint_id {
+                Some(id) => Json::Num(id as f64),
+                None => Json::Null,
+            },
+        ),
+        ("frames", Json::Arr(frames)),
+        ("refs", Json::Obj(refs)),
+    ])
+}
+
+fn snapshot_from_json(value: &Json) -> Option<DebugSnapshot> {
+    use unvm::vm::debug::{DebugFrame, DebugScope, DebugVariable};
+    let frames: Vec<DebugFrame> = value
+        .get("frames")?
+        .as_arr()?
+        .iter()
+        .map(|frame| DebugFrame {
+            id: json_u64(Some(frame), "id"),
+            name: json_text(Some(frame), "name"),
+            path: json_text(Some(frame), "path"),
+            line: json_usize(Some(frame), "line"),
+            column: json_usize(Some(frame), "column"),
+            scopes: frame
+                .get("scopes")
+                .and_then(Json::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .map(|scope| DebugScope {
+                    name: json_text(Some(scope), "name"),
+                    variables_reference: json_u64(Some(scope), "variables_reference"),
+                    expensive: scope
+                        .get("expensive")
+                        .is_some_and(|value| matches!(value, Json::Bool(true))),
+                    named_variables: json_usize(Some(scope), "named_variables"),
+                    indexed_variables: json_usize(Some(scope), "indexed_variables"),
+                })
+                .collect(),
+        })
+        .collect();
+    let mut refs = std::collections::BTreeMap::new();
+    if let Some(entries) = value.get("refs").and_then(Json::as_obj) {
+        for (key, variables) in entries {
+            let Ok(reference) = key.parse::<u64>() else {
+                continue;
+            };
+            let variables: Vec<DebugVariable> = variables
+                .as_arr()
+                .unwrap_or(&[])
+                .iter()
+                .map(|variable| DebugVariable {
+                    name: json_text(Some(variable), "name"),
+                    value: json_text(Some(variable), "value"),
+                    type_name: json_text(Some(variable), "type_name"),
+                    variables_reference: json_u64(Some(variable), "variables_reference"),
+                })
+                .collect();
+            refs.insert(reference, variables);
         }
     }
-    let _ = out_thread.join();
-    let _ = err_thread.join();
-    let code = child
-        .wait()
-        .ok()
-        .and_then(|status| status.code());
-    let _ = tx.send(AdapterEvent::DebuggeeExited { code });
+    Some(DebugSnapshot {
+        reason: json_text(Some(value), "reason"),
+        thread_id: json_u64(Some(value), "thread_id"),
+        breakpoint_id: value
+            .get("breakpoint_id")
+            .and_then(Json::as_f64)
+            .map(|id| id as i64),
+        frames,
+        refs,
+    })
+}
+
+fn child_emit(value: &Json) {
+    let mut out = io::stdout();
+    // Leading newline keeps a control record on its own line even when the
+    // previous script write did not end with one.
+    let _ = out.write_all(b"\n");
+    let _ = out.write_all(CHILD_MARKER.as_bytes());
+    let _ = out.write_all(to_json(value).as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+fn child_handle_command(message: &Json, session: &Session) {
+    match message.get("cmd").and_then(Json::as_str) {
+        Some("breakpoints") => {
+            let path = json_text(Some(message), "path");
+            let lines: Vec<usize> = message
+                .get("lines")
+                .and_then(Json::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|value| value.as_f64().map(|number| number as usize))
+                .collect();
+            let ids: Vec<i64> = message
+                .get("ids")
+                .and_then(Json::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|value| value.as_f64().map(|number| number as i64))
+                .collect();
+            session.set_breakpoints(&path, &lines, &ids);
+        }
+        Some("continue") => session.send_command(DebugCommand::Continue),
+        Some("next") => session.send_command(DebugCommand::Next),
+        Some("stepIn") => session.send_command(DebugCommand::StepIn),
+        Some("stepOut") => session.send_command(DebugCommand::StepOut),
+        Some("pause") => session.send_command(DebugCommand::Pause),
+        Some("disconnect") => session.send_command(DebugCommand::Detach),
+        _ => {}
+    }
+}
+
+/// Child-mode entry point: runs the VM with debug hooks and speaks the small
+/// `UNDBG:` line protocol to the adapter process.
+fn child_main() -> i32 {
+    let program = std::env::var(CHILD_PROGRAM_ENV).unwrap_or_default();
+    let session = Session::new();
+    let (tx, rx) = mpsc::channel::<AdapterEvent>();
+
+    let command_tx = tx.clone();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) if !line.trim().is_empty() => match parse_json(&line) {
+                    Ok(message) => {
+                        let _ = command_tx.send(AdapterEvent::CommandFromParent(message));
+                    }
+                    Err(error) => eprintln!("un-dap child: invalid command: {error}"),
+                },
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let worker_session = session.clone();
+    let worker_tx = tx.clone();
+    let _ = thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .name("un-dap-debuggee".to_string())
+        .spawn(move || run_debuggee(program, worker_session, worker_tx));
+
+    let mut ended = false;
+    while !ended {
+        match rx.recv_timeout(Duration::from_millis(POLL_MS)) {
+            Ok(AdapterEvent::CommandFromParent(message)) => {
+                child_handle_command(&message, &session);
+            }
+            Ok(AdapterEvent::Output { category, text }) => {
+                child_emit(&Json::obj(vec![
+                    ("type", Json::from("output")),
+                    ("category", Json::from(category)),
+                    ("text", Json::from(text.as_str())),
+                ]));
+            }
+            Ok(AdapterEvent::DebuggeeExited { code }) => {
+                child_emit(&Json::obj(vec![
+                    ("type", Json::from("exited")),
+                    ("code", Json::Num(code.unwrap_or(0) as f64)),
+                ]));
+                ended = true;
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(snapshot) = session.take_notice() {
+                    child_emit(&Json::obj(vec![
+                        ("type", Json::from("stopped")),
+                        ("snapshot", snapshot_to_json(&snapshot)),
+                    ]));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => ended = true,
+        }
+    }
+    0
 }
 
 // ---- Source-map verification -----------------------------------------------
@@ -423,7 +782,7 @@ fn load_image(path: &str) -> Result<ImageInfo, String> {
     Ok(ImageInfo { mapped_lines })
 }
 
-// ---- Server ----------------------------------------------------------------
+// ---- Adapter server --------------------------------------------------------
 
 struct Server {
     out: io::Stdout,
@@ -432,7 +791,8 @@ struct Server {
     next_breakpoint: i64,
     program: Option<String>,
     image: Option<ImageInfo>,
-    kill_tx: Option<Sender<()>>,
+    child_stdin: Option<ChildStdin>,
+    snapshot: Option<DebugSnapshot>,
     child_ended: bool,
     exited_emitted: bool,
     done: bool,
@@ -447,7 +807,8 @@ impl Server {
             next_breakpoint: 1,
             program: None,
             image: None,
-            kill_tx: None,
+            child_stdin: None,
+            snapshot: None,
             child_ended: false,
             exited_emitted: false,
             done: false,
@@ -500,11 +861,7 @@ impl Server {
         ]));
     }
 
-    fn unsupported(&mut self, request_seq: i64, command: &str) {
-        let detail = format!(
-            "unsupported in bytecode-only DAP phase 1: {command} needs a paused debuggee; \
-             the VM has no pause/step hooks and no native debug symbols"
-        );
+    fn error_response(&mut self, request_seq: i64, command: &str, id: i64, detail: &str) {
         self.respond_command(
             request_seq,
             command,
@@ -512,12 +869,28 @@ impl Server {
             Json::obj(vec![(
                 "error",
                 Json::obj(vec![
-                    ("id", Json::Num(UNSUPPORTED_ID as f64)),
-                    ("format", Json::from(detail.as_str())),
+                    ("id", Json::Num(id as f64)),
+                    ("format", Json::from(detail)),
                 ]),
             )]),
-            Some(&detail),
+            Some(detail),
         );
+    }
+
+    fn unsupported(&mut self, request_seq: i64, command: &str) {
+        let detail = format!(
+            "unsupported in bytecode-only DAP phase 2: {command} needs native \
+             symbols / DWARF (deferred to phase 3)"
+        );
+        self.error_response(request_seq, command, UNSUPPORTED_ID, &detail);
+    }
+
+    fn not_paused(&mut self, request_seq: i64, command: &str) {
+        let detail = format!(
+            "bytecode-only DAP phase 2: {command} requires a paused debuggee; \
+             wait for a `stopped` event"
+        );
+        self.error_response(request_seq, command, NOT_PAUSED_ID, &detail);
     }
 
     fn image_for(&mut self, path: Option<&str>) -> Option<&ImageInfo> {
@@ -532,6 +905,16 @@ impl Server {
         self.image.as_ref()
     }
 
+    fn send_child_command(&mut self, message: &Json) {
+        let Some(stdin) = self.child_stdin.as_mut() else {
+            return;
+        };
+        let mut line = to_json(message);
+        line.push('\n');
+        let _ = stdin.write_all(line.as_bytes());
+        let _ = stdin.flush();
+    }
+
     fn handle(&mut self, message: Json) {
         let command = message
             .get("command")
@@ -542,8 +925,6 @@ impl Server {
             .get("seq")
             .and_then(Json::as_f64)
             .unwrap_or(0.0) as i64;
-        // DAP notifications have `"type": "event"`. Treat a message without a
-        // type as a request so hand-written/smoke clients work too.
         if matches!(message.get("type").and_then(Json::as_str), Some("event")) {
             return;
         }
@@ -585,7 +966,7 @@ impl Server {
                     Json::obj(vec![(
                         "threads",
                         Json::Arr(vec![Json::obj(vec![
-                            ("id", Json::Num(1.0)),
+                            ("id", Json::Num(debug::THREAD_ID as f64)),
                             ("name", Json::from("un main")),
                         ])]),
                     )]),
@@ -593,26 +974,19 @@ impl Server {
                 );
             }
             "disconnect" => {
+                self.send_child_command(&Json::obj(vec![("cmd", Json::from("disconnect"))]));
                 self.respond_command(request_seq, &command, true, Json::Obj(Vec::new()), None);
-                if let Some(kill) = &self.kill_tx {
-                    let _ = kill.send(());
-                }
-                if !self.child_ended && !self.exited_emitted {
-                    self.event("terminated", Json::Obj(Vec::new()));
-                    self.child_ended = true;
-                }
                 self.done = true;
             }
-            // These all require a suspended VM; see module docs.
-            "stackTrace"
-            | "scopes"
-            | "variables"
-            | "continue"
-            | "next"
-            | "stepIn"
-            | "stepOut"
-            | "pause"
-            | "evaluate"
+            "stackTrace" => self.stack_trace(request_seq, &command, arguments),
+            "scopes" => self.scopes(request_seq, &command, arguments),
+            "variables" => self.variables(request_seq, &command, arguments),
+            "continue" => self.run_command(request_seq, &command),
+            "next" => self.run_command(request_seq, &command),
+            "stepIn" => self.run_command(request_seq, &command),
+            "stepOut" => self.run_command(request_seq, &command),
+            "pause" => self.run_command(request_seq, &command),
+            "evaluate"
             | "setExpression"
             | "setExceptionBreakpoints"
             | "setFunctionBreakpoints"
@@ -622,13 +996,7 @@ impl Server {
             | "attach" => self.unsupported(request_seq, &command),
             unknown => {
                 let detail = format!("unknown DAP command: {unknown}");
-                self.respond_command(
-                    request_seq,
-                    &command,
-                    false,
-                    Json::Obj(Vec::new()),
-                    Some(&detail),
-                );
+                self.error_response(request_seq, &command, UNSUPPORTED_ID, &detail);
             }
         }
     }
@@ -645,12 +1013,11 @@ impl Server {
             .or_else(|| self.program.as_deref())
             .map(str::to_string);
         let Some(program) = program else {
-            self.respond_command(
+            self.error_response(
                 request_seq,
                 command,
-                false,
-                Json::Obj(Vec::new()),
-                Some("launch requires arguments.program (path to a .un script)"),
+                UNSUPPORTED_ID,
+                "launch requires arguments.program (path to a .un script)",
             );
             return;
         };
@@ -663,38 +1030,70 @@ impl Server {
 
         let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("un.exe"));
         let child = Command::new(executable)
-            .arg("run")
-            .arg(&program)
-            .stdin(Stdio::null())
+            .arg("dap")
+            .env(CHILD_ENV, "1")
+            .env(CHILD_PROGRAM_ENV, &program)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
         match child {
-            Ok(child) => {
-                let (kill_tx, kill_rx) = mpsc::channel();
-                let events = self.events.clone();
-                thread::spawn(move || monitor_child(child, kill_rx, events));
-                self.kill_tx = Some(kill_tx);
+            Ok(mut child) => {
+                if let Some(stdin) = child.stdin.take() {
+                    self.child_stdin = Some(stdin);
+                }
+                let stdout = child.stdout.take();
+                let stdout_tx = self.events.clone();
+                thread::spawn(move || {
+                    let Some(stdout) = stdout else {
+                        return;
+                    };
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else {
+                            break;
+                        };
+                        if let Some(body) = line.strip_prefix(CHILD_MARKER) {
+                            match parse_json(body) {
+                                Ok(message) => {
+                                    let _ = stdout_tx.send(AdapterEvent::ChildMessage(message));
+                                }
+                                Err(error) => eprintln!("un-dap: bad child message: {error}"),
+                            }
+                        } else if !line.is_empty() {
+                            let _ = stdout_tx.send(AdapterEvent::Output {
+                                category: "stdout",
+                                text: format!("{line}\n"),
+                            });
+                        }
+                    }
+                });
+                let stderr = child.stderr.take();
+                let stderr_tx = self.events.clone();
+                thread::spawn(move || forward_output(stderr, "stderr", stderr_tx));
+                let exit_tx = self.events.clone();
+                thread::spawn(move || {
+                    let code = child
+                        .wait()
+                        .ok()
+                        .and_then(|status| status.code());
+                    let _ = exit_tx.send(AdapterEvent::DebuggeeExited { code });
+                });
                 self.respond_command(request_seq, command, true, Json::Obj(Vec::new()), None);
             }
             Err(error) => {
-                let detail = format!("cannot start `un run {program}`: {error}");
-                self.respond_command(
-                    request_seq,
-                    command,
-                    false,
-                    Json::Obj(Vec::new()),
-                    Some(&detail),
-                );
+                let detail = format!("cannot start debuggee: {error}");
+                self.error_response(request_seq, command, UNSUPPORTED_ID, &detail);
             }
         }
     }
 
     fn set_breakpoints(&mut self, request_seq: i64, command: &str, arguments: Option<&Json>) {
-        let source_path = arguments
+        let source_path: Option<String> = arguments
             .and_then(|args| args.get("source"))
             .and_then(|source| source.get("path"))
-            .and_then(Json::as_str);
+            .and_then(Json::as_str)
+            .map(str::to_string)
+            .or_else(|| self.program.clone());
         let mut lines: Vec<i64> = arguments
             .and_then(|args| args.get("breakpoints"))
             .and_then(Json::as_arr)
@@ -722,15 +1121,21 @@ impl Server {
         }
 
         let verified_lines: Option<BTreeSet<usize>> = self
-            .image_for(source_path)
+            .image_for(source_path.as_deref())
             .map(|image| image.mapped_lines.clone());
+        let mut installed_lines = Vec::new();
+        let mut installed_ids = Vec::new();
         let breakpoints: Vec<Json> = lines
             .iter()
             .map(|line| {
                 let id = self.next_breakpoint;
                 self.next_breakpoint += 1;
                 let (verified, message) = match &verified_lines {
-                    Some(lines) if lines.contains(&(*line as usize)) => (true, None),
+                    Some(lines) if lines.contains(&(*line as usize)) => {
+                        installed_lines.push(*line as usize);
+                        installed_ids.push(id);
+                        (true, None)
+                    }
                     Some(_) => (
                         false,
                         Some(format!(
@@ -748,7 +1153,7 @@ impl Server {
                     ("verified".to_string(), Json::Bool(verified)),
                     ("line".to_string(), Json::Num(*line as f64)),
                 ];
-                if let Some(path) = source_path {
+                if let Some(path) = source_path.as_deref() {
                     fields.push((
                         "source".to_string(),
                         Json::obj(vec![("path", Json::from(path))]),
@@ -767,6 +1172,181 @@ impl Server {
             Json::obj(vec![("breakpoints", Json::Arr(breakpoints))]),
             None,
         );
+        self.send_child_command(&Json::obj(vec![
+            ("cmd", Json::from("breakpoints")),
+            (
+                "path",
+                Json::from(source_path.as_deref().unwrap_or("")),
+            ),
+            (
+                "lines",
+                Json::Arr(installed_lines.iter().map(|line| Json::Num(*line as f64)).collect()),
+            ),
+            (
+                "ids",
+                Json::Arr(installed_ids.iter().map(|id| Json::Num(*id as f64)).collect()),
+            ),
+        ]));
+    }
+
+    fn run_command(&mut self, request_seq: i64, command: &str) {
+        self.send_child_command(&Json::obj(vec![("cmd", Json::from(command))]));
+        let body = if command == "continue" {
+            Json::obj(vec![("allThreadsContinued", Json::Bool(true))])
+        } else {
+            Json::Obj(Vec::new())
+        };
+        self.respond_command(request_seq, command, true, body, None);
+    }
+
+    fn stack_trace(&mut self, request_seq: i64, command: &str, arguments: Option<&Json>) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            self.not_paused(request_seq, command);
+            return;
+        };
+        let start = arguments
+            .and_then(|args| args.get("startFrame"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        let levels = arguments
+            .and_then(|args| args.get("levels"))
+            .and_then(Json::as_f64)
+            .map(|value| value.max(0.0) as usize);
+        let total = snapshot.frames.len();
+        let frames: Vec<Json> = snapshot
+            .frames
+            .iter()
+            .skip(start)
+            .take(levels.unwrap_or(usize::MAX))
+            .map(|frame| {
+                let file_name = Path::new(&frame.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| frame.path.clone());
+                Json::obj(vec![
+                    ("id", Json::Num(frame.id as f64)),
+                    ("name", Json::from(frame.name.as_str())),
+                    (
+                        "source",
+                        Json::obj(vec![
+                            ("path", Json::from(frame.path.as_str())),
+                            ("name", Json::from(file_name)),
+                        ]),
+                    ),
+                    ("line", Json::Num(frame.line as f64)),
+                    ("column", Json::Num(frame.column as f64)),
+                ])
+            })
+            .collect();
+        self.respond_command(
+            request_seq,
+            command,
+            true,
+            Json::obj(vec![
+                ("stackFrames", Json::Arr(frames)),
+                ("totalFrames", Json::Num(total as f64)),
+            ]),
+            None,
+        );
+    }
+
+    fn scopes(&mut self, request_seq: i64, command: &str, arguments: Option<&Json>) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            self.not_paused(request_seq, command);
+            return;
+        };
+        let frame_id = arguments
+            .and_then(|args| args.get("frameId"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0) as u64;
+        let Some(frame) = snapshot.frames.iter().find(|frame| frame.id == frame_id) else {
+            let detail = format!("unknown frameId {frame_id}");
+            self.error_response(request_seq, command, NOT_PAUSED_ID, &detail);
+            return;
+        };
+        let scopes: Vec<Json> = frame
+            .scopes
+            .iter()
+            .map(|scope| {
+                Json::obj(vec![
+                    ("name", Json::from(scope.name.as_str())),
+                    (
+                        "presentationHint",
+                        Json::from(if scope.name == "Locals" {
+                            "locals"
+                        } else {
+                            "globals"
+                        }),
+                    ),
+                    (
+                        "variablesReference",
+                        Json::Num(scope.variables_reference as f64),
+                    ),
+                    ("expensive", Json::Bool(scope.expensive)),
+                    ("namedVariables", Json::Num(scope.named_variables as f64)),
+                    ("indexedVariables", Json::Num(scope.indexed_variables as f64)),
+                ])
+            })
+            .collect();
+        self.respond_command(
+            request_seq,
+            command,
+            true,
+            Json::obj(vec![("scopes", Json::Arr(scopes))]),
+            None,
+        );
+    }
+
+    fn variables(&mut self, request_seq: i64, command: &str, arguments: Option<&Json>) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            self.not_paused(request_seq, command);
+            return;
+        };
+        let reference = arguments
+            .and_then(|args| args.get("variablesReference"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0) as u64;
+        let Some(variables) = snapshot.refs.get(&reference) else {
+            let detail = format!("unknown variablesReference {reference}");
+            self.error_response(request_seq, command, NOT_PAUSED_ID, &detail);
+            return;
+        };
+        let variables: Vec<Json> = variables
+            .iter()
+            .map(|variable| {
+                Json::obj(vec![
+                    ("name", Json::from(variable.name.as_str())),
+                    ("value", Json::from(variable.value.as_str())),
+                    ("type", Json::from(variable.type_name.as_str())),
+                    (
+                        "variablesReference",
+                        Json::Num(variable.variables_reference as f64),
+                    ),
+                ])
+            })
+            .collect();
+        self.respond_command(
+            request_seq,
+            command,
+            true,
+            Json::obj(vec![
+                ("variables", Json::Arr(variables)),
+                ("namedVariables", Json::Num(snapshot.refs[&reference].len() as f64)),
+            ]),
+            None,
+        );
+    }
+
+    fn emit_stopped(&mut self, snapshot: &DebugSnapshot) {
+        let mut body = vec![
+            ("reason", Json::from(snapshot.reason.as_str())),
+            ("threadId", Json::Num(snapshot.thread_id as f64)),
+        ];
+        if let Some(id) = snapshot.breakpoint_id {
+            body.push(("hitBreakpointIds", Json::Arr(vec![Json::Num(id as f64)])));
+        }
+        self.event("stopped", Json::obj(body));
     }
 
     fn process_event(&mut self, event: AdapterEvent) {
@@ -774,6 +1354,26 @@ impl Server {
             AdapterEvent::Message(body) => match parse_json(&body) {
                 Ok(message) => self.handle(message),
                 Err(error) => eprintln!("un-dap: invalid JSON message: {error}"),
+            },
+            AdapterEvent::ChildMessage(message) => match message.get("type").and_then(Json::as_str) {
+                Some("stopped") => {
+                    if let Some(snapshot) = message.get("snapshot").and_then(snapshot_from_json) {
+                        self.snapshot = Some(snapshot.clone());
+                        self.emit_stopped(&snapshot);
+                    }
+                }
+                Some("output") => {
+                    let category = json_text(Some(&message), "category");
+                    let text = json_text(Some(&message), "text");
+                    self.event(
+                        "output",
+                        Json::obj(vec![
+                            ("category", Json::from(category.as_str())),
+                            ("output", Json::from(text.as_str())),
+                        ]),
+                    );
+                }
+                _ => {}
             },
             AdapterEvent::Output { category, text } => {
                 self.event("output", Json::obj(vec![("category", Json::from(category)), ("output", Json::from(text))]));
@@ -783,7 +1383,7 @@ impl Server {
                     self.emit_completion(code);
                 }
             }
-            AdapterEvent::InputClosed => self.done = true,
+            AdapterEvent::CommandFromParent(_) | AdapterEvent::InputClosed => self.done = true,
         }
     }
 
@@ -800,10 +1400,13 @@ impl Server {
     }
 }
 
-/// Entry point used by `un dap` in `main.rs`.
+/// Adapter entry point used by `un dap` in `main.rs`.
 pub fn run() -> i32 {
-    let (tx, rx) = mpsc::channel::<AdapterEvent>();
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return child_main();
+    }
 
+    let (tx, rx) = mpsc::channel::<AdapterEvent>();
     let stdin_tx = tx.clone();
     thread::spawn(move || {
         let stdin = io::stdin();
@@ -832,22 +1435,21 @@ pub fn run() -> i32 {
 
     let mut server = Server::new(tx);
     while !server.done {
-        match rx.recv() {
+        match rx.recv_timeout(Duration::from_millis(POLL_MS)) {
             Ok(event) => server.process_event(event),
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
         }
     }
 
-    // On disconnect the monitor may need a few milliseconds to kill/reap the
-    // child and deliver its final events before the adapter process exits.
-    if server.done && !server.exited_emitted && server.kill_tx.is_some() {
+    // On disconnect the child may need a few milliseconds to observe the
+    // detach command and deliver its final events before the adapter exits.
+    if server.done && !server.exited_emitted && server.child_stdin.is_some() {
         let deadline = Instant::now() + Duration::from_millis(DRAIN_MS);
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(remaining) {
                 Ok(event) => server.process_event(event),
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
             }
             if server.exited_emitted {
                 break;
@@ -857,4 +1459,75 @@ pub fn run() -> i32 {
     // The debuggee's status is reported via the DAP `exited` event; the
     // adapter itself exits cleanly after a normal protocol shutdown.
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_json_roundtrip() {
+        let text = r#"{"seq":3,"command":"launch","arguments":{"program":"x.un","lines":[1,2]},"ok":true}"#;
+        let value = parse_json(text).expect("valid json");
+        assert_eq!(value.get("command").and_then(Json::as_str), Some("launch"));
+        assert_eq!(value.get("arguments").and_then(|a| a.get("lines")).and_then(Json::as_arr).map(|a| a.len()), Some(2));
+        let encoded = to_json(&value);
+        assert_eq!(parse_json(&encoded).unwrap().get("seq").and_then(Json::as_f64), Some(3.0));
+    }
+
+    #[test]
+    fn take_message_waits_for_full_body() {
+        let body = r#"{"command":"threads"}"#;
+        let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let mut buffer = frame.as_bytes()[..frame.len() - 2].to_vec();
+        assert_eq!(take_message(&mut buffer), None);
+        buffer.extend_from_slice(&frame.as_bytes()[frame.len() - 2..]);
+        assert_eq!(take_message(&mut buffer).as_deref(), Some(body));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn numbers_are_written_as_integers() {
+        assert_eq!(to_json(&Json::Num(42.0)), "42");
+        assert_eq!(to_json(&Json::Bool(false)), "false");
+        assert_eq!(to_json(&Json::Null), "null");
+    }
+
+    #[test]
+    fn snapshot_wire_roundtrip() {
+        use unvm::vm::debug::{DebugFrame, DebugScope, DebugVariable};
+        let snapshot = DebugSnapshot {
+            reason: "breakpoint".to_string(),
+            thread_id: debug::THREAD_ID,
+            breakpoint_id: Some(7),
+            frames: vec![DebugFrame {
+                id: 1,
+                name: "<module>".to_string(),
+                path: "x.un".to_string(),
+                line: 3,
+                column: 1,
+                scopes: vec![DebugScope {
+                    name: "Locals".to_string(),
+                    variables_reference: 1,
+                    expensive: false,
+                    named_variables: 1,
+                    indexed_variables: 0,
+                }],
+            }],
+            refs: std::collections::BTreeMap::from([(
+                1u64,
+                vec![DebugVariable {
+                    name: "x".to_string(),
+                    value: "1".to_string(),
+                    type_name: "int".to_string(),
+                    variables_reference: 0,
+                }],
+            )]),
+        };
+        let decoded = snapshot_from_json(&snapshot_to_json(&snapshot)).expect("roundtrip");
+        assert_eq!(decoded.reason, "breakpoint");
+        assert_eq!(decoded.breakpoint_id, Some(7));
+        assert_eq!(decoded.frames[0].line, 3);
+        assert_eq!(decoded.refs[&1][0].value, "1");
+    }
 }

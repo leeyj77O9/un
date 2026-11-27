@@ -23,6 +23,647 @@ use crate::runtime::types::{self, Types};
 use crate::runtime::world;
 use crate::source::Source;
 
+/// Bytecode-level pause/step support for the opt-in DAP adapter.
+///
+/// The whole mechanism is dormant unless `attach` is called: `is_active()` is
+/// a single relaxed atomic load and the dispatch hook returns immediately.
+/// The normal `un run` path therefore keeps its existing behaviour and emits
+/// no debug state at all. No opcode, `.unbc` or runtime ABI is involved — the
+/// snapshot published here is plain owned data that can cross to the adapter
+/// thread.
+pub mod debug {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use crate::bytecode::PROTO_FUNCTION;
+    use crate::runtime::obj::{self, Obj, Payload};
+    use crate::runtime::{context, scope, world};
+
+    use super::VM;
+
+    /// Debuggee thread id exposed to DAP (the bytecode VM is single-threaded).
+    pub const THREAD_ID: u64 = 1;
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static SESSION: RefCell<Option<Arc<Session>>> = const { RefCell::new(None) };
+    }
+
+    /// Attach the current thread's VM dispatch to a DAP session.
+    pub fn attach(session: Arc<Session>) {
+        SESSION.with(|cell| *cell.borrow_mut() = Some(session));
+        ACTIVE.store(true, Ordering::SeqCst);
+    }
+
+    /// Detach on the debuggee thread. Every VM on that thread returns to the
+    /// ordinary dispatch behaviour afterwards.
+    pub fn detach() {
+        ACTIVE.store(false, Ordering::SeqCst);
+        SESSION.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    #[inline]
+    pub fn is_active() -> bool {
+        ACTIVE.load(Ordering::Relaxed)
+    }
+
+    /// Called once per bytecode instruction. `true` asks the interpreter to
+    /// abandon the current proto (disconnect); inactive sessions cost one
+    /// atomic load.
+    pub(crate) fn hook(vm: &VM, ip: usize) -> bool {
+        if !is_active() {
+            return false;
+        }
+        SESSION.with(|cell| {
+            let borrowed = cell.borrow();
+            match borrowed.as_ref() {
+                Some(session) => session.on_instruction(vm, ip),
+                None => false,
+            }
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Command {
+        Continue,
+        Next,
+        StepIn,
+        StepOut,
+        Pause,
+        Detach,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DebugVariable {
+        pub name: String,
+        pub value: String,
+        pub type_name: String,
+        pub variables_reference: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DebugScope {
+        pub name: String,
+        pub variables_reference: u64,
+        pub expensive: bool,
+        pub named_variables: usize,
+        pub indexed_variables: usize,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DebugFrame {
+        pub id: u64,
+        pub name: String,
+        pub path: String,
+        pub line: usize,
+        pub column: usize,
+        pub scopes: Vec<DebugScope>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DebugSnapshot {
+        pub reason: String,
+        pub thread_id: u64,
+        pub breakpoint_id: Option<i64>,
+        pub frames: Vec<DebugFrame>,
+        /// `variablesReference -> variables` for scopes and expandable values.
+        pub refs: BTreeMap<u64, Vec<DebugVariable>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StepKind {
+        /// Step over: stop when the caller frame gets shallower, or the line
+        /// changes in the same frame.
+        Over { depth: usize, line: usize },
+        /// Step into: stop at the next instruction on a different source line
+        /// in any frame.
+        Into { line: usize },
+        /// Step out: stop when the frame count drops below the current one.
+        Out { depth: usize },
+        /// Pause: stop at the next instruction unconditionally.
+        Pause,
+    }
+
+    #[derive(Default)]
+    struct State {
+        breakpoints: BTreeMap<(String, usize), i64>,
+        command: Option<Command>,
+        step: Option<StepKind>,
+        stopped: bool,
+        done: bool,
+        snapshot: Option<DebugSnapshot>,
+        notice_pending: bool,
+        output: String,
+        next_ref: u64,
+        /// Suppress re-hitting the breakpoint we just resumed from. A source
+        /// line can own several bytecode instructions, so suppression lasts
+        /// until execution reaches a different line; loops can then hit it
+        /// again on the next visit.
+        last_stop: Option<(String, usize)>,
+    }
+
+    /// Shared, thread-safe control block. The adapter owns an `Arc`; the
+    /// debuggee thread installs another `Arc` through `attach`.
+    pub struct Session {
+        state: Mutex<State>,
+        wake: Condvar,
+    }
+
+    impl Session {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(State::default()),
+                wake: Condvar::new(),
+            })
+        }
+
+        /// Replace the breakpoint set for one source path. `lines` and `ids`
+        /// are parallel arrays assigned by the adapter.
+        pub fn set_breakpoints(&self, path: &str, lines: &[usize], ids: &[i64]) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.breakpoints.retain(|(p, _), _| p != path);
+            for (line, id) in lines.iter().zip(ids.iter()) {
+                st.breakpoints.insert((path.to_string(), *line), *id);
+            }
+            self.wake.notify_all();
+        }
+
+        pub fn send_command(&self, command: Command) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.command = Some(command);
+            if command != Command::Detach {
+                st.snapshot = None;
+                st.notice_pending = false;
+            }
+            self.wake.notify_all();
+        }
+
+        /// Snapshot of the most recent stop, if the debuggee is still paused.
+        pub fn current_snapshot(&self) -> Option<DebugSnapshot> {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot
+                .clone()
+        }
+
+        /// Take a newly published stop for the adapter's event loop.
+        pub fn take_notice(&self) -> Option<DebugSnapshot> {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.notice_pending {
+                return None;
+            }
+            st.notice_pending = false;
+            st.snapshot.clone()
+        }
+
+        pub fn is_stopped(&self) -> bool {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
+        }
+
+        pub fn push_output(&self, text: &str) {
+            if text.is_empty() {
+                return;
+            }
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .output
+                .push_str(text);
+        }
+
+        pub fn take_output(&self) -> String {
+            std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).output)
+        }
+
+        pub fn mark_done(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.done = true;
+            self.wake.notify_all();
+        }
+
+        fn on_instruction(&self, vm: &VM, ip: usize) -> bool {
+            let source = context::source(&vm.ctx);
+            let (start, _length) = vm.proto().source_map_at(ip).unwrap_or((0, 0));
+            let line = source.get_line(start);
+            let path = source.path.clone();
+            let depth = context::frame_count(&vm.ctx);
+            let here = (path.clone(), line);
+
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.done {
+                    return true;
+                }
+                if let Some(command) = st.command.take() {
+                    match command {
+                        Command::Continue => {
+                            st.step = None;
+                            st.stopped = false;
+                            st.last_stop = Some(here.clone());
+                        }
+                        Command::Next => {
+                            st.step = Some(StepKind::Over { depth, line });
+                            st.stopped = false;
+                            st.last_stop = Some(here.clone());
+                        }
+                        Command::StepIn => {
+                            st.step = Some(StepKind::Into { line });
+                            st.stopped = false;
+                            st.last_stop = Some(here.clone());
+                        }
+                        Command::StepOut => {
+                            st.step = Some(StepKind::Out { depth });
+                            st.stopped = false;
+                            st.last_stop = Some(here.clone());
+                        }
+                        Command::Pause => {
+                            st.step = Some(StepKind::Pause);
+                            st.last_stop = Some(here.clone());
+                        }
+                        Command::Detach => {
+                            st.done = true;
+                            return true;
+                        }
+                    }
+                }
+                if st.stopped {
+                    st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+
+                let suppressed = st
+                    .last_stop
+                    .as_ref()
+                    .is_some_and(|(stop_path, stop_line)| stop_path == &path && *stop_line == line);
+                if !suppressed {
+                    st.last_stop = None;
+                }
+                let breakpoint = if suppressed {
+                    None
+                } else {
+                    st.breakpoints.get(&here).copied()
+                };
+                let stepped = match st.step {
+                    Some(StepKind::Over { depth: d, line: l }) => {
+                        depth < d || (depth == d && line != l)
+                    }
+                    Some(StepKind::Into { line: l }) => line != l,
+                    Some(StepKind::Out { depth: d }) => depth < d,
+                    Some(StepKind::Pause) => true,
+                    None => false,
+                };
+                if breakpoint.is_none() && !stepped {
+                    return false;
+                }
+
+                // A requested step wins over a breakpoint at the same PC:
+                // the client asked for `next`/`stepIn`/`stepOut`, so reporting
+                // "breakpoint" would misdescribe why the debuggee stopped.
+                let reason = if st.step.is_some() {
+                    if matches!(st.step, Some(StepKind::Pause)) {
+                        "pause"
+                    } else {
+                        "step"
+                    }
+                } else {
+                    "breakpoint"
+                };
+                let snapshot = build_snapshot(vm, reason, breakpoint, &mut st);
+                st.snapshot = Some(snapshot);
+                st.notice_pending = true;
+                st.stopped = true;
+                st.step = None;
+                st.last_stop = Some(here);
+                let text = world::stdout_text();
+                if !text.is_empty() {
+                    world::stdout_clear();
+                    st.output.push_str(&text);
+                }
+                self.wake.notify_all();
+                return false;
+            }
+        }
+    }
+
+    const MAX_TEXT: usize = 240;
+    const MAX_CHILDREN: usize = 32;
+    const MAX_DEPTH: usize = 2;
+
+    fn clip(text: String) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= MAX_TEXT {
+            return text;
+        }
+        let head: String = chars[..MAX_TEXT].iter().collect();
+        format!("{head}…")
+    }
+
+    fn alloc_ref(
+        refs: &mut BTreeMap<u64, Vec<DebugVariable>>,
+        next_ref: &mut u64,
+        variables: Vec<DebugVariable>,
+    ) -> u64 {
+        let id = *next_ref;
+        *next_ref += 1;
+        refs.insert(id, variables);
+        id
+    }
+
+    fn more_variable(count: usize) -> DebugVariable {
+        DebugVariable {
+            name: "…".to_string(),
+            value: format!("<{count} more>"),
+            type_name: String::new(),
+            variables_reference: 0,
+        }
+    }
+
+    fn key_text(value: &Obj) -> String {
+        match obj::payload(value) {
+            Payload::Int(v) => v.to_string(),
+            Payload::Float(v) => v.to_string(),
+            Payload::Bool(v) => v.to_string(),
+            Payload::Str(s) => s.to_string(),
+            _ => "<key>".to_string(),
+        }
+    }
+
+    /// Name/value pair for one slot. Sensitive names are redacted before any
+    /// value inspection; object values are summarised rather than stringified.
+    fn summarize_var(
+        name: &str,
+        value: &Obj,
+        depth: usize,
+        refs: &mut BTreeMap<u64, Vec<DebugVariable>>,
+        next_ref: &mut u64,
+    ) -> DebugVariable {
+        let type_name = obj::type_name(value).to_string();
+        let lowered = name.to_ascii_lowercase();
+        let sensitive = [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "api_key",
+            "apikey",
+            "credential",
+            "private_key",
+            "auth",
+        ]
+        .iter()
+        .any(|needle| lowered.contains(needle));
+        if sensitive {
+            return DebugVariable {
+                name: name.to_string(),
+                value: "<redacted>".to_string(),
+                type_name,
+                variables_reference: 0,
+            };
+        }
+        let (text, children) = summarize_value(value, depth, refs, next_ref);
+        let variables_reference = match children {
+            Some(children) => alloc_ref(refs, next_ref, children),
+            None => 0,
+        };
+        DebugVariable {
+            name: name.to_string(),
+            value: text,
+            type_name,
+            variables_reference,
+        }
+    }
+
+    fn summarize_value(
+        value: &Obj,
+        depth: usize,
+        refs: &mut BTreeMap<u64, Vec<DebugVariable>>,
+        next_ref: &mut u64,
+    ) -> (String, Option<Vec<DebugVariable>>) {
+        let expand = depth < MAX_DEPTH;
+        match obj::payload(value) {
+            Payload::Int(v) => (v.to_string(), None),
+            Payload::Float(v) => (v.to_string(), None),
+            Payload::Bool(v) => (v.to_string(), None),
+            Payload::Str(s) => (format!("\"{}\"", clip(s.to_string())), None),
+            Payload::Date(v) => (format!("date({v})"), None),
+            Payload::Enu(v) => (format!("enum({v})"), None),
+            Payload::Bytes(bytes) => {
+                let mut children = Vec::new();
+                if expand {
+                    for (index, byte) in bytes.iter().take(MAX_CHILDREN).enumerate() {
+                        children.push(DebugVariable {
+                            name: format!("[{index}]"),
+                            value: byte.to_string(),
+                            type_name: "int".to_string(),
+                            variables_reference: 0,
+                        });
+                    }
+                    if bytes.len() > MAX_CHILDREN {
+                        children.push(more_variable(bytes.len() - MAX_CHILDREN));
+                    }
+                }
+                (
+                    format!("<bytes len={}>", bytes.len()),
+                    expand.then_some(children),
+                )
+            }
+            Payload::List(items) => {
+                let items = items.borrow();
+                let mut children = Vec::new();
+                if expand {
+                    for (index, item) in items.iter().take(MAX_CHILDREN).enumerate() {
+                        children.push(summarize_var(
+                            &format!("[{index}]"),
+                            item,
+                            depth + 1,
+                            refs,
+                            next_ref,
+                        ));
+                    }
+                    if items.len() > MAX_CHILDREN {
+                        children.push(more_variable(items.len() - MAX_CHILDREN));
+                    }
+                }
+                (
+                    format!("<list len={}>", items.len()),
+                    expand.then_some(children),
+                )
+            }
+            Payload::Dict(map) => {
+                let map = map.borrow();
+                let mut children = Vec::new();
+                if expand {
+                    for (key, item) in map.iter_pairs().take(MAX_CHILDREN) {
+                        children.push(summarize_var(
+                            &key_text(key),
+                            item,
+                            depth + 1,
+                            refs,
+                            next_ref,
+                        ));
+                    }
+                    if map.len() > MAX_CHILDREN {
+                        children.push(more_variable(map.len() - MAX_CHILDREN));
+                    }
+                }
+                (
+                    format!("<dict len={}>", map.len()),
+                    expand.then_some(children),
+                )
+            }
+            Payload::Set(map) => {
+                let map = map.borrow();
+                let mut children = Vec::new();
+                if expand {
+                    for (index, key) in map.iter_pairs().take(MAX_CHILDREN).enumerate() {
+                        children.push(summarize_var(
+                            &format!("[{index}]"),
+                            key.0,
+                            depth + 1,
+                            refs,
+                            next_ref,
+                        ));
+                    }
+                    if map.len() > MAX_CHILDREN {
+                        children.push(more_variable(map.len() - MAX_CHILDREN));
+                    }
+                }
+                (format!("<set len={}>", map.len()), expand.then_some(children))
+            }
+            Payload::Tup(items, names) => {
+                let mut children = Vec::new();
+                if expand {
+                    for (index, item) in items.iter().take(MAX_CHILDREN).enumerate() {
+                        let label = names
+                            .get(index)
+                            .filter(|name| !name.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| format!("[{index}]"));
+                        children.push(summarize_var(&label, item, depth + 1, refs, next_ref));
+                    }
+                    if items.len() > MAX_CHILDREN {
+                        children.push(more_variable(items.len() - MAX_CHILDREN));
+                    }
+                }
+                (
+                    format!("<tuple len={}>", items.len()),
+                    expand.then_some(children),
+                )
+            }
+            Payload::Func(_) => (format!("<fn {}>", obj::type_name(value)), None),
+            Payload::Error { message, .. } | Payload::Panic { message, .. } => {
+                (clip(format!("<error: {message}>")), None)
+            }
+            Payload::Plain => (clip(obj::display(value)), None),
+            _ => (format!("<{}>", obj::type_name(value)), None),
+        }
+    }
+
+    fn build_snapshot(vm: &VM, reason: &str, breakpoint: Option<i64>, st: &mut State) -> DebugSnapshot {
+        let source = context::source(&vm.ctx);
+        let proto = vm.proto();
+        let (start, _length) = proto.source_map_at(vm.ip).unwrap_or((0, 0));
+        let top_line = source.get_line(start);
+        let top_column = source.get_column(start);
+        let name = if proto.flags & PROTO_FUNCTION != 0 {
+            vm.program
+                .names
+                .get(proto.name)
+                .cloned()
+                .unwrap_or_else(|| "<function>".to_string())
+        } else {
+            "<module>".to_string()
+        };
+
+        let mut refs = BTreeMap::new();
+        let mut next_ref = st.next_ref.max(1);
+
+        let current = context::scope(&vm.ctx);
+        let owner = scope::slot_owner(&current);
+        let mut locals = scope::local_symbols(&owner);
+        for (name, value) in scope::local_symbols(&current) {
+            if !locals.iter().any(|(existing, _)| existing == &name) {
+                locals.push((name, value));
+            }
+        }
+        let local_count = locals.len();
+        let locals: Vec<_> = locals
+            .iter()
+            .take(200)
+            .map(|(name, value)| summarize_var(name, value, 0, &mut refs, &mut next_ref))
+            .collect();
+        let local_ref = alloc_ref(&mut refs, &mut next_ref, locals);
+
+        let globals = scope::local_symbols(&world::global_scope());
+        let global_count = globals.len();
+        let globals: Vec<_> = globals
+            .iter()
+            .take(200)
+            .map(|(name, value)| summarize_var(name, value, 0, &mut refs, &mut next_ref))
+            .collect();
+        let global_ref = alloc_ref(&mut refs, &mut next_ref, globals);
+        st.next_ref = next_ref;
+
+        let scopes = vec![
+            DebugScope {
+                name: "Locals".to_string(),
+                variables_reference: local_ref,
+                expensive: false,
+                named_variables: local_count.min(200),
+                indexed_variables: 0,
+            },
+            DebugScope {
+                name: "Globals".to_string(),
+                variables_reference: global_ref,
+                expensive: true,
+                named_variables: global_count.min(200),
+                indexed_variables: 0,
+            },
+        ];
+
+        let callers: Vec<_> = context::frames(&vm.ctx)
+            .borrow()
+            .iter()
+            .rev()
+            .map(|frame| (frame.source.clone(), frame.start, frame.name.clone()))
+            .collect();
+        let mut frames = Vec::with_capacity(callers.len() + 1);
+        frames.push(DebugFrame {
+            id: 1,
+            name,
+            path: source.path.clone(),
+            line: top_line,
+            column: top_column,
+            scopes,
+        });
+        for (index, (caller_source, start, caller_name)) in callers.into_iter().enumerate() {
+            frames.push(DebugFrame {
+                id: 2 + index as u64,
+                name: if caller_name.is_empty() {
+                    "<call>".to_string()
+                } else {
+                    caller_name
+                },
+                path: caller_source.path.clone(),
+                line: caller_source.get_line(start),
+                column: caller_source.get_column(start),
+                scopes: Vec::new(),
+            });
+        }
+
+        DebugSnapshot {
+            reason: reason.to_string(),
+            thread_id: THREAD_ID,
+            breakpoint_id: breakpoint,
+            frames,
+            refs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ins {
     pub(crate) op: Op,
@@ -264,6 +905,11 @@ impl VM {
                 };
                 return Outcome::Value(value);
             };
+            // Opt-in DAP hook. Inactive sessions return immediately; an active
+            // session may suspend here until the adapter issues a run command.
+            if debug::hook(self, ip) {
+                return Outcome::Value(world::none_obj());
+            }
             // `code.get(ip)` succeeded, so ip < code.len() < depths.len().
             let depth_before = depths[ip] as usize;
             match self.step(&ins, depth_before, scratch_base, cur_proto, names) {
@@ -1424,6 +2070,12 @@ const JIT_VALUE_SAFE_CACHE_LIMIT: usize = 256;
 /// sentinel. Returning a bare function is safe: the JIT bails that individual
 /// proto (see `jit_bc`) so the interpreter produces the real function value.
 pub(crate) fn jit_value_safe(program: &Program) -> bool {
+    // A suspended debuggee must see every call in the bytecode VM so that PC
+    // stepping and stack scopes stay truthful. This is DAP-only and does not
+    // affect UV_JIT or the ordinary run path.
+    if debug::is_active() {
+        return false;
+    }
     if let Some(cached) =
         JIT_VALUE_SAFE_CACHE.with(|cache| cache.borrow().get(&program.id).copied())
     {

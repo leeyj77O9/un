@@ -152,6 +152,12 @@ impl Proto {
         self.source_map.get(ip).copied().unwrap_or((0, 0))
     }
 
+    /// Source-map accessor used by the bytecode-only debugger. `None` means
+    /// the instruction pointer is outside the encoded span table.
+    pub fn source_map_at(&self, ip: usize) -> Option<(usize, usize)> {
+        self.source_map.get(ip).copied()
+    }
+
     pub fn jump_target(&self, ip: usize, delta: i32) -> usize {
         instr::jump_target(ip, delta)
     }
