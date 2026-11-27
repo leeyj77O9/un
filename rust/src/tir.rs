@@ -326,22 +326,79 @@ fn mangle_ty(ty: &Ty) -> String {
     }
 }
 
+/// Mangled instance name, including const parameter values when present.
+/// `mangle_ty` only encodes types; phase-1 const generics need the value in the
+/// key so `repeat[3]()` and `repeat[5]()` become distinct instances.
+fn mangle_instance(name: &str, type_args: &[Ty], const_args: &[Option<i64>]) -> String {
+    let mut out = format!(
+        "__mono_{}__{}",
+        name,
+        type_args.iter().map(mangle_ty).collect::<Vec<_>>().join("__")
+    );
+    if const_args.iter().any(|value| value.is_some()) {
+        out.push_str("__");
+        out.push_str(
+            &const_args
+                .iter()
+                .map(|value| {
+                    value
+                        .map(|v| {
+                            if v < 0 {
+                                format!("cm{}", v.unsigned_abs())
+                            } else {
+                                format!("c{v}")
+                            }
+                        })
+                        .unwrap_or_else(|| "x".to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("_"),
+        );
+    }
+    out
+}
+
+/// Clone a function body, replacing references to const type parameters with
+/// their integer values. The rewritten AST lowers to ordinary `TirExpr::Int`,
+/// so no `TirTy`/`unrt_*` ABI or `natcode` change is needed.
+fn specialize_const_node(node: &Node, values: &HashMap<String, i64>, source: &Source) -> Node {
+    if node.kind == NodeKind::Identifier {
+        let name = source.span(node.start, node.length);
+        if let Some(&value) = values.get(&name) {
+            return Node::new(node.start, node.length, NodeKind::Integer)
+                .with_value(crate::ast::Const::Int(value));
+        }
+    }
+    let mut out = node.clone();
+    out.children = node
+        .children
+        .iter()
+        .map(|child| specialize_const_node(child, values, source))
+        .collect();
+    out.annotations = node
+        .annotations
+        .as_ref()
+        .map(|nodes| nodes.iter().map(|n| specialize_const_node(n, values, source)).collect());
+    out
+}
+
 /// The result of expanding generic functions into concrete instances.
 struct Expanded {
     checked: CheckedProgram,
     /// Call node start -> mangled callee name for that instantiation.
     call_names: HashMap<usize, String>,
-    /// Mangled instance name -> (original function name, concrete type args).
-    instance_args: HashMap<String, (String, Vec<Ty>)>,
-    /// (source function node start, checked-function index) pairs to lower.
-    lower: Vec<(usize, usize)>,
+    /// Mangled instance name -> (original name, concrete type args, const args).
+    instance_args: HashMap<String, (String, Vec<Ty>, Vec<Option<i64>>)>,
+    /// (source function node start, checked-function index, specialized body)
+    /// pairs to lower. `specialized` is `Some` only for const-generic instances.
+    lower: Vec<(usize, usize, Option<Node>)>,
 }
 
 /// Clone each generic function once per distinct set of concrete type
 /// arguments inferred at its call sites, and rewrite call sites to the
 /// mangled instance names. Original generic declarations stay in the program
 /// (so name-based lookups during validation still resolve) but are not lowered.
-fn expand_generics(checked: &CheckedProgram) -> Expanded {
+fn expand_generics(checked: &CheckedProgram, root: &Node, source: &Source) -> Expanded {
     let mut out = CheckedProgram {
         sigs: checked.sigs.clone(),
         classes: checked.classes.clone(),
@@ -350,18 +407,19 @@ fn expand_generics(checked: &CheckedProgram) -> Expanded {
         fn_by_span: checked.fn_by_span.clone(),
         fn_generics: checked.fn_generics.clone(),
         generic_bounds: checked.generic_bounds.clone(),
+        const_generics: checked.const_generics.clone(),
         call_instances: checked.call_instances.clone(),
         enums: checked.enums.clone(),
     };
     let mut call_names: HashMap<usize, String> = HashMap::new();
-    let mut instance_args: HashMap<String, (String, Vec<Ty>)> = HashMap::new();
-    let mut extra: Vec<(usize, usize)> = Vec::new();
+    let mut instance_args: HashMap<String, (String, Vec<Ty>, Vec<Option<i64>>)> = HashMap::new();
+    let mut extra: Vec<(usize, usize, Option<Node>)> = Vec::new();
+    let fn_nodes = collect_fn_nodes(root);
 
-    // Every concrete type-argument set seen anywhere in the program. Instances
-    // are created for the cross product with generic functions of matching
-    // arity, so a generic callee reached only from another generic body still
-    // has an instance to dispatch to.
-    let mut arg_sets: Vec<Vec<Ty>> = Vec::new();
+    // Every concrete (type args, const args) set seen anywhere in the program.
+    // The worklist branches on both: `repeat[3]()` and `repeat[5]()` share the
+    // same type args but must become two distinct instances.
+    let mut arg_sets: Vec<(Vec<Ty>, Vec<Option<i64>>)> = Vec::new();
     for inst in checked.call_instances.values() {
         if inst.type_args.iter().any(|t| matches!(t, Ty::Generic { .. })) {
             continue;
@@ -369,8 +427,9 @@ fn expand_generics(checked: &CheckedProgram) -> Expanded {
         if inst.type_args.is_empty() {
             continue;
         }
-        if !arg_sets.contains(&inst.type_args) {
-            arg_sets.push(inst.type_args.clone());
+        let key = (inst.type_args.clone(), inst.const_args.clone());
+        if !arg_sets.contains(&key) {
+            arg_sets.push(key);
         }
     }
 
@@ -392,17 +451,13 @@ fn expand_generics(checked: &CheckedProgram) -> Expanded {
             .map(|(span, _)| *span);
         let Some(node_start) = node_start else { continue };
 
-        for type_args in arg_sets.iter().filter(|a| a.len() == params.len()) {
+        for (type_args, const_args) in arg_sets.iter().filter(|(t, _)| t.len() == params.len()) {
             let subst: HashMap<u32, Ty> = params
                 .iter()
                 .zip(type_args.iter())
                 .map(|((_, id), ty)| (*id, ty.clone()))
                 .collect();
-            let mangled = format!(
-                "__mono_{}__{}",
-                name,
-                type_args.iter().map(mangle_ty).collect::<Vec<_>>().join("__")
-            );
+            let mangled = mangle_instance(&name, type_args, const_args);
             if instance_args.contains_key(&mangled) {
                 continue;
             }
@@ -415,8 +470,24 @@ fn expand_generics(checked: &CheckedProgram) -> Expanded {
             let index = out.functions.len();
             out.functions.push(func);
             out.sigs.insert(mangled.clone(), out.functions[index].sig.clone());
-            instance_args.insert(mangled.clone(), (name.clone(), type_args.clone()));
-            extra.push((node_start, index));
+            instance_args.insert(mangled.clone(), (name.clone(), type_args.clone(), const_args.clone()));
+
+            // Substitute const values into a cloned body so TIR lowers the
+            // parameter reference as a plain integer literal.
+            let specialized = if const_args.iter().any(|value| value.is_some()) {
+                let values: HashMap<String, i64> = params
+                    .iter()
+                    .zip(const_args.iter())
+                    .filter_map(|((pname, _), value)| value.map(|v| (pname.clone(), v)))
+                    .collect();
+                fn_nodes
+                    .iter()
+                    .find(|node| node.start == node_start)
+                    .map(|node| specialize_const_node(node, &values, source))
+            } else {
+                None
+            };
+            extra.push((node_start, index, specialized));
         }
     }
 
@@ -427,12 +498,7 @@ fn expand_generics(checked: &CheckedProgram) -> Expanded {
             call_names.insert(span, format!("@dep:{}", inst.callee));
             continue;
         }
-        let mangled = format!(
-            "__mono_{}__{}",
-            inst.callee,
-            inst.type_args.iter().map(mangle_ty).collect::<Vec<_>>().join("__")
-        );
-        call_names.insert(span, mangled);
+        call_names.insert(span, mangle_instance(&inst.callee, &inst.type_args, &inst.const_args));
     }
 
     let generic_set: std::collections::HashSet<String> = checked
@@ -441,14 +507,14 @@ fn expand_generics(checked: &CheckedProgram) -> Expanded {
         .filter(|(_, params)| !params.is_empty())
         .map(|(name, _)| name.clone())
         .collect();
-    let mut lower = Vec::new();
+    let mut lower: Vec<(usize, usize, Option<Node>)> = Vec::new();
     for (idx, f) in checked.functions.iter().enumerate() {
         if generic_set.contains(&f.sig.name) {
             continue;
         }
         let span = checked.fn_by_span.iter().find(|(_, &i)| i == idx).map(|(s, _)| *s);
         if let Some(span) = span {
-            lower.push((span, idx));
+            lower.push((span, idx, None));
         }
     }
     lower.extend(extra);
@@ -2800,7 +2866,7 @@ impl TirProgram {
         parallel: bool,
     ) -> Result<TirProgram, TirError> {
         let debug_trace = std::env::var_os("UV_TIR_DEBUG").is_some();
-        let expanded = expand_generics(checked);
+        let expanded = expand_generics(checked, root, source);
         let checked = &expanded.checked;
         let call_names = &expanded.call_names;
         let globals: std::collections::HashMap<String, u16> = global_names.iter()
@@ -2827,8 +2893,11 @@ impl TirProgram {
             .map(|node| (node.start, *node))
             .collect();
         let mut eligible: Vec<usize> = Vec::new();
-        for (node_start, fn_index) in &expanded.lower {
-            let Some(node) = node_by_start.get(node_start) else {
+        for (node_start, fn_index, specialized) in &expanded.lower {
+            let Some(node) = specialized
+                .as_ref()
+                .or_else(|| node_by_start.get(node_start).copied())
+            else {
                 continue;
             };
             let fcheck = &checked.functions[*fn_index];
@@ -2864,8 +2933,11 @@ impl TirProgram {
         let mut lambdas = Vec::new();
         let mut functions = Vec::with_capacity(eligible.len());
         let mut any_global_write = false;
-        for (node_start, fn_index) in &expanded.lower {
-            let Some(node) = node_by_start.get(node_start) else {
+        for (node_start, fn_index, specialized) in &expanded.lower {
+            let Some(node) = specialized
+                .as_ref()
+                .or_else(|| node_by_start.get(node_start).copied())
+            else {
                 continue;
             };
             let Some(tir_i) = tir_index.get(fn_index).copied() else {
@@ -3003,8 +3075,8 @@ struct LowerCtx<'a> {
     parallel: bool,
     /// Name of the function currently being lowered; dependency markers resolve through it.
     current_instance: String,
-    /// Mangled instance name -> (original name, concrete type args).
-    instance_args: &'a HashMap<String, (String, Vec<Ty>)>,
+    /// Mangled instance name -> (original name, concrete type args, const args).
+    instance_args: &'a HashMap<String, (String, Vec<Ty>, Vec<Option<i64>>)>,
     slots: HashMap<String, u16>,
     locals: Vec<TirTy>,
     /// Typechecker-declared types by name. Used for expected-type propagation
@@ -3053,7 +3125,7 @@ fn lower_function<'a>(
     tir_i: usize,
     tir_index: &HashMap<usize, usize>,
     call_names: &HashMap<usize, String>,
-    instance_args: &HashMap<String, (String, Vec<Ty>)>,
+    instance_args: &HashMap<String, (String, Vec<Ty>, Vec<Option<i64>>)>,
     classes: &ClassTable,
     lambdas: &mut Vec<TirFn>,
     lambda_base: u32,
@@ -7031,10 +7103,12 @@ fn lower_call(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
         if let Some(callee) = m.strip_prefix("@dep:") {
             // Resolve a call inside a generic body to the instance matching the
             // enclosing instance's concrete type arguments.
-            let args = ctx.instance_args.get(&ctx.current_instance).map(|(_, a)| a.clone()).unwrap_or_default();
+            let enclosing = ctx.instance_args.get(&ctx.current_instance);
+            let args = enclosing.map(|(_, a, _)| a.clone()).unwrap_or_default();
+            let consts = enclosing.map(|(_, _, c)| c.clone()).unwrap_or_default();
             ctx.instance_args
                 .iter()
-                .find(|(_, (orig, a))| orig == callee && *a == args)
+                .find(|(_, (orig, a, c))| orig == callee && *a == args && *c == consts)
                 .map(|(name, _)| name.clone())
                 .unwrap_or_else(|| callee.to_string())
         } else {
@@ -8496,7 +8570,7 @@ mod parallel_lower_tests {
         wrote_global: bool,
         tir_index: HashMap<usize, usize>,
         call_names: HashMap<usize, String>,
-        instance_args: HashMap<String, (String, Vec<Ty>)>,
+        instance_args: HashMap<String, (String, Vec<Ty>, Vec<Option<i64>>)>,
         globals: HashMap<String, u16>,
     }
 

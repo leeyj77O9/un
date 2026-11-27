@@ -1079,10 +1079,14 @@ impl Parser {
             return false;
         }
         let mut depth = 0usize;
+        let mut expect_value = true;
         let mut i = self.position;
         while i < self.tokens.len() {
             match self.tokens[i].typ {
-                TokenType::LBrack => depth += 1,
+                TokenType::LBrack => {
+                    depth += 1;
+                    expect_value = true;
+                }
                 TokenType::RBrack => {
                     depth -= 1;
                     if depth == 0 {
@@ -1090,7 +1094,11 @@ impl Parser {
                             && self.tokens[i + 1].typ == TokenType::LParen;
                     }
                 }
-                TokenType::Identifier | TokenType::Comma => {}
+                TokenType::Comma => expect_value = true,
+                TokenType::Identifier | TokenType::Integer => expect_value = false,
+                // A leading '-' is a signed const argument (`f[-3]()`), not a
+                // binary operator inside an index expression.
+                TokenType::Minus if expect_value => {}
                 _ => return false,
             }
             i += 1;
@@ -1102,7 +1110,29 @@ impl Parser {
         let lbrack = self.expect(TokenType::LBrack, "expected '[' before type arguments")?;
         let mut names = Vec::new();
         loop {
-            names.push(self.parse_identifier()?);
+            // Ordinary arguments are type names; integers are explicit values
+            // for `[N: const int]` parameters. Typeck rejects them elsewhere.
+            if self.current().typ == TokenType::Integer {
+                let token = self.next();
+                let text = self.get_text(token.start, token.length);
+                let value = parse_integer(&text, &token)?;
+                names.push(Node::new(token.start, token.length, NodeKind::Integer).with_value(Const::Int(value)));
+            } else if self.current().typ == TokenType::Minus {
+                let minus = self.next();
+                let token = self.expect(TokenType::Integer, "expected integer after '-' in const argument")?;
+                let text = self.get_text(token.start, token.length);
+                let value = parse_integer(&text, &token)?;
+                let value = Node::new(token.start, token.length, NodeKind::Integer).with_value(Const::Int(value));
+                names.push(Node::with_children(
+                    minus.start,
+                    len(t(&minus), t(&token)),
+                    NodeKind::Unary,
+                    Some(TokenType::Minus),
+                    vec![value],
+                ));
+            } else {
+                names.push(self.parse_identifier()?);
+            }
             if !self.match_(TokenType::Comma) {
                 break;
             }
@@ -2227,6 +2257,34 @@ mod tests {
         for child in &node.children {
             func_type_texts(child, out);
         }
+    }
+
+    #[test]
+    fn parses_const_generic_declaration_and_integer_type_arguments() {
+        let root = parse_text(
+            "fn repeat[N: const int]() -> int\n    -> N\n\
+             repeat[3]()\n",
+        );
+        let mut bounds = Vec::new();
+        let mut integer_args = Vec::new();
+        fn walk(node: &Node, bounds: &mut Vec<String>, integer_args: &mut Vec<i64>) {
+            if node.kind == NodeKind::TypeParams {
+                for child in &node.children {
+                    if let Some(Const::Str(text)) = &child.value {
+                        bounds.push(text.clone());
+                    }
+                    if let Some(Const::Int(value)) = &child.value {
+                        integer_args.push(*value);
+                    }
+                }
+            }
+            for child in &node.children {
+                walk(child, bounds, integer_args);
+            }
+        }
+        walk(&root, &mut bounds, &mut integer_args);
+        assert_eq!(bounds, vec!["const int".to_string()]);
+        assert_eq!(integer_args, vec![3]);
     }
 
     #[test]

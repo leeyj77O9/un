@@ -172,6 +172,10 @@ pub struct FnCheck {
 pub struct CallInstance {
     pub callee: String,
     pub type_args: Vec<Ty>,
+    /// Values of `const` type parameters, aligned with `type_args`. `None`
+    /// marks an ordinary (type-only) parameter. Kept out-of-band so the `Ty`
+    /// enum and its exhaustive consumers (natcode, TIR) stay unchanged.
+    pub const_args: Vec<Option<i64>>,
 }
 
 #[derive(Default)]
@@ -185,6 +189,9 @@ pub struct CheckedProgram {
     pub fn_generics: HashMap<String, Vec<(String, u32)>>,
     /// Type-variable id -> bound name (`numeric`, `int`, `str`, class name, ...).
     pub generic_bounds: HashMap<u32, String>,
+    /// Type-variable ids declared with a `const` bound (`[N: const int]`).
+    /// Their values are carried by `CallInstance::const_args`, not by `Ty`.
+    pub const_generics: HashSet<u32>,
     /// Inferred instantiations, keyed by the call node's source start offset.
     pub call_instances: HashMap<usize, CallInstance>,
     /// Top-level `enum Name` declarations (D-096/D-097 variant patterns).
@@ -412,6 +419,7 @@ pub struct Checker<'a> {
     /// Type parameters of each declared function, keyed by function name.
     fn_generics: HashMap<String, Vec<(String, u32)>>,
     generic_bounds: HashMap<u32, String>,
+    const_generics: HashSet<u32>,
     /// Type parameters currently in scope while parsing annotations/checking a body.
     active_generics: HashMap<String, u32>,
     next_generic_id: u32,
@@ -462,6 +470,7 @@ impl<'a> Checker<'a> {
             sigs_by_span: HashMap::new(),
             fn_generics: HashMap::new(),
             generic_bounds: HashMap::new(),
+            const_generics: HashSet::new(),
             active_generics: HashMap::new(),
             next_generic_id: 0,
             call_instances: HashMap::new(),
@@ -1000,6 +1009,24 @@ fn const_int_value(node: &Node, source: &Source, env: &Env) -> Option<i128> {
     }
 }
 
+/// Phase-1 const argument: a plain integer literal (optionally signed).
+/// Identifiers, arithmetic and other expressions are intentionally rejected so
+/// a const value is always a single statically known integer.
+fn const_arg_value(node: &Node, source: &Source) -> Option<i64> {
+    match node.kind {
+        NodeKind::Integer => match node.value {
+            Some(Const::Int(v)) => Some(v),
+            _ => source.span(node.start, node.length).replace('_', "").parse::<i64>().ok(),
+        },
+        NodeKind::Unary => match node.op {
+            Some(TokenType::Minus) => const_arg_value(node.children.first()?, source).and_then(i64::checked_neg),
+            Some(TokenType::Positive) => const_arg_value(node.children.first()?, source),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Build a `Ty::Func` from already parsed parameter/return types. Parameter
 /// names follow the `arg{i}` convention used for lambdas (`check_lambda`) and
 /// builtin signatures; all parameters written in the annotation are required.
@@ -1203,16 +1230,44 @@ impl<'a> Checker<'a> {
         });
     }
 
-    fn declare_generic_params(&mut self, tp: &Node) -> Vec<(String, u32)> {
+    /// Register a declared type-parameter bound. A leading `const ` marks a
+    /// value parameter: phase 1 accepts exactly `int` and records the id in
+    /// `const_generics`, leaving `Ty` (and its natcode consumers) unchanged.
+    fn register_generic_bound(&mut self, id: u32, name: &str, bound: &str, node: &Node, allow_const: bool) {
+        let bound = bound.trim();
+        let is_const = bound == "const" || bound.starts_with("const ");
+        let effective = if is_const {
+            bound.strip_prefix("const").unwrap_or("").trim()
+        } else {
+            bound
+        };
+        if is_const {
+            if !allow_const {
+                self.error(node, format!("const type parameter '{name}' is only supported on functions"));
+            } else if effective != "int" {
+                self.error(
+                    node,
+                    format!("const type parameter '{name}' must be bounded by 'int', got '{effective}'"),
+                );
+            }
+            self.const_generics.insert(id);
+        }
+        // An invalid const bound already produced a diagnostic; do not also
+        // register it as a type bound (that would add a misleading second error).
+        let invalid_const = is_const && effective != "int";
+        if !effective.is_empty() && effective != name && !invalid_const {
+            self.generic_bounds.insert(id, effective.to_string());
+        }
+    }
+
+    fn declare_generic_params(&mut self, tp: &Node, allow_const: bool) -> Vec<(String, u32)> {
         let mut generics = Vec::new();
         for name_node in &tp.children {
             let pname = self.text_of(name_node);
             let id = self.next_generic_id;
             self.next_generic_id += 1;
             if let Some(Const::Str(bound)) = &name_node.value {
-                if bound != &pname {
-                    self.generic_bounds.insert(id, bound.clone());
-                }
+                self.register_generic_bound(id, &pname, bound, name_node, allow_const);
             }
             generics.push((pname.clone(), id));
             self.active_generics.insert(pname, id);
@@ -1235,7 +1290,7 @@ impl<'a> Checker<'a> {
             .children
             .iter()
             .find(|c| c.kind == NodeKind::TypeParams)
-            .map(|tp| self.declare_generic_params(tp))
+            .map(|tp| self.declare_generic_params(tp, false))
             .unwrap_or_default();
         let mut variants = HashMap::new();
         let mut value_variants = HashSet::new();
@@ -1274,7 +1329,7 @@ impl<'a> Checker<'a> {
         let saved_generics = std::mem::replace(&mut self.active_generics, HashMap::new());
         let mut info = ClassInfo::default();
         if let Some(tp) = node.children.iter().find(|c| c.kind == NodeKind::TypeParams) {
-            info.generics = self.declare_generic_params(tp);
+            info.generics = self.declare_generic_params(tp, false);
         }
         if let Some(bases_node) = node.children.iter().find(|c| c.kind == NodeKind::ClassBases) {
             for base in &bases_node.children {
@@ -1897,6 +1952,7 @@ impl<'a> Checker<'a> {
             fn_by_span,
             fn_generics: std::mem::take(&mut self.fn_generics),
             generic_bounds: std::mem::take(&mut self.generic_bounds),
+            const_generics: std::mem::take(&mut self.const_generics),
             call_instances: std::mem::take(&mut self.call_instances),
             enums: std::mem::take(&mut self.enums),
         }
@@ -2197,9 +2253,7 @@ impl<'a> Checker<'a> {
                 let id = self.next_generic_id;
                 self.next_generic_id += 1;
                 if let Some(Const::Str(bound)) = &name_node.value {
-                    if bound != &name {
-                        self.generic_bounds.insert(id, bound.clone());
-                    }
+                    self.register_generic_bound(id, &name, bound, name_node, true);
                 }
                 type_params.push((name.clone(), id));
                 self.active_generics.insert(name, id);
@@ -4159,6 +4213,13 @@ impl<'a> Checker<'a> {
         if let Some(ty) = env.lookup(&name).cloned() {
             return ty;
         }
+        // A `const` type parameter is an integer value in expression position.
+        // TIR substitutes the concrete value into each monomorphized instance.
+        if let Some(&id) = self.active_generics.get(&name) {
+            if self.const_generics.contains(&id) {
+                return Ty::Int;
+            }
+        }
         if let Some(ty) = self.globals.get(&name).cloned() {
             return ty;
         }
@@ -5000,17 +5061,40 @@ impl<'a> Checker<'a> {
         sig: &FnSig,
         generics: &[(String, u32)],
         subst: &HashMap<u32, Ty>,
+        const_values: &HashMap<u32, i64>,
     ) {
         if generics.is_empty() {
             return;
         }
         let type_args = generics
             .iter()
-            .map(|(_, id)| subst.get(id).cloned().unwrap_or(Ty::Any))
+            .map(|(_, id)| {
+                subst.get(id).cloned().unwrap_or_else(|| {
+                    if self.const_generics.contains(id) { Ty::Int } else { Ty::Any }
+                })
+            })
+            .collect();
+        let const_args = generics
+            .iter()
+            .map(|(name, id)| {
+                if !self.const_generics.contains(id) {
+                    return None;
+                }
+                match const_values.get(id) {
+                    Some(&value) => Some(value),
+                    None => {
+                        self.error(
+                            node,
+                            format!("cannot infer const argument '{name}' for '{}'", sig.name),
+                        );
+                        Some(0)
+                    }
+                }
+            })
             .collect();
         self.call_instances.insert(
             node.start,
-            CallInstance { callee: sig.name.clone(), type_args },
+            CallInstance { callee: sig.name.clone(), type_args, const_args },
         );
     }
 
@@ -5024,27 +5108,44 @@ impl<'a> Checker<'a> {
             }
         }
         let mut subst: HashMap<u32, Ty> = HashMap::new();
-        // Explicit type arguments: `id[int](42)`. They seed the substitution
-        // and still unify with arguments (an incompatible pair widens to any).
+        // Const parameter values travel separately from `Ty`; ordinary
+        // parameters keep the existing type-argument path unchanged.
+        let mut const_values: HashMap<u32, i64> = HashMap::new();
+        // Explicit type arguments: `id[int](42)` / `repeat[3]()`. They seed the
+        // substitution and still unify with arguments (an incompatible pair
+        // widens to any).
         if let Some(type_args) = node
             .children
             .get(2)
             .filter(|c| c.kind == NodeKind::TypeParams)
         {
-            for (name_node, (_, id)) in type_args.children.iter().zip(generics.iter()) {
-                let ty = self.parse_annotation_node(name_node);
-                subst.insert(*id, ty);
+            for (name_node, (name, id)) in type_args.children.iter().zip(generics.iter()) {
+                if self.const_generics.contains(id) {
+                    match const_arg_value(name_node, self.source) {
+                        Some(value) => {
+                            const_values.insert(*id, value);
+                            subst.insert(*id, Ty::Int);
+                        }
+                        None => self.error(
+                            name_node,
+                            format!("const argument for '{name}' must be an integer literal"),
+                        ),
+                    }
+                } else {
+                    let ty = self.parse_annotation_node(name_node);
+                    subst.insert(*id, ty);
+                }
             }
         }
         let Some(args) = args else {
             self.note_class_ctor_args(node, &sig.name, &generics, &subst);
-            self.record_call_instance(node, sig, &generics, &subst);
+            self.record_call_instance(node, sig, &generics, &subst, &const_values);
             return inferred_ret(sig, &subst, &generics);
         };
         if args.kind != NodeKind::Tuple {
             self.check_expr(args, env);
             self.note_class_ctor_args(node, &sig.name, &generics, &subst);
-            self.record_call_instance(node, sig, &generics, &subst);
+            self.record_call_instance(node, sig, &generics, &subst, &const_values);
             return inferred_ret(sig, &subst, &generics);
         }
         let mut positional: Vec<&Node> = Vec::new();
@@ -5110,6 +5211,16 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let vty = self.check_expr(arg, env);
+            // A const parameter annotated directly on a parameter (`x: N`)
+            // infers its value from an integer-literal argument. An explicit
+            // bracketed argument always wins.
+            if let Ty::Generic { id, .. } = &sig.params[slot] {
+                if self.const_generics.contains(id) && !const_values.contains_key(id) {
+                    if let Some(value) = const_arg_value(arg, self.source) {
+                        const_values.insert(*id, value);
+                    }
+                }
+            }
             // A parameter annotated as `Box[int]` must receive that exact
             // instantiation, not just any `Box`.
             let param_class = self
@@ -5199,6 +5310,13 @@ impl<'a> Checker<'a> {
                 self.error(value, format!("parameter '{name}' is bound twice"));
                 continue;
             }
+            if let Ty::Generic { id, .. } = &sig.params[slot] {
+                if self.const_generics.contains(id) && !const_values.contains_key(id) {
+                    if let Some(value) = const_arg_value(*value, self.source) {
+                        const_values.insert(*id, value);
+                    }
+                }
+            }
             unify_generic(&sig.params[slot], &vty, &mut subst);
             let expected = &sig.params[slot];
             if !assignable(expected, &vty, &self.classes) {
@@ -5226,7 +5344,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.note_class_ctor_args(node, &sig.name, &generics, &subst);
-        self.record_call_instance(node, sig, &generics, &subst);
+        self.record_call_instance(node, sig, &generics, &subst, &const_values);
         inferred_ret(sig, &subst, &generics)
     }
 
@@ -6547,5 +6665,61 @@ mod tests {
         let ty = checker.parse_annotation_node(&node);
         assert_eq!(ty, Ty::Int);
         assert!(checker.errors.is_empty());
+    }
+
+    fn checked_source(text: &str) -> Result<CheckedProgram, Vec<LangError>> {
+        let mut source = Source::new("const.un", text);
+        let tokens = crate::lexer::lex(&mut source).expect("lex");
+        let source = Rc::new(source);
+        let root = crate::parser::parse(tokens, source.clone()).expect("parse");
+        check_program(&source, &root)
+    }
+
+    #[test]
+    fn const_generic_explicit_and_inferred_values() {
+        let checked = checked_source(
+            "fn repeat[N: const int]() -> int\n    -> N\n\
+             fn bump[N: const int](x: N) -> int\n    -> x + N\n\
+             repeat[3]()\n\
+             bump(7)\n",
+        )
+        .expect("const generics should typecheck");
+        assert_eq!(checked.const_generics.len(), 2);
+        let explicit = checked
+            .call_instances
+            .values()
+            .find(|inst| inst.callee == "repeat")
+            .expect("explicit call instance");
+        assert_eq!(explicit.const_args, vec![Some(3)]);
+        let inferred = checked
+            .call_instances
+            .values()
+            .find(|inst| inst.callee == "bump")
+            .expect("inferred call instance");
+        assert_eq!(inferred.const_args, vec![Some(7)]);
+    }
+
+    #[test]
+    fn const_generic_rejects_non_int_bounds_and_non_literal_arguments() {
+        let bound = checked_source(
+            "fn bad[N: const float]() -> int\n    -> 1\n\
+             bad[2]()\n",
+        )
+        .err()
+        .expect("const float must be rejected");
+        assert!(bound
+            .iter()
+            .any(|e| e.message.contains("const type parameter 'N' must be bounded by 'int'")));
+
+        let argument = checked_source(
+            "fn repeat[N: const int]() -> int\n    -> N\n\
+             x = 3\n\
+             repeat[x]()\n",
+        )
+        .err()
+        .expect("a non-literal const argument must be rejected");
+        assert!(argument
+            .iter()
+            .any(|e| e.message.contains("const argument for 'N' must be an integer literal")));
     }
 }
