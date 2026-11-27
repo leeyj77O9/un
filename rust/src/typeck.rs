@@ -2951,20 +2951,43 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Collect static narrowing facts from a condition. Only `and`-joined
-    /// `is` / `is not` tests on identifiers with a resolvable static type are
-    /// considered; everything else is deliberately ignored (no false facts).
+    /// Collect static narrowing facts from a condition. `and`-joined `is` /
+    /// `is not` tests keep working exactly as before; in addition, a test may
+    /// now be nested under `not` or written with a `type(x)` call as its left
+    /// operand. Parentheses are erased by FE-01's parser, so `(x is T)` already
+    /// takes the plain `is` path. Everything else stays ignored (no false
+    /// facts).
     fn narrowing_facts(&self, cond: &Node, env: &Env) -> Vec<NarrowFact> {
         let mut out = Vec::new();
-        self.collect_narrowing(cond, env, &mut out);
+        self.collect_narrowing(cond, env, &mut out, true);
         out
     }
 
-    fn collect_narrowing(&self, cond: &Node, env: &Env, out: &mut Vec<NarrowFact>) {
+    /// `positive` tracks how many enclosing `not` operators wrap `cond`.
+    /// Existing conditions have no `not`, so they keep their original facts.
+    fn collect_narrowing(
+        &self,
+        cond: &Node,
+        env: &Env,
+        out: &mut Vec<NarrowFact>,
+        positive: bool,
+    ) {
         if cond.kind == NodeKind::Binary && cond.op == Some(TokenType::And) {
-            if cond.children.len() == 2 {
-                self.collect_narrowing(&cond.children[0], env, out);
-                self.collect_narrowing(&cond.children[1], env, out);
+            for child in &cond.children {
+                self.collect_narrowing(child, env, out, positive);
+            }
+            return;
+        }
+        // `not` flips the polarity of the facts it wraps. Only a single
+        // recovered fact may be inverted: `not (a and b)` is an `or` by De
+        // Morgan and does not narrow either operand individually.
+        if cond.kind == NodeKind::Unary && cond.op == Some(TokenType::Not) {
+            if let Some(inner) = cond.children.first() {
+                let mut inverted = Vec::new();
+                self.collect_narrowing(inner, env, &mut inverted, !positive);
+                if inverted.len() == 1 {
+                    out.extend(inverted);
+                }
             }
             return;
         }
@@ -2976,34 +2999,67 @@ impl<'a> Checker<'a> {
         }
         let lhs = &cond.children[0];
         let rhs = &cond.children[1];
-        if lhs.kind != NodeKind::Identifier {
+        let Some(name) = self.narrowing_target(lhs, env) else {
             return;
-        }
-        let name = self.text_of(lhs);
+        };
         let Some(current) = env.lookup(&name).cloned() else {
             return;
         };
         let Some(test) = is_type_rhs(self, rhs) else {
             return;
         };
-        let positive = intersect_ty(&current, &test);
-        let negative = subtract_ty(&current, &test);
+        let yes = intersect_ty(&current, &test);
+        let no = subtract_ty(&current, &test);
         let (when_true, when_false) = if cond.op == Some(TokenType::Is) {
             (
-                positive.unwrap_or_else(|| current.clone()),
-                negative.unwrap_or(current),
+                yes.unwrap_or_else(|| current.clone()),
+                no.unwrap_or_else(|| current.clone()),
             )
         } else {
             (
-                negative.unwrap_or_else(|| current.clone()),
-                positive.unwrap_or(current),
+                no.unwrap_or_else(|| current.clone()),
+                yes.unwrap_or_else(|| current.clone()),
             )
+        };
+        let (when_true, when_false) = if positive {
+            (when_true, when_false)
+        } else {
+            (when_false, when_true)
         };
         out.push(NarrowFact {
             name,
             when_true,
             when_false,
         });
+    }
+
+    /// Binding narrowed by an `is` / `is not` test. A bare identifier is the
+    /// original case. `type(x) is T` narrows `x` too: the runtime `is` operator
+    /// accepts the type object returned by `type()`. A locally shadowed
+    /// `type` is not the builtin and is deliberately left alone.
+    fn narrowing_target(&self, lhs: &Node, env: &Env) -> Option<String> {
+        if lhs.kind == NodeKind::Identifier {
+            return Some(self.text_of(lhs));
+        }
+        if lhs.kind != NodeKind::Call
+            || lhs.children.len() != 2
+            || env.lookup("type").is_some()
+        {
+            return None;
+        }
+        let callee = &lhs.children[0];
+        if callee.kind != NodeKind::Identifier || self.text_of(callee) != "type" {
+            return None;
+        }
+        let args = &lhs.children[1];
+        if args.kind != NodeKind::Tuple || args.children.len() != 1 {
+            return None;
+        }
+        let arg = &args.children[0];
+        if arg.kind != NodeKind::Identifier {
+            return None;
+        }
+        Some(self.text_of(arg))
     }
 
     fn check_if(&mut self, node: &'a Node, env: &mut Env) {
