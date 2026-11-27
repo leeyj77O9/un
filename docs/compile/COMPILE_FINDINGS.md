@@ -177,5 +177,5 @@
   전역 `clear()` 대신 `jit_cache::clear_program(program_id)`로 격리되고, `JIT_FNS`와
   `TIR_FNS`가 분리되었다. 전역 `clear()`를 쓰는 `a_full_clear_lets_jit_run_again`은
   의도된 테스트로 유지한다. 해결 시점 기준 `cargo test --release --workspace` 273 passed.
-  (현재값 각주: 2026-11-28 재측정 451 passed — nrt 98 + nrt scheduler_spike 5 +
-  lib 312 + un bin 28 + playground 8.)
+  (현재값 각주: 2026-11-28 재측정 455 passed — nrt 98 + nrt scheduler_spike 5 +
+  lib 316 + un bin 28 + playground 8.)

@@ -57,7 +57,7 @@ Severity:
 > `flow`/`pool`/`atomic`의 thread-backed 전환에만 필요하다. `unrt_go`/`unrt_wait`/
 > `unrt_trace` 3심볼과 `--embed` 상호배제(exit 2) 계약은 유지되고, `un run`/`un native`/
 > `un obj`/`--embed`는 deferred를 유지한다. TD-54/55/56의 resolved/mitigated 판정은
-> 변경되지 않는다. 별도 제한: const generic은 no-VM 전용(VM 미지원), DAP DWARF는
+> 변경되지 않는다. 별도 제한: const generic은 P1 당시 no-VM 전용이었으나 2026-11-28 P2에서 VM 경로 정합, DAP DWARF는
 > 3단계 보류, 완전 증분 모듈 재컴파일은 컴파일러/링커 분리 대기로 blocked.
 
 ## Resolved in 2026-11

@@ -1,4 +1,4 @@
-# DECISIONS.md — 결정 로그
+﻿# DECISIONS.md — 결정 로그
 
 형식: `D-NNN | 제목 | 상태 | 결정 | 영향`
 - 상태: **Accepted** = 채택되어 코드에 반영, **Proposed** = 채택되었으나 코드 반영 전, **Pending** = 검증 필요
@@ -1542,6 +1542,8 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
      상호배제(exit 2) 계약도 유지한다.
   4. **const generic `[N: const int]`**를 승인한다(`482ddde`, CONSTGEN-P1): 명시적·추론
      정수 인자와 인스턴스값 기반 mangling. **no-VM build만 지원하고 VM 경로는 미지원**이다.
+      (각주 — **2026-11-28 CONSTGEN-P2로 VM 경로도 정합됐다**: `un run`/`un native`가
+      no-VM exe와 byte-identical `3/-2/14`를 출력. 위 문구는 P1 시점 기록으로 보존.)
   5. **opt-in TIR 정리 pass**를 승인한다(`9c9591e`, IR-P1): `UV_TIR_SSA=1`일 때만
      unreachable/dead-store 정리와 constant propagation을 수행한다. `Op`/`.unbc` wire format과
      기본 동작은 불변이며 **성능 개선을 주장하지 않는다**.
@@ -1553,7 +1555,7 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   8. `Op` discriminant, `.unbc`, `Ty`/`TirTy`/`CheckedProgram`, 기존 `unrt_*`/`nrt_*` 시그니처는
      불변이다.
 - **검증 (2026-11-28 실측, HEAD `a24d262`)**: `cargo test --release --workspace`
-  **451 passed / 0 failed** (nrt 98 + nrt scheduler_spike 5 + unvm lib 312 + un bin 28 +
+  **455 passed / 0 failed** (nrt 98 + nrt scheduler_spike 5 + unvm lib 316 + un bin 28 +
   playground 8); build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
   `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인. (이 문서 갱신 세션은 게이트를
   재실행하지 않았고 수치는 상위 세션 실측치를 인용한다.)

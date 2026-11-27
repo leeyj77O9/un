@@ -432,8 +432,8 @@ Positive 집계의 통과·실패 수에 포함하지 않는다. `test/KnownDive
 구현 간 동작이 의도적으로 다른 문서화된 차이로 기록되어 Positive/Negative 집계의 실패 수에
 포함하지 않는다. 현재 기준은 Positive 51 파일 / 1638 passed / 0 failed / 0 crashed,
 Negative 51 checks 매칭 + 0 documented divergences, Known 0 파일이다. (2026-11-23 재측정)
-Rust 테스트는 `cargo test --release --workspace` **451 passed**(nrt 98 + nrt scheduler_spike 5 +
-lib 312 + un bin 28 + playground 8)다. (2026-11-27 실측 435는 historical 스냅샷; 2026-11-28
+Rust 테스트는 `cargo test --release --workspace` **455 passed**(nrt 98 + nrt scheduler_spike 5 +
+lib 316 + un bin 28 + playground 8)다. (2026-11-27 실측 435는 historical 스냅샷; 2026-11-28
 재측정.) JIT differential 102 파일 / 0 차이, `.unbc` 왕복
 Positive 51/51 · Negative 42 identical(9 compile-rejected skip), Compile 교차 검증 42/0,
 exe 동치 검증 78/0, edge-fuzz 7 케이스 / 0 차이, JIT strict canary 5/5이다.
@@ -921,7 +921,7 @@ class Heap
 - 비동기 실행과 워커 풀
 - plain `un build`의 기본 실제 `go`/`wait` 병렬 실행(D-101); `un run`/`un native`는 deferred
   cooperative 유지. `--parallel`/`UN_PARALLEL=1`은 thread-backed `flow`/`atomic` 핸들용으로 유지
-- const generic `[N: const int]`: 명시적·추론 정수 인자 지원(no-VM build 전용, VM 경로 미지원)
+- const generic `[N: const int]`: 명시적·추론 정수 인자 지원(2026-11-28 CONSTGEN-P2로 VM 경로도 지원)
 - opt-in TIR 정리 pass `UV_TIR_SSA=1`: 도달 불가·dead-store 정리와 상수 전파(`Op`/`.unbc` 불변, 성능 주장 없음)
 - 모듈별 fragment digest 빌드 캐시 키: 사용하지 않는 모듈 수정은 캐시 hit 유지
 - 클래스, 다중 상속, `enum`, 필드 목록을 받는 클래스(`class Point(x, y)`)

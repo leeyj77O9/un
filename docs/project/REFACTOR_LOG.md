@@ -2269,8 +2269,8 @@ HEAD `b45ebd5`까지 2026-11-24에 통합된 Work를 시간순으로 정리한�
 
 ### 검증 (상위 세션 실측 인용, HEAD `a24d262`)
 
-- `cargo test --release --workspace` **451 passed / 0 failed**
-  (nrt 98 + nrt scheduler_spike 5 + unvm lib 312 + un bin 28 + playground 8).
+- `cargo test --release --workspace` **455 passed / 0 failed**
+  (nrt 98 + nrt scheduler_spike 5 + unvm lib 316 + un bin 28 + playground 8).
 - build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
   `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인.
 - 이 세션은 게이트를 실행하지 않았다(문서 전용). 통과 주장하지 않음.
@@ -2284,7 +2284,7 @@ HEAD `b45ebd5`까지 2026-11-24에 통합된 Work를 시간순으로 정리한�
   historical 날짜·커밋·수치는 보존하고 현재 단정만 갱신.
 - 기본 의미 변경: plain build는 실제 스레드 병렬, `un run`/`un native`만 deferred.
   `unrt_*` 3심볼·`--parallel`은 유지되되 `go`/`wait`에는 불필요.
-- 신규 기능: const generic(VM 미지원), `UV_TIR_SSA=1`, DAP 2단계(DWARF는 3단계),
+- 신규 기능: const generic(P1 당시 VM 미지원 → 2026-11-28 P2에서 정합), `UV_TIR_SSA=1`, DAP 2단계(DWARF는 3단계),
   모듈 fragment digest 캐시.
 - `REFACTOR_SUMMARY.md` / `ROADMAP` / `TECHNICAL_DEBT.md`: 현재 단정과 각주만 갱신.
   `docs/compile/COMPILE_PROGRESS.md`도 435 단정이 있으나 **허용 파일이 아니므로 미수정**
@@ -2292,6 +2292,6 @@ HEAD `b45ebd5`까지 2026-11-24에 통합된 Work를 시간순으로 정리한�
 
 ### 제한 / blocked
 
-- const generic은 no-VM build만 지원; VM 경로 미지원.
+- const generic은 no-VM build만 지원(P1 기록); VM 경로는 2026-11-28 CONSTGEN-P2에서 정합.
 - DAP DWARF/네이티브 심볼은 3단계로 미지원.
 - 증분 완전 모듈 재컴파일은 컴파일러/링커 분리 대기로 **blocked** (문서화만).

@@ -18,7 +18,7 @@
 | 게이트 | 기준 |
 |---|---|
 | `cargo build --release` | 오류 0, 경고 0 |
-| `cargo test --release --workspace` | **451 passed** (crate별: nrt 98 + nrt scheduler_spike 5 + lib 312 + un bin 28 + playground 8) |
+| `cargo test --release --workspace` | **455 passed** (crate별: nrt 98 + nrt scheduler_spike 5 + lib 316 + un bin 28 + playground 8) |
 | `scripts/test.ps1` | Positive **51 files / 1638 passed / 0 failed / 0 crashed**, Negative 51 matched, Known 0 |
 | JIT differential | **102 files / 0 differences** |
 | `.unbc` round-trip | Positive **51/51**, Negative **42 identical** (9 compile-rejected skip) |
@@ -33,7 +33,7 @@
 >
 > **(2026-11-28 각주 — 현재 기준 HEAD `a24d262`)** 위 각주의 `3c80a18`/435는 historical
 > 스냅샷으로 보존한다. 현재 HEAD는 **`a24d262`**(ANNA/CONSTGEN/IR/DAP2/INCR2 커밋 반영,
-> D-101)이며 위 표의 workspace 값은 **451 passed**(98 + 5 + 312 + 28 + 8)다. 9게이트
+> D-101)이며 위 표의 workspace 값은 **455 passed**(98 + 5 + 312 + 28 + 8)다. 9게이트
 > green, strict canary 5/5, DAP 스모크 3종 PASS, `UV_TIR_SSA=1` 동치, const generic
 > no-VM 3/7 확인. 이 문서 갱신 세션은 게이트를 재실행하지 않았다.
 
@@ -65,7 +65,7 @@ Wave 1(LANG3, LANG4) 완료. Wave 2: LANG1 완료, LANG5는 opt-level 완료 + *
 
 - trait/interface, HKT, const generic — 문서/설계 선행(높은 난이도).
   **(2026-11-28 각주)** const generic `[N: const int]`는 **구현 완료(no-VM build 전용,
-  VM 경로 미지원; `482ddde`, D-101)** 다. 위 보류 서술은 제안 시점 historical 기록으로 보존한다.
+  VM 경로는 2026-11-28 CONSTGEN-P2에서 정합됨; `482ddde`, D-101)** 다. 위 보류 서술은 제안 시점 historical 기록으로 보존한다.
 - 패키지 매니저, 크로스 컴파일, DAP/디버그 심볼 — 별도 생태계 Work.
 - 메모리 소유권/arena 해제 — 거동 변경이라 별도 RFC.
 

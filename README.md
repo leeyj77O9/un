@@ -447,8 +447,8 @@ are documented divergences between implementations and are not counted as failur
 The current baseline is Positive 51 files / 1638 passed / 0 failed / 0 crashed,
 Negative 51 checks matched + 0 documented divergences, and Known 0 files
 (re-measured 2026-11-23). Rust tests (2026-11-27; re-measured 2026-11-28):
-`cargo test --release --workspace` reports **451 passed** (nrt 98 + nrt scheduler_spike 5 +
-unvm lib 312 + un bin 28 + playground 8). JIT differential: 102 files, 0 differences. `.unbc` round-trip:
+`cargo test --release --workspace` reports **455 passed** (nrt 98 + nrt scheduler_spike 5 +
+unvm lib 316 + un bin 28 + playground 8). JIT differential: 102 files, 0 differences. `.unbc` round-trip:
 Positive 51/51, Negative 42 identical (9 compile-rejected skips), Compile
 cross-check 42/0, exe equality 78/0, edge-fuzz 7 cases / 0 differences,
 JIT strict canary 5/5. The opt-in `scripts\gowait-parallel.ps1` go/wait
