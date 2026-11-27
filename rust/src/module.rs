@@ -276,9 +276,11 @@ fn module_exists(p: &std::path::Path) -> bool {
     };
     file.is_file() || p.is_dir()
 }
+/// Cache key for a module source. The map stays keyed by canonical path (the
+/// format `module_cache_get/remove` callers expect), but every lookup is gated
+/// by a digest of the compiled source bytes: an edited module can never hit
+/// exports, JIT entries or class registrations from its previous contents.
+/// The helper retires the stale entry through `module_cache_remove` first.
 fn cache_key(full_path: &str) -> String {
-    match std::fs::canonicalize(full_path) {
-        Ok(path) => path.display().to_string(),
-        Err(_) => full_path.to_owned(),
-    }
+    world::module_cache_key(full_path)
 }

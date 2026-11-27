@@ -222,3 +222,132 @@ pub fn str_pooled(value: &str) -> Obj {
         o
     })
 }
+
+// ---------------------------------------------------------------------------
+// Content-addressed keys for the runtime module cache.
+//
+// `module::load` used to key the cache by canonical path alone. In a
+// long-lived process (LSP, playground, `go`/`wait`, repeated `use` after an
+// edit) that kept serving exports compiled from stale source and kept the old
+// program's JIT/TIR entries, translated plans and class registrations alive.
+// The key stays the canonical path — the format `module_cache_get/remove`
+// callers (and the unload tests) expect — but every lookup is now gated by a
+// digest of exactly the source bytes `module::load_inner` compiles. When the
+// digest changes the cached entry is retired through `module_cache_remove`,
+// the single cleanup path that releases JIT entries, plans and module-owned
+// classes. The effective key is therefore (canonical path, content digest)
+// even though the map itself remains path-addressed.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static MODULE_DIGESTS: RefCell<std::collections::HashMap<String, u64>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a(bytes: &[u8], seed: u64) -> u64 {
+    let mut hash = seed;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Resolve the actual source path a module import compiles: the `.un` file,
+/// the directory's `mod.un`, or the directory itself (all `.un` children).
+fn module_source_path(path: &str) -> std::path::PathBuf {
+    let file = if path.ends_with(".un") {
+        std::path::PathBuf::from(path)
+    } else {
+        std::path::PathBuf::from(format!("{path}.un"))
+    };
+    if file.is_file() {
+        return file;
+    }
+    let dir = std::path::Path::new(path);
+    if dir.is_dir() {
+        return dir.to_path_buf();
+    }
+    file
+}
+
+/// Digest exactly the files `module::load_inner` would compile for `path`.
+/// File names are mixed in for directory modules so adding/removing a member
+/// changes the digest even when the remaining bytes are unchanged.
+fn module_source_digest(path: &str) -> u64 {
+    let source = module_source_path(path);
+    if source.is_file() {
+        return match std::fs::read(&source) {
+            Ok(bytes) => fnv1a(&bytes, FNV_OFFSET),
+            Err(_) => FNV_OFFSET,
+        };
+    }
+    if source.is_dir() {
+        let mod_path = source.join("mod.un");
+        let files: Vec<std::path::PathBuf> = if mod_path.is_file() {
+            vec![mod_path]
+        } else {
+            let mut files = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&source) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && path.extension().map(|e| e == "un").unwrap_or(false) {
+                        files.push(path);
+                    }
+                }
+            }
+            files.sort_by_key(|p| p.display().to_string());
+            files
+        };
+        let mut buffer = Vec::new();
+        for file in files {
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            buffer.extend_from_slice(name.as_bytes());
+            buffer.push(0);
+            if let Ok(bytes) = std::fs::read(&file) {
+                buffer.extend_from_slice(&bytes);
+            }
+            buffer.push(0);
+        }
+        return fnv1a(&buffer, FNV_OFFSET);
+    }
+    // Missing source: `module::load` will produce the canonical "not found"
+    // panic. Keep the key stable for that path instead of varying it.
+    fnv1a(path.as_bytes(), FNV_OFFSET)
+}
+
+/// Return the canonical-path cache key for a module source, first retiring
+/// the cached entry when the source bytes changed since it was produced.
+///
+/// The retirement goes through `module_cache_remove` — the existing internal
+/// cleanup path that releases JIT/TIR entries (`jit_cache::clear_program`),
+/// translated plans (`vm::clear_plan_cache`) and classes introduced by the old
+/// load (`unregister_class`). This happens before the caller can hit the cache,
+/// so an edited module is always recompiled with a fresh `Program.id`.
+/// Path resolution, class registration and traceback source paths remain the
+/// caller's responsibility and are untouched.
+pub(crate) fn module_cache_key(path: &str) -> String {
+    let source = module_source_path(path);
+    let canonical = match std::fs::canonicalize(&source) {
+        Ok(resolved) => resolved.display().to_string(),
+        Err(_) => source.display().to_string(),
+    };
+    let digest = module_source_digest(&canonical);
+    let changed = MODULE_DIGESTS.with(|digests| {
+        let mut digests = digests.borrow_mut();
+        match digests.insert(canonical.clone(), digest) {
+            Some(previous) => previous != digest,
+            None => false,
+        }
+    });
+    if changed {
+        super::module_cache_remove(&canonical);
+    }
+    canonical
+}
