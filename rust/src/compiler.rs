@@ -227,6 +227,14 @@ pub struct Compiler<'a> {
     class_names: ClassNames,
 }
 pub fn compile(source: &Source, ast: &Node) -> Result<Program, Panic> {
+    let specialized;
+    let ast = match specialize_const_generics(source, ast) {
+        Some(root) => {
+            specialized = root;
+            &specialized
+        }
+        None => ast,
+    };
     let mut c = Compiler::new(source);
     c.collect_type_names(ast);
     c.code_block(ast, false, true)?;
@@ -350,6 +358,310 @@ fn is_plain_main_call(node: &Node) -> bool {
         }
         _ => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Const generic (`[N: const int]`) support for the bytecode path.
+//
+// P1 (CONSTGEN-P1) carries const values out-of-band in
+// `typeck::CallInstance::const_args` and consumes them only in TIR, which
+// backs `un build`. `un run` / `un native` compile straight from the AST and
+// never see that table, so `N` used to survive as an ordinary free variable.
+//
+// The bytecode compiler now applies the same erasure TIR applies: before
+// `code_block`, each call site's const values are resolved from the AST and the
+// generic function is cloned once per distinct value set with every `N`
+// identifier replaced by an integer literal. The call is rebound to the
+// mangled clone. This adds ordinary protos only — no opcode, `.unbc` wire
+// format, `Program`/`Proto` shape or `unrt_*` ABI change.
+// ---------------------------------------------------------------------------
+
+/// Declaration info for a function with `[N: const int]` parameters.
+#[derive(Clone, Debug)]
+struct ConstFnInfo {
+    /// `(index among all declared generics, parameter name)` per const param.
+    /// The index keeps explicit bracketed arguments aligned with typeck/TIR.
+    params: Vec<(usize, String)>,
+    /// Parameter slot whose annotation names a const param (for inference).
+    slots: HashMap<String, usize>,
+}
+
+fn const_fn_info(node: &Node, source: &Source) -> Option<ConstFnInfo> {
+    let tp = node.children.iter().find(|c| c.kind == NodeKind::TypeParams)?;
+    let mut params = Vec::new();
+    for (index, param) in tp.children.iter().enumerate() {
+        let Some(Const::Str(bound)) = param.value.as_ref() else {
+            continue;
+        };
+        let bound = bound.trim();
+        let Some(effective) = bound.strip_prefix("const") else {
+            continue;
+        };
+        if effective.trim() != "int" {
+            continue;
+        }
+        // The parser stores the *bound* (`"const int"`) in `Const::Str` on a
+        // type-parameter node, so the declared name must come from the span
+        // (the same rule typeck::text_of applies to these nodes).
+        params.push((index, source.span(param.start, param.length).to_string()));
+    }
+    if params.is_empty() {
+        return None;
+    }
+    let mut slots = HashMap::new();
+    if let Some(params_node) = node.children.get(1) {
+        for (slot, param) in params_node.children.iter().enumerate() {
+            let inner = match param.kind {
+                NodeKind::Parameter => param.children.first(),
+                _ => None,
+            };
+            // `x: N = 1` wraps the `Typed` node in an `Assign`.
+            let inner = inner.map(|node| match node.kind {
+                NodeKind::Assign => node.children.first(),
+                _ => Some(node),
+            }).flatten();
+            let Some(inner) = inner else { continue };
+            if inner.kind != NodeKind::Typed {
+                continue;
+            }
+            let Some(ann) = inner.children.get(1) else { continue };
+            let name = node_text(source, ann);
+            if params.iter().any(|(_, p)| p == &name) {
+                slots.insert(name, slot);
+            }
+        }
+    }
+    Some(ConstFnInfo { params, slots })
+}
+
+fn callee_name(node: &Node, source: &Source) -> Option<String> {
+    (node.kind == NodeKind::Identifier).then(|| node_text(source, node))
+}
+
+fn collect_const_fns(node: &Node, source: &Source, out: &mut HashMap<String, ConstFnInfo>) {
+    if node.kind == NodeKind::Function && node.children.len() >= 3 {
+        if let Some(info) = const_fn_info(node, source) {
+            out.insert(node_text(source, &node.children[0]), info);
+        }
+    }
+    for child in &node.children {
+        collect_const_fns(child, source, out);
+    }
+    if let Some(annotations) = &node.annotations {
+        for annotation in annotations {
+            collect_const_fns(annotation, source, out);
+        }
+    }
+}
+
+/// Resolve one call's const values, mirroring typeck's rule: an explicit
+/// bracketed integer wins; otherwise an integer-literal argument bound to a
+/// parameter annotated with the const name is used.
+fn resolve_call_values(call: &Node, info: &ConstFnInfo, source: &Source) -> Option<Vec<i64>> {
+    let mut values: Vec<Option<i64>> = vec![None; info.params.len()];
+    if let Some(type_args) = call.children.get(2).filter(|c| c.kind == NodeKind::TypeParams) {
+        for (index, (generic_index, _)) in info.params.iter().enumerate() {
+            if let Some(arg) = type_args.children.get(*generic_index) {
+                values[index] = crate::typeck::const_arg_value(arg, source);
+            }
+        }
+    }
+    if let Some(args) = call.children.get(1).filter(|a| a.kind == NodeKind::Tuple) {
+        for (slot, arg) in args.children.iter().enumerate() {
+            for (index, (_, name)) in info.params.iter().enumerate() {
+                if info.slots.get(name) == Some(&slot) && values[index].is_none() {
+                    values[index] = crate::typeck::const_arg_value(arg, source);
+                }
+            }
+            if arg.kind == NodeKind::Pair && arg.children.len() >= 2 {
+                let name = node_text(source, &arg.children[0]);
+                for (index, (_, pname)) in info.params.iter().enumerate() {
+                    if pname == &name && values[index].is_none() {
+                        values[index] = crate::typeck::const_arg_value(&arg.children[1], source);
+                    }
+                }
+            }
+        }
+    }
+    values.into_iter().collect()
+}
+
+fn collect_call_values(
+    node: &Node,
+    source: &Source,
+    fns: &HashMap<String, ConstFnInfo>,
+    out: &mut HashMap<String, Vec<Vec<i64>>>,
+) {
+    if node.kind == NodeKind::Call && node.children.len() >= 2 {
+        if let Some(name) = callee_name(&node.children[0], source) {
+            if let Some(info) = fns.get(&name) {
+                if let Some(values) = resolve_call_values(node, info, source) {
+                    let entry = out.entry(name).or_default();
+                    if !entry.contains(&values) {
+                        entry.push(values);
+                    }
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_call_values(child, source, fns, out);
+    }
+    if let Some(annotations) = &node.annotations {
+        for annotation in annotations {
+            collect_call_values(annotation, source, fns, out);
+        }
+    }
+}
+
+/// Distinct proto name for one const instantiation. `__vmconst_` deliberately
+/// differs from TIR's `__mono_` prefix so `un native` cannot accidentally bind
+/// a TIR/JIT entry to the bytecode-only clone.
+fn const_instance_name(name: &str, values: &[i64]) -> String {
+    let mut out = format!("__vmconst_{name}");
+    for value in values {
+        if *value < 0 {
+            out.push_str(&format!("__cm{}", value.unsigned_abs()));
+        } else {
+            out.push_str(&format!("__c{value}"));
+        }
+    }
+    out
+}
+
+fn renamed_identifier(node: &Node, name: &str) -> Node {
+    let mut out = node.clone();
+    out.value = Some(Const::Str(name.to_string()));
+    out
+}
+
+/// Replace references to const parameters with their integer values. This is
+/// the bytecode twin of `tir::specialize_const_node`; annotations are rewritten
+/// too so every surviving reference is a literal.
+fn specialize_const_node(node: &Node, values: &HashMap<String, i64>, source: &Source) -> Node {
+    if node.kind == NodeKind::Identifier {
+        let name = node_text(source, node);
+        if let Some(&value) = values.get(&name) {
+            return Node::new(node.start, node.length, NodeKind::Integer)
+                .with_value(Const::Int(value));
+        }
+    }
+    let mut out = node.clone();
+    out.children = node.children.iter()
+        .map(|child| specialize_const_node(child, values, source))
+        .collect();
+    out.annotations = node.annotations.as_ref()
+        .map(|annotations| annotations.iter()
+            .map(|annotation| specialize_const_node(annotation, values, source))
+            .collect());
+    out
+}
+
+fn build_const_specialization(
+    node: &Node,
+    info: &ConstFnInfo,
+    values: &[i64],
+    source: &Source,
+    fns: &HashMap<String, ConstFnInfo>,
+    call_values: &HashMap<String, Vec<Vec<i64>>>,
+) -> Node {
+    let named: HashMap<String, i64> = info.params.iter()
+        .zip(values.iter())
+        .map(|((_, name), value)| (name.clone(), *value))
+        .collect();
+    let mut out = specialize_const_node(node, &named, source);
+    let name = const_instance_name(&node_text(source, &node.children[0]), values);
+    out.children[0] = renamed_identifier(&node.children[0], &name);
+    if out.children.last().is_some_and(|child| child.kind == NodeKind::TypeParams) {
+        out.children.pop();
+    }
+    // A recursive call such as `count[N](n - 1)` now carries an integer
+    // literal after erasure, so bind it to the same mangled instance.
+    transform_const_generics(&out, source, fns, call_values)
+        .into_iter()
+        .next()
+        .unwrap_or(out)
+}
+
+fn transform_const_generics(
+    node: &Node,
+    source: &Source,
+    fns: &HashMap<String, ConstFnInfo>,
+    values: &HashMap<String, Vec<Vec<i64>>>,
+) -> Vec<Node> {
+    if node.kind == NodeKind::Function && node.children.len() >= 3 {
+        let name = node_text(source, &node.children[0]);
+        if let (Some(info), Some(sets)) = (fns.get(&name), values.get(&name)) {
+            if !sets.is_empty() {
+                return sets.iter()
+                    .map(|set| build_const_specialization(node, info, set, source, fns, values))
+                    .collect();
+            }
+        }
+    }
+    if node.kind == NodeKind::Call && node.children.len() >= 2 {
+        if let Some(name) = callee_name(&node.children[0], source) {
+            if let Some(info) = fns.get(&name) {
+                if let Some(value_set) = resolve_call_values(node, info, source) {
+                    if values.get(&name).is_some_and(|sets| sets.contains(&value_set)) {
+                        let mut out = node.clone();
+                        let mangled = const_instance_name(&name, &value_set);
+                        out.children[0] = renamed_identifier(&node.children[0], &mangled);
+                        let mut children = vec![out.children[0].clone()];
+                        for child in node.children.iter().skip(1) {
+                            if child.kind == NodeKind::TypeParams {
+                                continue;
+                            }
+                            children.extend(transform_const_generics(child, source, fns, values));
+                        }
+                        out.children = children;
+                        out.annotations = node.annotations.as_ref().map(|annotations| {
+                            annotations.iter()
+                                .flat_map(|annotation| {
+                                    transform_const_generics(annotation, source, fns, values)
+                                })
+                                .collect()
+                        });
+                        return vec![out];
+                    }
+                }
+            }
+        }
+    }
+    let mut out = node.clone();
+    out.children = node.children.iter()
+        .flat_map(|child| transform_const_generics(child, source, fns, values))
+        .collect();
+    out.annotations = node.annotations.as_ref().map(|annotations| {
+        annotations.iter()
+            .flat_map(|annotation| transform_const_generics(annotation, source, fns, values))
+            .collect()
+    });
+    vec![out]
+}
+
+/// Pre-pass that erases const generic parameters from the AST handed to the
+/// bytecode emitter. Returns `None` when there is nothing to do, so programs
+/// without const generics compile to byte-identical bytecode as before.
+fn specialize_const_generics(source: &Source, ast: &Node) -> Option<Node> {
+    if ast.kind != NodeKind::Block {
+        return None;
+    }
+    let mut fns = HashMap::new();
+    collect_const_fns(ast, source, &mut fns);
+    if fns.is_empty() {
+        return None;
+    }
+    let mut values = HashMap::new();
+    collect_call_values(ast, source, &fns, &mut values);
+    if values.values().all(|sets| sets.is_empty()) {
+        return None;
+    }
+    let mut root = ast.clone();
+    root.children = ast.children.iter()
+        .flat_map(|child| transform_const_generics(child, source, &fns, &values))
+        .collect();
+    Some(root)
 }
 
 impl<'a> Compiler<'a> {

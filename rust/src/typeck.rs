@@ -1012,7 +1012,7 @@ fn const_int_value(node: &Node, source: &Source, env: &Env) -> Option<i128> {
 /// Phase-1 const argument: a plain integer literal (optionally signed).
 /// Identifiers, arithmetic and other expressions are intentionally rejected so
 /// a const value is always a single statically known integer.
-fn const_arg_value(node: &Node, source: &Source) -> Option<i64> {
+pub(crate) fn const_arg_value(node: &Node, source: &Source) -> Option<i64> {
     match node.kind {
         NodeKind::Integer => match node.value {
             Some(Const::Int(v)) => Some(v),

@@ -554,3 +554,44 @@ fn an_int_dict_id_cannot_escape_as_a_tag0_int() {
         "v 10\nw 20\n",
     );
 }
+
+#[test]
+fn const_generic_explicit_negative_and_inferred_calls() {
+    assert_out(
+        "use io\n\
+         fn repeat[N: const int]() -> int\n    -> N\n\
+         fn bump[N: const int](x: N) -> int\n    -> x + N\n\
+         io.write(\"explicit\", repeat[3]())\n\
+         io.write(\"negative\", repeat[-2]())\n\
+         io.write(\"inferred\", bump(7))\n",
+        "explicit 3\nnegative -2\ninferred 14\n",
+    );
+}
+
+#[test]
+fn const_generic_distinct_values_get_distinct_protos() {
+    assert_out(
+        "use io\n\
+         fn repeat[N: const int]() -> int\n    -> N\n\
+         io.write(repeat[3](), repeat[5](), repeat[3]())\n",
+        "3 5 3\n",
+    );
+}
+
+#[test]
+fn const_generic_recursive_call_is_bound_to_its_instance() {
+    assert_out(
+        "use io\nfn count[N: const int](n: int) -> int\n    if n > 0\n        -> count[4](n - 1)\n    -> N\nio.write(count[4](3))\n",
+        "4\n",
+    );
+}
+
+#[test]
+fn ordinary_generic_still_compiles_unchanged() {
+    assert_out(
+        "use io\n\
+         fn identity[T: int](x: T) -> T\n    -> x\n\
+         io.write(identity[int](42))\n",
+        "42\n",
+    );
+}
