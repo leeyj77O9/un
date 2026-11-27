@@ -97,9 +97,10 @@ pub enum TirTy {
     Float,
     Bool,
     Str,
-    /// Opaque handle to a binary `bytes` value (NAT-07/RT-03). Deliberately
-    /// kept out of the standalone `nrt_supported` allowlist: NRT has no bytes
-    /// ABI yet, so programs using it must use the VM/`--embed` path.
+    /// Handle to a dedicated binary `bytes` value (`Payload::Bytes`, D-098;
+    /// NAT-07/RT-03). NRT represents it with tag 13 (`nrt/src/bytes_native.rs`)
+    /// and `nrt_supported` admits it, so plain `un build` works — no `--embed`
+    /// needed.
     Bytes,
     ListInt,
     ListFloat,
@@ -819,10 +820,11 @@ pub struct TirProgram {
 }
 
 /// True when every function can be emitted against the standalone native
-/// runtime (`libnrt.a`) without any VM bridge. Supported: scalars, Str, lists
-/// and dicts, classes (incl. inheritance), closures, try/catch, native modules
-/// (except `random`, which is time-seeded and cannot match `un run` byte for
-/// byte, and `bytes`/binary fs helpers, which have no standalone NRT ABI).
+/// runtime (`libnrt.a`) without any VM bridge. Supported: scalars, Str, bytes,
+/// lists and dicts, classes (incl. inheritance), closures, try/catch, and
+/// native modules (except `random`, which is time-seeded and cannot match
+/// `un run` byte for byte). `bytes.*` and `fs.read_bytes`/`write_bytes` run on
+/// NRT's dedicated `Payload::Bytes` tag (13), so plain builds need no `--embed`.
 /// Dynamic `Any`/union values are tagged NObj handles whose operators dispatch
 /// through the NRT bridge, so they are supported too. Module-global side
 /// effects beyond simple inlined assignments stay on the `--embed` path.

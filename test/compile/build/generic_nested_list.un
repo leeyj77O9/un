@@ -1,8 +1,8 @@
 use io
 
-# Elements whose static type is not tracked by the code generator are stored
-# as opaque handles (ObjElem::Obj). They can be read, printed and measured,
-# but further static indexing is intentionally not lowered.
+# Nested lists keep their element kind in ObjElem::List { depth, leaf }, so
+# indexing is lowered by the generic list path — xs[0][1] read/write works in
+# plain builds (see docs/compile/OBJ_MILESTONES.md).
 
 fn main() -> int
     xs: list[list[int]] = [[1, 2], [3, 4]]
