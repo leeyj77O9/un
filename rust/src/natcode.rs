@@ -421,9 +421,9 @@ fn emit_internal_bail<M: Module>(
     module.define_function(fid, &mut ctx).map_err(|e| format!("internal bail: {e:?}"))
 }
 
-/// True only when the opt-in lowering actually produced parallel `go`/`wait`
-/// nodes. Used to gate the three new `unrt_*` imports so a default build emits
-/// exactly the same object code as before.
+/// True only when the plain no-VM lowering actually produced parallel `go`/`wait`
+/// nodes. Used to gate the three `unrt_*` imports so a VM-mode object emits
+/// exactly the same code as before.
 fn tir_has_parallel_ops(tir: &TirProgram) -> bool {
     fn expr_has(e: &TirExpr) -> bool {
         match e {
@@ -503,7 +503,7 @@ fn tir_has_parallel_ops(tir: &TirProgram) -> bool {
     })
 }
 
-/// Indices of `go`-synthesized task thunks under `un build --parallel`.
+/// Indices of `go`-synthesized task thunks in a plain no-VM build.
 ///
 /// They share the `__lambda_N` name shape with ordinary lambdas so traceback
 /// frames match the VM, but they must stay in the direct-call `propagate` set:
@@ -964,12 +964,12 @@ struct FnEmit<'a> {
     nrt_pop_frame: Option<cranelift_module::FuncId>,
     unrt_obj_closure: Option<cranelift_module::FuncId>,
     unrt_call_obj: Option<cranelift_module::FuncId>,
-    /// Opt-in `un build --parallel` symbols: only declared when the TIR
-    /// actually contains a parallel `go`/`wait`; `None` everywhere else so
-    /// the default object stream is unchanged.
+    /// Plain no-VM build symbols: declared when the TIR actually contains a
+    /// parallel `go`/`wait`; `None` everywhere else so the VM-mode object stream
+    /// is unchanged.
     unrt_go: Option<cranelift_module::FuncId>,
     unrt_wait: Option<cranelift_module::FuncId>,
-    /// Mirrors `emit_internal`'s opt-in flag; gates the two emission branches.
+    /// Mirrors `emit_internal`'s flag; gates the two emission branches.
     parallel: bool,
     unrt_global_get: Option<cranelift_module::FuncId>,
     unrt_global_set: Option<cranelift_module::FuncId>,
@@ -1359,8 +1359,9 @@ fn emit_internal<M: Module>(
             Some(types::I64),
         )?)
     } else { None };
-    // W-2026-11-27-P06-CMP: the opt-in C ABI. `uintptr_t` is I64 on the single
-    // supported target (x86_64). Declared only for the parallel path.
+    // W-2026-11-27-P06-CMP: the scheduler C ABI. `uintptr_t` is I64 on the
+    // single supported target (x86_64). Declared only for the plain-build
+    // parallel path; VM-mode objects never reference these symbols.
     let unrt_go = if mode == NativeMode::Obj && parallel {
         Some(declare_import(
             module,
@@ -3724,7 +3725,7 @@ fn emit_expr<M: Module>(
             let cap_ptr = builder.ins().stack_addr(types::I64, slot, 0);
             let cap_len = builder.ins().iconst(types::I64, captures.len() as i64);
             if emitter.parallel && *parallel {
-                // Opt-in task path: the returned u64 is an opaque future
+                // Plain-build task path: the returned u64 is an opaque future
                 // handle, not an NRT closure object. The thunk is registered
                 // under `func_index` (`nrt_register_lambda`) by the driver.
                 let id = emitter.unrt_go.expect("parallel go import required");
@@ -3744,7 +3745,7 @@ fn emit_expr<M: Module>(
             let prev_span = emitter.current_span;
             emitter.current_span = Some(*span);
             if emitter.parallel && *parallel {
-                // Opt-in `un build --parallel`: the operand is a raw future
+                // Plain no-VM build: the operand is a raw future
                 // handle produced by `unrt_go` (not an NRT closure object), and
                 // the scheduler does the waiting on worker threads.
                 let (handle, _) = emit_expr(operand, emitter, builder, module, f);

@@ -5,13 +5,14 @@
 //! scheduler with `std` only: `std::thread`, `Arc<Mutex<VecDeque<_>>>` and
 //! `Condvar`. No atomics, no external crates, no new `unrt_*` symbols.
 //!
-//! # Default path is untouched
+//! # Lazy construction
 //!
 //! Compiling this module into `libnrt.a` does **not** spawn a thread or build
-//! a scheduler: nothing outside the opt-in path calls [`Scheduler::new`].
-//! P06 will construct a `Scheduler` only from the `--parallel` / TIR
-//! `Go`/`Wait` path, so the byte-identical native-exe lane keeps its current
-//! deferred semantics and output.
+//! a scheduler. Since W-2026-11-27-ANNA-P1 the plain no-VM build's `go`/`wait`
+//! lowering calls `unrt_go`, which constructs the scheduler lazily on first
+//! use; a program with no `go` still spawns zero threads. VM-facing lowering
+//! (`un run`/`un native`/`un obj`/`--embed`) keeps the deferred cooperative
+//! path and never calls into this module.
 //!
 //! # Contract (RFC §3.2)
 //!
@@ -21,7 +22,9 @@
 //!   body is never executed twice.
 //! - A task that calls `wait` while still queued is executed **inline** on the
 //!   calling thread rather than blocking a worker (pool-saturation deadlock
-//!   avoidance). A true self-cycle (`task` waits on its own future id) is
+//!   avoidance). A non-task thread (the `main` driver calling `unrt_wait`)
+//!   always blocks for a real worker, so `go`/`wait` in a plain exe genuinely
+//!   overlaps. A true self-cycle (`task` waits on its own future id) is
 //!   rejected with [`JoinError::SelfWait`].
 //! - A panic in a task body is caught and recorded in the output slot, so
 //!   `join` reports [`JoinError::TaskPanicked`] instead of hanging forever.
@@ -32,7 +35,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle, ThreadId};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::trace::TraceSnapshot;
@@ -176,10 +179,10 @@ extern "C-unwind" fn closure_trampoline(ptr: *mut u8) -> u64 {
     body()
 }
 
-/// A dequeued task plus the metadata needed for self-wait detection.
+/// A dequeued task. Identity is the `FutureId`; self-wait detection uses the
+/// `CURRENT_TASK` thread-local, not the submitting thread.
 struct QueuedTask {
     id: FutureId,
-    submitter: ThreadId,
     task: Task,
 }
 
@@ -353,11 +356,7 @@ impl SchedulerHandle {
         let id = FutureId(state.next_id);
         state.next_id += 1;
         state.slots.insert(id.0, Arc::clone(&task.out));
-        state.queue.push_back(QueuedTask {
-            id,
-            submitter: thread::current().id(),
-            task,
-        });
+        state.queue.push_back(QueuedTask { id, task });
         drop(state);
         cv.notify_one();
         Ok(id)
@@ -395,7 +394,6 @@ impl SchedulerHandle {
     ) -> Result<TaskResult, JoinFailure> {
         let (lock, cv) = &*self.shared;
         let current_task = CURRENT_TASK.with(|cell| cell.get());
-        let current_thread = thread::current().id();
 
         // A running task waiting on itself is a true cycle: reject it rather
         // than blocking forever (RFC §3.2).
@@ -419,16 +417,15 @@ impl SchedulerHandle {
             TaskSlot::Pending => {}
         }
 
-        // RFC §3.2 inline fallback. If the waiter is a task thread, or the
-        // thread that submitted this still-pending task, executing the body
-        // inline avoids occupying a worker while the awaited task is queued
-        // (pool saturation → deadlock).
-        let inline_eligible = {
+        // RFC §3.2 inline fallback. Only a *task* thread executes a still-queued
+        // body inline: it avoids occupying a worker while the awaited task is
+        // queued (pool saturation → deadlock). W-2026-11-27-ANNA-P1 removes the
+        // submitter-thread branch: the plain exe's `main` thread must block for
+        // a real worker so that default `go`/`wait` genuinely runs in parallel
+        // instead of replaying the task inline at the `wait` site.
+        let inline_eligible = current_task.is_some() && {
             let state = lock.lock().unwrap();
-            state.queue.iter().any(|queued| {
-                queued.id == id
-                    && (current_task.is_some() || queued.submitter == current_thread)
-            })
+            state.queue.iter().any(|queued| queued.id == id)
         };
         if inline_eligible {
             let inline_task = {

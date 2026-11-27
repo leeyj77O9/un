@@ -639,10 +639,10 @@ pub enum TirExpr {
     /// Source location attached to an error-producing expression.
     Located { span: (usize, usize), inner: Box<TirExpr> },
     /// Allocate a first-class closure value from a synthesized lambda.
-    /// `parallel: true` is only produced by `lower_with_options(parallel=true)`
-    /// (`un build --parallel`): natcode emits `unrt_go` instead of
-    /// `unrt_obj_closure` for that branch. The default deferred path always
-    /// lowers with `parallel: false` and does not change.
+    /// `parallel: true` is produced by the plain no-VM build path
+    /// (`lower_with_options`): natcode emits `unrt_go` instead of
+    /// `unrt_obj_closure` for that branch. VM-facing `lower` still produces
+    /// `parallel: false` (deferred cooperative thunk) unchanged.
     MakeClosure {
         func_index: u32,
         captures: Vec<u16>,
@@ -660,8 +660,8 @@ pub enum TirExpr {
         operand: Box<TirExpr>,
         ret: TirTy,
         span: (usize, usize),
-        /// `true` only for a future produced by the opt-in `--parallel` path;
-        /// natcode then calls `unrt_wait` instead of the deferred `unrt_call_obj`.
+        /// `true` for a future produced by the plain no-VM build path; natcode
+        /// then calls `unrt_wait` instead of the deferred `unrt_call_obj`.
         parallel: bool,
     },
     /// Read a process-global slot (inlined module state).
@@ -813,9 +813,9 @@ pub struct TirProgram {
     pub class_parents: Vec<(String, String)>,
     /// True if any function writes a global (VM uses different semantics).
     pub has_global_write: bool,
-    /// Opt-in `un build --parallel`: `go`/`wait` lower to the `unrt_go` /
-    /// `unrt_wait` task path. Always `false` via `TirProgram::lower`, so every
-    /// existing (byte-identical) entry point keeps the deferred cooperative path.
+    /// Plain no-VM build: `go`/`wait` lower to the `unrt_go` / `unrt_wait`
+    /// task path. Always `false` via `TirProgram::lower`, so every VM-facing
+    /// (byte-identical) entry point keeps the deferred cooperative path.
     pub parallel: bool,
 }
 
@@ -2763,15 +2763,36 @@ impl TirProgram {
 
     /// Default entry point: always lowers `go`/`wait` to the deferred
     /// cooperative thunk. Existing callers (`un run`, `un native`, `un check`,
-    /// `un obj`, `--embed`) use this wrapper unchanged.
+    /// `un obj`, `--embed`) use this wrapper unchanged ??the VM path is not
+    /// touched by the plain-build parallel switch.
     pub fn lower(source: &Source, root: &Node, checked: &CheckedProgram, global_names: &[String]) -> Result<TirProgram, TirError> {
-        Self::lower_with_options(source, root, checked, global_names, false)
+        Self::lower_inner(source, root, checked, global_names, false)
     }
 
-    /// Opt-in lowering used by `un build --parallel` (plain native exe only).
-    /// The only behavioural difference is the `go`/`wait` synthesis branch;
-    /// with `parallel = false` the output is identical to `lower`.
+    /// Plain no-VM build entry point (`un build`). Since
+    /// W-2026-11-27-ANNA-P1, `go`/`wait` always lower to the NRT scheduler
+    /// task path here; `--parallel`/`UN_PARALLEL` are no longer required for
+    /// `go`/`wait` (they still gate the flow/pool/atomic shims in NRT).
+    ///
+    /// The `parallel` argument is kept only because the build driver still
+    /// passes its `--parallel` flag; both values now select the same lowering.
+    /// VM-facing callers keep using [`Self::lower`], which is byte-identical
+    /// to the previous deferred cooperative output.
     pub fn lower_with_options(
+        source: &Source,
+        root: &Node,
+        checked: &CheckedProgram,
+        global_names: &[String],
+        parallel: bool,
+    ) -> Result<TirProgram, TirError> {
+        let _ = parallel;
+        Self::lower_inner(source, root, checked, global_names, true)
+    }
+
+    /// Shared lowering implementation. `parallel = false` is the deferred
+    /// cooperative thunk (VM/`un obj`/`--embed`); `parallel = true` is the
+    /// scheduler task path (plain no-VM exe).
+    fn lower_inner(
         source: &Source,
         root: &Node,
         checked: &CheckedProgram,
@@ -2975,10 +2996,10 @@ struct LowerCtx<'a> {
     tir_index: &'a HashMap<usize, usize>,
     /// Call node start -> mangled callee name for generic instantiations.
     call_names: &'a HashMap<usize, String>,
-    /// Opt-in `un build --parallel`. When true, `go` synthesizes a `__lambda_N`
-    /// thunk (same name shape as the default path so tracebacks match) and
+    /// Plain no-VM build. When true, `go` synthesizes a `__lambda_N`
+    /// thunk (same name shape as the deferred path so tracebacks match) and
     /// `MakeClosure`/`Await` carry `parallel: true`; otherwise the original
-    /// deferred cooperative thunk is produced byte-for-byte.
+    /// deferred cooperative thunk is produced byte-for-byte (VM path).
     parallel: bool,
     /// Name of the function currently being lowered; dependency markers resolve through it.
     current_instance: String,
@@ -3698,8 +3719,8 @@ fn note_future(ctx: &mut LowerCtx<'_>, slot: u16, ty: CoreTy) {
 /// * `go` yields a `MakeClosure` (the future handle), and `wait` lowers to a
 ///   `CallObj` on that handle, unboxing with the statically known result type.
 fn synthesize_go(node: &Node, ctx: &mut LowerCtx<'_>) -> Result<(TirExpr, CoreTy), String> {
-    // Opt-in `un build --parallel` takes a completely separate synthesis path.
-    // Keeping the deferred body below verbatim guarantees the default build is
+    // The plain no-VM build takes a completely separate synthesis path.
+    // Keeping the deferred body below verbatim guarantees the VM path is
     // byte-for-byte unchanged.
     if ctx.parallel {
         return synthesize_go_parallel(node, ctx);
@@ -3844,7 +3865,7 @@ fn synthesize_go(node: &Node, ctx: &mut LowerCtx<'_>) -> Result<(TirExpr, CoreTy
     ))
 }
 
-/// Opt-in counterpart of [`synthesize_go`] for `un build --parallel`.
+/// Counterpart of [`synthesize_go`] for the plain no-VM build.
 ///
 /// There is no memo cell: `unrt_go` submits the task immediately, so a
 /// `__lambda_N` thunk just runs the operand once with its captured locals and
@@ -8548,7 +8569,7 @@ mod parallel_lower_tests {
         assert!(thunk.body.iter().any(|s| matches!(s, TirStmt::If { .. })), "memo guard lost");
     }
 
-    /// Opt-in smoke test: no memo cells, `__lambda_N`, natural return type and
+    /// Plain-build smoke test: no memo cells, `__lambda_N`, natural return type and
     /// `parallel: true` recorded end-to-end (go -> future_rets -> wait).
     #[test]
     fn parallel_go_lowers_task_without_memo_cells() {

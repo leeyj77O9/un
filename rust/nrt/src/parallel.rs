@@ -1,4 +1,5 @@
-//! Opt-in `go`/`wait` bridge for no-VM executables (Work ID `W-2026-11-27-P06-NRT`).
+//! `go`/`wait` scheduler bridge for no-VM executables (Work IDs
+//! `W-2026-11-27-P06-NRT`, `W-2026-11-27-ANNA-P1`).
 //!
 //! Implements the three approved C symbols:
 //!
@@ -8,14 +9,16 @@
 //! uint64_t unrt_trace(uint64_t handle, uint8_t *buf, uintptr_t cap);
 //! ```
 //!
-//! # Default path is untouched
+//! # Lazy construction
 //!
-//! `unrt_go` is the **only** function that constructs a [`Scheduler`]. The
-//! scheduler is a lazy global built on first `unrt_go`, so a program that never
-//! uses the opt-in parallel path spawns zero threads and keeps its byte-for-byte
-//! deferred `go`/`wait` behaviour. `is_parallel_future` — the only helper called
-//! from the default `type()` path — touches a separate empty `HashMap`, never
-//! the scheduler.
+//! `unrt_go` is the **only** function that constructs a [`Scheduler`]. Since
+//! W-2026-11-27-ANNA-P1 the plain no-VM build lowers `go`/`wait` to these three
+//! symbols by default; `--parallel`/`UN_PARALLEL` are no longer needed for
+//! `go`/`wait` (they still switch flow/pool/atomic to the thread-backed shims).
+//! The scheduler is still lazy: a program with no `go` spawns zero threads, and
+//! VM-facing lowering never references these symbols. `is_parallel_future` — the
+//! only helper called from the `type()` path — touches a separate `HashMap`
+//! that stays empty until the first `unrt_go`, never the scheduler.
 //!
 //! # Value and trace flow
 //!
@@ -287,6 +290,44 @@ mod p06_tests {
 
         // type() sees a future, not an ordinary func.
         assert_eq!(display(handle), "fn() -> any");
+    }
+
+    /// W-2026-11-27-ANNA-P1: a `main`-thread `unrt_wait` must not replay a
+    /// still-queued task inline. This is the in-process proof that the plain
+    /// no-VM build's default `go`/`wait` genuinely runs on a scheduler worker.
+    #[test]
+    fn go_wait_runs_task_on_a_worker_thread() {
+        const THREAD_ID_LAMBDA: i64 = 91_003;
+        static MAIN_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+        static RAN_ON_WORKER: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        extern "C" fn record_thread(a: u64) -> u64 {
+            let main = MAIN_THREAD.get_or_init(|| std::thread::current().id());
+            RAN_ON_WORKER.store(
+                std::thread::current().id() != *main,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            unrt_obj_int(unrt_int_from_obj(a))
+        }
+
+        MAIN_THREAD.set(std::thread::current().id()).unwrap();
+        crate::closure::nrt_register_lambda(
+            THREAD_ID_LAMBDA,
+            record_thread as extern "C" fn(u64) -> u64 as usize,
+            [3u8].as_ptr(),
+            1,
+            3,
+        );
+        let handle = unrt_go(THREAD_ID_LAMBDA, [unrt_obj_int(41)].as_ptr(), 1);
+        assert_ne!(handle, 0);
+        let mut value = 0u64;
+        assert_eq!(unrt_wait(handle, &mut value, std::ptr::null_mut()), 0);
+        assert_eq!(value, 41);
+        assert!(
+            RAN_ON_WORKER.load(std::sync::atomic::Ordering::SeqCst),
+            "unrt_wait must block for a real worker, not inline the task on the waiter"
+        );
     }
 
     #[test]
