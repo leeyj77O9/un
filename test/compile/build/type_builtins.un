@@ -11,5 +11,7 @@ fn main() -> none
     a = 1
     b = 2
     io.write(type(a) == type(b))
+    # UTF-16 code-unit parity (VM/NRT): surrogate pair counts as 2
+    io.write(len('😀'))
 
 main()

@@ -42,7 +42,7 @@ pub extern "C" fn unrt_len(o: u64) -> u64 {
     let n = unsafe {
         match obj(o).tag {
             3 => obj(o).a,
-            6 => crate::strings::str_of(o).chars().count() as i64,
+            6 => crate::strings::str_of(o).encode_utf16().count() as i64,
             // Dedicated bytes handle: length is mirrored in `b` by
             // `bytes_native::bytes_obj`, matching the VM's List-backed bytes.
             13 => crate::bytes_native::bytes_len(o),
