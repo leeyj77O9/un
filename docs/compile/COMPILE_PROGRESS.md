@@ -142,7 +142,7 @@
 
 1. class/collection native 지원 — Int/Float 코어 + 클래스 생성·메서드·필드·상속 (plain `un build`, TIR 메타데이터로 네이티브 등록 + `libnrt.a`) + `dict[str, int]`/`dict[str, float]` + `list[int]`/`list[float]` + `list[class]`. union/`any`의 narrowing 결과는 Vm 모드에서 interpreter fallback이 의도된 설계.
 2. TIR 인트린직 — class intrinsic (`unrt_*` NRT 런타임 함수; 과거 VM 브릿지는 plain 경로에서 제거), Float math intrinsics, `int(x)`/`float(x)` 언어 cast 인라인.
-3. 실패 테스트 프레임워크 — `test/compile/errors/` + manifest (19 fixtures), `compile-check.ps1`가 `un check`/`un native` 양쪽 exit 1 + 부분문자열 검사.
+3. 실패 테스트 프레임워크 — `test/compile/errors/` + manifest (현재 22 fixtures), `compile-check.ps1`가 `un check`/`un native` 양쪽 exit 1 + 부분문자열 검사. (historical: 당시 19 fixtures — 현재 22개는 `docs/spec/ARCHITECTURE.md` §7의 compile-check "22 errors" 집계와 일치.)
 4. 벤치마크 compile-mode 열 — `scripts/bench.ps1 -Group native` (fib(24) 정수;
    당시 스냅샷: un native ≈ 171 ms, un run(VM) ≈ 191 ms, un jit ≈ 1.9 ms,
    standalone exe ≈ 6 ms). 이전 "unjit ≈ 230 ms" 수치는 JIT 퇴화기

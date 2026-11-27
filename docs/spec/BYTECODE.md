@@ -144,6 +144,8 @@ Proto {
   exc: Vec<ExcEntry>,           // kind(Catch|Finally|Propagate), start, end, handler, var_slot
   patterns: Vec<Pattern>,
   ext_type: Option<NameId>,     // 확장 메서드의 수신 타입
+  declared_ret: Option<NameId>, // flags bit 1; .unbc에 직렬화 (§5–§7)
+  fn_span: Option<(usize, usize)>, // TIR↔proto 매칭용; .unbc 직렬화 제외 (F-012)
 }
 ```
 
@@ -155,6 +157,10 @@ Proto {
 `Type`은 타입 이름(원시 타입·별칭·클래스) 패턴으로, 런타임 `is`와 동일한 타입 검사를
 수행한다. 별칭은 컴파일 시 `Or(Type…)`로 펼쳐진다.
 `ext_type`이 있는 proto는 클래스 메서드이며, JIT에서 receiver를 local slot 0에 바인딩한다.
+`declared_ret`는 flags bit 1로 표시되어 proto 레코드 마지막에 직렬화되는 선언 반환
+타입의 name 인덱스다(§5–§7). `fn_span: Option<(usize, usize)>`은 TIR↔proto 매칭에
+쓰이며 `.unbc`에는 직렬화되지 않는다(`read_proto`는 `None`으로 초기화 —
+`docs/compile/COMPILE_FINDINGS.md` F-012).
 
 ## 4. Constant pool / Name table
 
@@ -169,7 +175,10 @@ NameTable: Vec<String>
 
 ## 5. Source mapping
 
-instruction별 `(start, length)`로 오류 위치·trace를 복원한다.
+instruction별 `(start, length)`로 오류 위치·trace를 복원한다. 소비자는 오류 trace
+복원과 opt-in `un dap`의 중단점 검증 둘이다: `un dap`은 `.unbc`의 source_map을
+source line으로 매핑해 중단점 위치를 검증하며(`rust/src/dap.rs`, bytecode-only
+phase 1), 기본 실행 경로는 변경하지 않는다.
 `.unbc` flags bit 0이 source 원문 포함 여부이며, `un compile`은 항상 포함한다.
 flags bit 1(`FLAG_DECLARED_RET`)은 각 proto 레코드 마지막에 선언 반환 타입의
 name 테이블 인덱스가 따라오는지를 나타내며, `un compile`은 항상 이 비트를 설정한다.
@@ -217,6 +226,8 @@ proto table   : count u32 + protos
 3. jump delta가 같은 proto의 `[0, code.len()]` 범위이고 대상이 instruction 경계.
 4. constant/name/proto/local/upvalue/예외 슬롯 index가 범위 내.
 5. `source_map.len() == code.len()`, call site 수와 `call_names` 일치.
+   source가 embedded된 경우(flags bit 0) 각 `(start, length)` span은 그 source
+   범위 안에 있어야 한다(embedded source span bounds).
 6. exception table의 `start < end`, handler가 instruction 경계, kind 유효.
 7. 256-register 제한( locals + max stack depth + 1 ).
 8. pattern 중첩 깊이 ≤ 64 (`MAX_PATTERN_DEPTH`).

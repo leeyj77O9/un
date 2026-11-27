@@ -37,12 +37,13 @@ execution. `flow`/`pool`/`atomic` parallel entry points are opt-in only.
 | optimize | `rust/src/optimize.rs` | constant folding + dead-branch elimination + desugaring (`desugar_local`) in a single bottom-up pass |
 | compile | `rust/src/compiler.rs` | stack machine → `Proto` per function; slot table for locals; peephole fuses `a*b+c` into `FusedIntMulAdd` |
 | translate | `rust/src/vm/transfer.rs` | stack → register translation; register count is `locals + max_stack_depth + 1`, capped at 256 |
-| validate | `rust/src/bytecode/mod.rs` | opcode contract, register limit, source-map length invariant |
+| validate | `rust/src/bytecode/mod.rs` | opcode contract, register limit, source-map length + span bounds invariant |
 | execute | `rust/src/vm/mod.rs` | register VM; `match` dispatch on `Op` |
 | typeck | `rust/src/typeck.rs` | Compile Mode: static checks, inference and diagnostics (`un check`) |
 | tir | `rust/src/tir.rs` | Compile Mode: typed IR, core eligibility, generic monomorphization |
 | natcode | `rust/src/natcode.rs` | Compile Mode: Cranelift native codegen; in-process entries in `jit_cache::TIR_FNS` |
 | objify | `rust/src/objify.rs` | `.unbc` → relocatable `.obj` (Int core subset) |
+| debug | `rust/src/dap.rs` | opt-in `un dap` stdio DAP (bytecode-only phase 1); `.unbc` source_map → source-line 검증, 기본 경로 무변경 |
 | abi | `rust/src/unrt.rs`, `rust/nrt/` | `unrt_*`/`nrt_*` C ABI; `libnrt.a` is the no-VM runtime behind plain `un build` |
 
 Compile Mode's `parse → optimize → typeck → tir → natcode` pipeline and the
@@ -200,7 +201,10 @@ bucket-chained hash table, `docs/project/DECISIONS.md` D-065) which backs `dict`
     across `clear()` boundaries. **D-094 permits an opt-in unload** that clears
     cache entries, caller aliases, class/layout registrations and the module's
     JIT/PLAN entries; object memory held by intentional cycles stays bounded-
-    leaked (D-093 §2). The default path still unloads nothing at runtime.
+    leaked (D-093 §2). The default path still unloads nothing at runtime;
+    **the exception is automatic path-scoped retirement on a source-content
+    change** (§8): only that path's cache/registry entries are released, never
+    object memory.
   - **Execution-boundary cleanup contract (D-093)**: `jit_cache::clear()` is
     called at exactly four boundaries — CLI success (`main.rs`), CLI error
     (`report()`), every playground run, and `unvm_run_embedded()` exit
@@ -259,6 +263,12 @@ stdout/log/stdin and the sandbox allow-list; `depth` owns the recursion
 limit; `executors` owns the hooks the CLI and the playground install to
 run compiled protos). Everything the runtime mutates at runtime lives
 here, so a test or the WASM playground must restore what it changes.
+
+The import cache is addressed by canonical path but gated by an FNV-1a digest
+of the exact source bytes that are compiled: when the digest changes,
+`module_cache_remove` retires that path-scoped entry and releases its JIT/TIR
+entries, translated plan and module-owned class/layout registrations (§5).
+A fresh import of the same path compiles a new program with a new id.
 
 ## 9. Unsafe surface
 

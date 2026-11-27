@@ -313,6 +313,8 @@ args...: i64 (Int value / Float bits / Bool / Rc 포인터)
 ```
 
 반환 tag: `0=Int, 1=Float(bits), 2=Bail, 3=Bool, 5=None` (`4`는 미사용).
+`6=IntList`는 bytecode JIT 전용이며 TIR core는 사용하지 않는다
+(`jit_cache.rs::TAG_INTLIST`/`RET_INTLIST` — TIR core는 list 인자를 받지 않음).
 2는 진입 가드 불일치 시 설정되어 인터프리터 재실행에 넘긴다
 (`jit_cache.rs::TAG_*`). 기존 TAG 값과 동일.
 
@@ -380,6 +382,8 @@ TIR 내부 호출은 완전한 정적 타입 직접 호출이므로 태그 검�
   > 스냅샷으로 historical 보존한다. `rust/src/typeck.rs:3457-3482`가 union member별
   > 미커버 타입을 진단하고 `is`/`is not` narrowing facts와 `intersect_ty`/`subtract_ty`가
   > 분기 타입을 좁혀 **정밀화가 구현 완료**됐다 (`docs/compile/COMPILE_FINDINGS.md:86-87`).
+  > narrowing은 `NarrowTarget::Name` 외에 `NarrowTarget::Path`(어노테이션된 class field),
+  > `type(x) is T`, `not` 극성까지 포함한다(`typeck.rs:3059-3083`, `4014`).
   > "union member access 일반화"는 여전히 미구현이며, 제너릭 monomorphization만 구현됨(§10)은
   > 그대로 유지한다.
 - GC 전략 변경, Object 제거, 소유권 도입
