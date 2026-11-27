@@ -93,6 +93,11 @@ reports a negative match.
 - 여전히 잔여: **TD-10**(`set_attr_from`의 refcount-clone 잔여, 재구조화 안 함),
   **TD-20**(frame 4종 + scope 2종 중복 명칭), **TD-21**(equality 4종 + clone 2종 중복),
   **TD-47**(os/sys helper 중복은 won't-fix). 모두 low/medium의 문서화·중복 성격이다.
+  > **(2026-11-27 현재 상태 각주)** 위 "여전히 잔여"의 **TD-20**/**TD-21**은 2026-11-24
+  > 메모 작성 시점 스냅샷으로 historical 보존한다. 현재 상태는 위 표의
+  > **Mitigated (2026-11-27)** 기준이다 — TD-20은 `vm::ArgFrame` 제거·`Args` 공용화
+  > (row 26, W-2026-11-27-003-TD20), TD-21은 `bool_compare` 공유 추출
+  > (row 27, W-2026-11-27-003-TD21). TD-10(evidence-refresh)/TD-47(won't-fix) 서술은 그대로 유지.
 - 컴파일 언어 잔여는 `docs/project/COMPILER_LANGUAGE_ROADMAP.md` §4 참조: D-096
   class/variant pattern + named field/spread, D-095 `func(..)` 반환 타입, D-097 상속/`__is__`,
   `go`/`wait` 진짜 병렬(안 A, 미승인; opt-in 안 C는 D-099 구현 완료 — 위 TD-54/TD-55/TD-56 참조),

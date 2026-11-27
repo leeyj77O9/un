@@ -376,6 +376,12 @@ TIR 내부 호출은 완전한 정적 타입 직접 호출이므로 태그 검�
   필요하다 (`OBJ_MILESTONES.md`).
 - union exhaustive checking의 정밀화(구체 분해·`is` narrowing 기반), union member
   access 일반화 (제너릭 monomorphization은 구현됨 — §10 참조)
+  > **(2026-11-27 현재 상태 각주)** 위 "union exhaustive checking의 정밀화"는 당시 보류
+  > 스냅샷으로 historical 보존한다. `rust/src/typeck.rs:3457-3482`가 union member별
+  > 미커버 타입을 진단하고 `is`/`is not` narrowing facts와 `intersect_ty`/`subtract_ty`가
+  > 분기 타입을 좁혀 **정밀화가 구현 완료**됐다 (`docs/compile/COMPILE_FINDINGS.md:86-87`).
+  > "union member access 일반화"는 여전히 미구현이며, 제너릭 monomorphization만 구현됨(§10)은
+  > 그대로 유지한다.
 - GC 전략 변경, Object 제거, 소유권 도입
 - 다중 오류 정밀화(예: 첫 오류만 보고) — 하지 않음, 수집형
 - Optimizer의 고급 최적화(상기 4단계 이후)

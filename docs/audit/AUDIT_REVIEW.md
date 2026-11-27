@@ -18,6 +18,11 @@
 > `compile-check` **42/0**, `exe-diff` **78/0**, `differential` **102/0**
 > (`docs/project/REFACTOR_SUMMARY.md` "Current baseline"). GOWAIT opt-in 병렬은 D-099/P08 `488bf0b`로 완료,
 > 기본 deferred는 유지. opt-in 차이는 `TECHNICAL_DEBT.md` TD-54/TD-55/TD-56 참조.
+>
+> **(2026-11-27 각주 — AUDIT-010 해소)** 위 2026-11-23 상태의 "남은 항목은
+> AUDIT-010(생성 exe의 `dead_code` 경고, P3)"는 historical 스냅샷으로 보존한다. 생성
+> 드라이버가 extern 선언을 **호출하는 경우에만** emit하도록 수정돼(`rust/src/main.rs:1540-1545`)
+> `nrt_register_field` 미사용 extern 경고는 해소됐다. AUDIT-011·WASM confine 서술은 그대로 유지.
 
 ## 0. 요약
 
@@ -1062,6 +1067,8 @@ Part I~III은 보존한다. 이 Part는 사용자의 요청으로 **현재 HEAD(
 | R4-22 | 저장소 위생 | 정상 | 추적 바이너리/로그 0, `.unbc` 잔여 0, 레거시 산출물 0 | PASS | §5 |
 | R4-23 | 종료 Git 무결성 | baseline 일치 | WIP `main.un` + 감사 산출물 2개뿐 | PASS | §7 |
 
+> **(2026-11-27 각주 — R4-18)** 위 표의 "**FAIL** / `nrt_register_field` dead_code 경고 1건"은 감사 시점 스냅샷으로 historical 보존한다. `rust/src/main.rs:1540-1545`가 미사용 extern을 emit하지 않게 해소됐다 (AUDIT-010 참조).
+
 ## 3. Executive Summary
 
 - PASS 18 / FAIL 2 / BLOCKED 1 / NOT VERIFIED 2 = 23건.
@@ -1128,6 +1135,7 @@ exit 0이었으므로 **간헐적 환경 요인(SUSPECTED)** 으로 기록하고
   경고 0이지만, 생성 드라이버의 `rustc` 단계에서 경고 1건 출력.
 - 영향: 기능 없음(사용하지 않는 extern 선언). "새 경고 추가 금지" 정신에 따라 정리 제안.
 - 제안: 생성 드라이버에서 미사용 extern 선언을 제거하거나 `#[allow(dead_code)]` 부여.
+> **(2026-11-27 현재 상태 각주)** 위 finding·증거·제안은 historical 스냅샷으로 보존한다. `rust/src/main.rs:1540-1545`에서 생성 드라이버는 `nrt_register_field`(및 `nrt_register_method`) extern을 **실제 호출하는 경우에만** emit하므로 미사용 extern에 따른 `dead_code` 경고는 발생하지 않는다. `docs/audit/evidence/**`는 변경하지 않았다.
 
 ### [AUDIT-011] bench exe 빌드 간헐 실패 (P3, SUSPECTED)
 - Location: `scripts/bench.ps1 -Group all` → `[BAD] build bench/native_class.un exit=1`
