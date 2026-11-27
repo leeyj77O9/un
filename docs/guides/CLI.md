@@ -41,6 +41,7 @@ Add that directory to `PATH` if you want to run `un` from anywhere.
 | `un opt <file.un>` | print the optimizer pass count and the optimized AST |
 | `un help` | usage synopsis |
 | `un lsp` | run the language server over stdio (used by the `un-language` VS Code extension; diagnostics, optional Compile Mode diagnostics, hover, go-to-definition, hierarchical symbols, references, rename, folding, IntelliSense completion + member completion after `.`, signature help, snippets, semantic tokens) |
+| `un dap` | **experimental**: run a bytecode-only Debug Adapter Protocol server over stdio; launches scripts via `un run` and verifies breakpoints against `.unbc` source maps (no pause/step/stack/variable inspection yet) |
 
 If the file argument has no extension, `.un` is appended automatically.
 Paths are resolved relative to the current working directory; imported modules
@@ -365,6 +366,36 @@ References and renames only consider the current document; cross-file
 references are not resolved. The implementation has no external dependencies.
 Logs go to stderr, which the VS Code client surfaces in the
 "Un Language Server" output channel.
+
+### `un dap`
+
+Run a bytecode-only Debug Adapter Protocol (DAP) server over stdin/stdout
+(`Content-Length` framed JSON). This is an **opt-in** command: normal
+`un run`/`compile`/`build` execution and all existing verification gates are
+unaffected.
+
+Implemented requests:
+
+| Request | Behaviour |
+|---|---|
+| `initialize` | advertises `supportsConfigurationDoneRequest`; sends the `initialized` event |
+| `launch` | requires `arguments.program` (a `.un` file); starts the existing `un run <program>` path as a child process and forwards its stdout/stderr as `output` events |
+| `setBreakpoints` | compiles the source in-process and verifies each requested 1-based source line against the `.unbc` `source_map` (line -> instruction span). Lines with no instructions are returned `verified: false` with a message; they are **not** silently accepted |
+| `configurationDone` | acknowledged |
+| `threads` | reports the single launched main thread |
+| `disconnect` | kills the child if still running, flushes final events, exits |
+
+The adapter emits `terminated` and `exited` events when the child finishes.
+
+**Phase-1 limits (no silent success):** there are no VM pause/step hooks and
+no DWARF/native debug symbols yet. `stackTrace`, `scopes`, `variables`,
+`continue`, `next`, `stepIn`, `stepOut`, `pause`, `evaluate`, `setExpression`,
+`setExceptionBreakpoints`, `setFunctionBreakpoints`, `exceptionInfo`, `source`,
+`restart` and `attach` all answer with `success: false` and an explicit
+`unsupported in bytecode-only DAP phase 1` message. Breakpoints are a static
+mapping check only — they are never "hit", and no execution is stopped on
+them. Native/DWARF debugging and real pause/inspection are deferred to a later
+phase. Diagnostics from the adapter itself go to stderr.
 
 ## Implementation notes
 

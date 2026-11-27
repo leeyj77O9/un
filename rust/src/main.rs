@@ -1,3 +1,4 @@
+mod dap;
 mod lsp;
 
 use std::io::Write;
@@ -48,6 +49,7 @@ fn dispatch() {
         Some("build") => build_cmd(&args[1..]),
         Some("help") => print_help(),
         Some("lsp") => exit(lsp::run()),
+        Some("dap") => exit(dap::run()),
         None => print_help(),
         Some(cmd) => {
 
@@ -65,6 +67,7 @@ fn print_help() {
     print!("  un obj <file.un|file.unbc> [-o out.obj] [--entry name]  (emit a relocatable object file){}", nl());
     print!("  un build <file.un> [-o out.exe] [--embed] [--allow-dynamic] [--opt-level N] [--parallel]  (N=0|1|2|3|s|z; fully typed by default; --parallel is plain-build only){}", nl());
     print!("  un lsp                (run the language server over stdio for the VS Code extension){}", nl());
+    print!("  un dap                (run the bytecode-only debug adapter over stdio; opt-in, no default-path change){}", nl());
 }
 fn read_source(path: &str) -> Source {
 

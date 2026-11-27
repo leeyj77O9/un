@@ -41,6 +41,7 @@ Windows(GNU 툴체인)에서는 `rust\target\release\un.exe`가 생성됩니다.
 | `un opt <file.un>` | 옵티마이저 패스 수와 최적화된 AST 출력 |
 | `un help` | 사용법 요약 |
 | `un lsp` | stdin/stdout으로 언어 서버를 실행 (`un-language` VS Code 확장이 사용; 진단, 선택적 Compile Mode 진단, 호버, 정의로 이동, 계층 심볼, 참조 찾기, 이름 변경, 접기, 자동완성(멤버 추천 포함), 시그니처 도움말, 스니펫, semantic tokens) |
+| `un dap` | **실험적**: stdin/stdout으로 바이트코드 전용 Debug Adapter Protocol 서버를 실행. `un run`으로 스크립트를 실행하고 `.unbc` source map으로 중단점을 검증(일시정지/스텝/스택/변수 검사 없음) |
 
 파일 인자에 확장자가 없으면 `.un`이 자동으로 붙습니다. 경로는 현재 작업 디렉터리
 기준으로 해석합니다. import되는 모듈은 importing 파일 기준 상대 경로를 먼저 찾고,
@@ -341,6 +342,35 @@ Compile Mode 진단은 옵트인입니다. 컴파일 모드는 모든 함수에 
 현재 문서 안에서만 동작하며 파일 교차 참조는 해석하지 않습니다. 외부 의존성이
 없습니다. 로그는 stderr로 나가고, VS Code 클라이언트는 이를
 "Un Language Server" 출력 채널에 표시합니다.
+
+### `un dap`
+
+바이트코드 전용 Debug Adapter Protocol(DAP) 서버를 stdin/stdout으로 실행합니다
+(`Content-Length` 프레이밍 JSON). **옵트인** 명령이므로 기존
+`un run`/`compile`/`build` 실행 경로와 모든 검증 게이트에는 영향이 없습니다.
+
+구현된 요청:
+
+| 요청 | 동작 |
+|---|---|
+| `initialize` | `supportsConfigurationDoneRequest`를 알리고 `initialized` 이벤트 전송 |
+| `launch` | `arguments.program`(.un 파일) 필요. 기존 `un run <program>` 경로를 자식 프로세스로 실행하고 stdout/stderr를 `output` 이벤트로 전달 |
+| `setBreakpoints` | 소스를 인프로세스로 컴파일한 뒤 요청한 1-based 소스 줄을 `.unbc` `source_map`(줄 → 명령 스팬)으로 검증. 명령이 없는 줄은 메시지와 함께 `verified: false`로 반환하며 조용히 통과시키지 않음 |
+| `configurationDone` | 승인 응답 |
+| `threads` | 실행된 단일 main 스레드 보고 |
+| `disconnect` | 자식이 살아있으면 종료하고 마지막 이벤트를 flush한 뒤 종료 |
+
+자식 프로세스가 끝나면 `terminated`와 `exited` 이벤트를 보냅니다.
+
+**1단계 한계 (거짓 성공 없음):** 아직 VM 일시정지/스텝 훅과 DWARF/네이티브 디버그
+심볼이 없습니다. `stackTrace`, `scopes`, `variables`, `continue`, `next`,
+`stepIn`, `stepOut`, `pause`, `evaluate`, `setExpression`,
+`setExceptionBreakpoints`, `setFunctionBreakpoints`, `exceptionInfo`, `source`,
+`restart`, `attach`는 모두 `success: false`와 명시적인
+`unsupported in bytecode-only DAP phase 1` 메시지로 응답합니다. 중단점은 정적
+매핑 검사일 뿐이며 실제로 "적중"하거나 실행을 멈추지 않습니다. 네이티브/DWARF
+디버깅과 실제 일시정지·검사는 다음 단계로 보류됩니다. 어댑터 자체 진단은
+stderr로 나갑니다.
 
 ## 구현 참고
 
