@@ -103,10 +103,14 @@
 | `nrt/src/native.rs:604` | `flow`/`atomic`/`time.sleep` 미구현 fallback | 실제 구현 + D-062 재정의 |
 | VM 측 `rust/src/runtime/obj.rs:11,30-49`, `context.rs:15-49`, `world/mod.rs:19-64` | `Obj = Rc<RefCell<ObjData>>`, `World = thread_local!`(stdout/log/global_scope가 `Rc<RefCell>`) | VM도 병렬화한다면 `Arc<Mutex>` 전환 또는 최소 stdout/scope 공유 분리 |
 
+> **(2026-11-27 각주 — U-04 인용 정정, HEAD `9526cbb`)** 위 `native.rs:604`는 작성 시점(2026-11-24) 줄 번호이며 현재 604행은 `flow_atomic_bool`의 에러 반환이다. 현재는 심볼 기준으로 읽는다: `rust/nrt/src/native.rs`의 cooperative `flow` shim(`flow_call`, `flow_method`, `flow_atomic_int`/`flow_atomic_bool`)과 opt-in `parallel_flow_method` / `parallel::parallel_enabled()`. plain build의 `go`/`wait` 거부 지점은 `rust/src/compiler.rs`의 `find_unsupported_async_node`(메시지 "go/wait are not supported in plain build; rebuild with `un build --embed`") 하나이고, NRT 쪽 별도 fallback 심볼은 필요 없다. 아래 근거 색인의 `native.rs:604`도 같은 심볼 기준으로 해석한다.
+
 > `WORLD`가 `thread_local!`인 점(`world/mod.rs:58-60`)이 결정적이다. worker 스레드가
 > 자기 `WORLD`를 갖게 되면 stdout·natives·module_cache가 공유되지 않으므로,
 > **VM 병렬화는 NRT 병렬화보다 범위가 크다.** 안 C는 이 문제를 우회하기 위해
 > opt-in 경로를 네이티브(/plain build) 전용으로 두고 VM은 deferred로 유지하는 변형도 허용한다(§6).
+>
+> **(2026-11-27 각주 — U-05 해결)** 위 단서는 정식안으로 확정됐다. VM 병렬 옵션(`un run --parallel` 등)은 범위에 없다. `un run`(VM)·`un native`(Vm 모드)는 기본 deferred `go`/`wait`를 유지하고, OS 스레드 병렬은 plain `un build --parallel` 전용 opt-in이다(`--embed`와 상호배제, D-099). `un check`도 영향 없음. opt-in 전용 게이트 `scripts/gowait-parallel.ps1`(9/9)만 별도로 존재한다.
 
 ---
 
@@ -183,6 +187,8 @@ Scheduler = {
 > ② 병렬 task 내부 throw는 `wait` 지점 error 메시지가 동일하나 VM traceback 프레임(`-> <module>`, `-> go`)이 누락될 수 있고 게이트는 error 문구만 검증(documented divergence),
 > ③ `rust/nrt/src/scheduler.rs`의 `cv.notify_all()` 무-lock 호출 및 `join_full` watchdog 부재 — 1회 30초 타임아웃 관측, 이후 100회 재현 실패 → **잠재 이슈로만 기록, 확정 버그 아님**.
 > 세 항목 모두 P09 문서화 잔여이며 기본 deferred 경로의 byte-identical 게이트에는 영향이 없다.
+>
+> **(2026-11-27 각주 — A-10 / P09 마감)** ④ opt-in(`un build --parallel`)에서 `unrt_global_set` 동시 호출의 last-writer 비결정은 documented divergence다(감사 A-10, 구조 변경 없음). 위 ①②③(TD-54/TD-55/TD-56)은 W-2026-11-27-002에서 해결됐고, 본 Work `W-2026-11-27-REMSCAN-04`가 잔여 문서화를 마감했다. 위 "세 항목 모두 P09 문서화 잔여"는 2026-11-27 관측 시점 표기로 historical 보존한다.
 
 ---
 
@@ -312,3 +318,5 @@ NRT 스레드 풀로 병렬 실행한다.
 - `docs/project/{DECISIONS.md:90-99,557-567,633-644,646-663,1057-1066, NATIVE_CONCURRENCY_DESIGN.md, COMPILER_LANGUAGE_ROADMAP.md:8-29}`
 - `docs/guides/COMPILED_LANGUAGE.md:222-241`, `docs/spec/ARCHITECTURE.md:24-25`
 - `scripts/{exe-diff.ps1, differential.ps1, edge-fuzz.ps1}`, `test/unit/runtime/async.un`, `AGENTS.md`
+
+> **(2026-11-27 각주 — U-04 심볼 기준)**: 위 색인의 `native.rs:604`·`compiler.rs:272` 등 줄 번호는 확인 시점(2026-11-24/25) 스냅샷이다. 현재는 `native.rs`의 `flow_method`/`parallel_flow_method`, `compiler.rs`의 `find_unsupported_async_node` 등 심볼 기준으로 해석한다(§2 각주 참조).

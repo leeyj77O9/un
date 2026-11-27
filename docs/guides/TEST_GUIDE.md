@@ -160,6 +160,12 @@ Compile Mode (42 passed, 0 failed); and `scripts/exe-diff.ps1` byte-compares
 plain no-VM and `--embed` executables against `un run` (78 passed, 0 failed).
 `scripts/edge-fuzz.ps1` runs cross-lane edge cases across VM/JIT/Compile/Python/Node
 (7 cases, 0 mismatches); `UV_JIT=2` strict canary covers five JIT fixtures (5/5).
+A separate opt-in-only gate, `scripts/gowait-parallel.ps1`, runs the `un build --parallel`
+plain-native executable against `test/parallel/manifest.txt` (9/9 as of 2026-11-27)
+and compares normalized `RESULT|` results, exit codes and error strings. It is opt-in
+only: `un run` (VM), `un native` (Vm mode), `un build --embed` and `un check` keep the
+default deferred `go`/`wait` behaviour (there is no VM parallel option), so the eight
+default gates above are unchanged.
 
 All previously known failures are fixed: negative-step slicing, `upper_bound`,
 `lower_bound` past-the-end, set equality, dict equality, `2 in [1, 2, 3]`,

@@ -69,7 +69,7 @@ A-01~A-16이 모두를 담당한다. **미배정 `static mut` / `&'static mut` =
 
 | 항목 | severity | 근거 `path:line` | 기본 경로 영향 | 필요한 변경 | 담당 Work | 상태 |
 |---|---|---|---|---|---|---|
-| **A-10** `GLOBALS: Mutex<Vec<u64>>` — 테이블 자체는 안전. 단 slot swap의 선후가 스케줄 의존 → opt-in에서 `unrt_global_set` 동시 호출은 last-writer 비결정 | S4 | `rust/nrt/src/globals.rs:7,11,21-45` | 무변경(기존 plain build와 slot 번호·값 동일) | 구조 변경 불필요. opt-in의 동시 global 쓰기는 문서화된 차이로 취급(P09). 기존 `unrt_*` 시그니처 변경 0 | **P03** | won't-fix(구조) / **opt-in 문서화 잔여(P09)** — 2026-11-27 현재 opt-in에서 동시 global 쓰기의 last-writer 비결정을 문서화할 예정; 구조 변경 없음 |
+| **A-10** `GLOBALS: Mutex<Vec<u64>>` — 테이블 자체는 안전. 단 slot swap의 선후가 스케줄 의존 → opt-in에서 `unrt_global_set` 동시 호출은 last-writer 비결정 | S4 | `rust/nrt/src/globals.rs:7,11,21-45` | 무변경(기존 plain build와 slot 번호·값 동일) | 구조 변경 불필요. opt-in의 동시 global 쓰기는 문서화된 차이로 취급(P09). 기존 `unrt_*` 시그니처 변경 0 | **P03** | won't-fix(구조) / **opt-in 문서화 잔여(P09)** — 2026-11-27 현재 opt-in에서 동시 global 쓰기의 last-writer 비결정을 문서화할 예정; 구조 변경 없음 **(2026-11-27 각주, W-2026-11-27-REMSCAN-04)**: 문서화 완료 — opt-in(`un build --parallel`)에서 `unrt_global_set` 동시 호출의 last-writer 비결정을 documented divergence로 명시(P09 완료). 구조 변경·기본 경로 영향 없음 |
 | **A-11** `LAMBDAS: LazyLock<Mutex<HashMap>>` 등록 테이블은 보호되나, `ClosureData.captures: Vec<u64>`를 `&'static ClosureData`로 공유 → capture handle의 `Send` 보장이 명시되지 않음 | S2 | `rust/nrt/src/closure.rs:12-13,16-28,31-49` | 무변경 | capture 값의 `Send` 요건 명시 + A-04/A-05 해소 후 "어떤 handle이 스레드 간 이동 가능한지" 판정표 작성 | **P03(`a9d1d24`)** | resolved |
 | **A-12** `usize → extern "C" fn` transmute. 함수 포인터 자체는 `Send+Sync`지만, callee가 A-01~A-07의 정적 가변 상태를 읽으면 여전히 UB | S2 | `rust/nrt/src/abi.rs:32-93` | 무변경 | 코드 변경보다 **검증 게이트**: P02 완료 후 callee 경로에 `static mut`/`&'static mut`이 0임을 확인해야 안전 선언 가능 | **P03(P02 선행)** → §4 U-03 → **P03(`a9d1d24`)** | resolved (P02B 선행 검증 완료) |
 | **A-13** `PENDING: AtomicU64` 단일 전역 error cell + `unrt_take_error`/`unrt_write_error`/`unrt_dump_uncaught`. atomic이라 메모리 안전하지만 worker 간 에러가 서로를 덮어씀 → 잘못된 traceback/에러 문구 | S1 | `rust/nrt/src/obj.rs:47,438-451`; `rust/nrt/src/trace.rs:240-242` | 무변경 | task-local error cell로 전환하고 `unrt_wait` 결과에 `(value, tag, trace, err)` 포함. `obj.rs`는 P02 소유, trace 흐름은 P04 소유 → 공동 조정 필요 | **P02+P04 공동** → §4 U-02 → **P02B(`3ae916a`)+P04(`d2f176c`)** | resolved |
@@ -90,7 +90,7 @@ A-01~A-16이 모두를 담당한다. **미배정 `static mut` / `&'static mut` =
 | **A-18** 공유 태스크 큐·worker·드레인은 **감사 시점에는 없었으나 현재 존재**한다(2026-11-27 각주: P05 `9d63c7f`가 신규 `rust/nrt/src/scheduler.rs`를 추가). 당시 유일한 스레드 API는 CPU 수 조회뿐이었다. 잠재 lost-wakeup 관측은 `TECHNICAL_DEBT.md` TD-56 참조(확정 버그 아님) | S1 | `rust/nrt/src/native.rs:353`(`available_parallelism`), `rust/nrt/src/` 파일 목록(작성 시점) | 무변경(새 모듈만 추가) | 신규 `scheduler.rs`: `std::thread::Builder` + `Arc<Mutex<VecDeque<Task>>>` + `Condvar`, graceful drain+join, `close()` 후 `"pool is closed"` 유지, 자기 참조 wait inline fallback | **P05(`9d63c7f`)** | resolved |
 | **A-19** 순서 계약 미정의: 태스크 시작 순서 미보장, `go` body 직접 stdout 미보장, 다중 예외의 수집 순서 = wait 호출 순서, 동일 future 재`wait` memoization | S1 | `docs/project/GOWAIT_PARALLEL_RFC.md:135-147`(§3.2 계약 초안), `docs/project/GOWAIT_IMPLEMENTATION_PLAN.md:136-145` | 무변경(기본 deferred에서는 시작 순서가 결정적) | P05가 계약을 API로 노출, P07이 `pool.map` 입력 순서 보장. opt-in 게이트는 `RESULT|` 집합 비교로 검증 | **P05(+P07)** | open |
 | **A-20** plain build의 `go`/`wait` 명시 거부가 opt-in 해제 지점. 현재 거부 메시지는 test-visible 계약 | S4 | `rust/src/compiler.rs:272,277` | 무변경(거부 메시지 유지, I5) | opt-in에서만 해제. opcode `MakeFuture=0x63`/`Await=0x64` 유지(I3) | 없음(**P06**) | won't-fix(기본) |
-| **A-21** RFC §2의 `native.rs:604` 인용은 현재 파일에서 확정되지 않음(줄 내용이 정수 범위 검사). flow/atomic 자체가 NRT에 미구현인 사실은 유지 | S4 | `rust/nrt/src/native.rs:590-614`; `rust/src/compiler.rs:272` | 무변경 | 구현은 P06/P07 범위. 본 감사에서는 조치 없음 | 없음(**P06/P07**) | won't-fix |
+| **A-21** RFC §2의 `native.rs:604` 인용은 현재 파일에서 확정되지 않음(줄 내용이 정수 범위 검사). flow/atomic 자체가 NRT에 미구현인 사실은 유지 | S4 | `rust/nrt/src/native.rs:590-614`; `rust/src/compiler.rs:272` | 무변경 | 구현은 P06/P07 범위. 본 감사에서는 조치 없음 | 없음(**P06/P07**) | won't-fix **(2026-11-27 각주 — U-04 해결)**: `native.rs:604` 대신 심볼 기준(`flow_method`/`parallel_flow_method`, `find_unsupported_async_node`)으로 정정; §4 U-04 각주 참조 |
 
 ### 1.6 VM 측 — opt-in에서는 병렬화되지 않음 (전부 won't-fix for opt-in)
 
@@ -144,6 +144,8 @@ P06에서 `Go`/`Wait` TIR variant를 추가할 때도 VM의 deferred 분기는 �
 
 > 재검증 결론: **감사가 예산을 올리지 않는다.** 다만 아래 U-01~U-04의 소유권/순서 판정은
 > ARC-00 승인 없이는 P02 착수가 `blocked`가 된다(SESSION_SYSTEM §8.2).
+>
+> **(2026-11-27 각주 — TD-54/TD-55/TD-56 해결 연결)**: `docs/project/TECHNICAL_DEBT.md` TD-54(future `.value()`/`wait` 통합 via `unrt_call_obj`), TD-55(traceback byte-identical via `install_merged` + natcode error-site), TD-56(`completion_seq` wait_while로 lost-wakeup 제거; 2000태스크 + 20회 스트레스 통과)은 모두 해결됐다(상세: `GOWAIT_IMPLEMENTATION_PLAN.md` §3.5). A-10의 opt-in documented divergence와 함께 본 Work `W-2026-11-27-REMSCAN-04`가 문서화를 마감했다. 위 historical 본문·날짜·과거 커밋은 보존한다.
 
 ---
 
@@ -152,7 +154,7 @@ P06에서 `Go`/`Wait` TIR variant를 추가할 때도 VM의 deferred 분기는 �
 계획 §6의 C-1~C-12은 **그대로 미승인 상태**로 유지한다(특히 C-4 새 ABI 3심볼, C-5 `--parallel` CLI 옵션,
 C-10 하위 Work ID 발급). 이 감사에서 **새로 확인이 필요한 항목**은 다음 4건이다.
 
-> **(2026-11-27 각주 — stale 체크리스트)**: 위 문장은 2026-11-25 작성 시점 스냅샷이다. 현재는 `GOWAIT_IMPLEMENTATION_PLAN.md` §6의 C-1~C-12이 승인 갈음되어 P00~P08(`488bf0b`)까지 구현·커밋 완료됐다. 아래 U-01(소유권+공수)/U-03(순서)은 P02B(`3ae916a`)·P03(`a9d1d24`)에서 흡수 판정됐고, U-02는 P02+P04 공동(`3ae916a`+`d2f176c`)으로 해소됐다. U-04(인용 정정)·U-05(VM 병렬 옵션 미포함)는 문서 정리(P09) 잔여다.
+> **(2026-11-27 각주 — stale 체크리스트; HEAD `9526cbb` 갱신)**: 위 문장은 2026-11-25 작성 시점 스냅샷이다. 현재는 `GOWAIT_IMPLEMENTATION_PLAN.md` §6의 C-1~C-12이 승인 갈음되어 P00~P08(`488bf0b`)까지 구현·커밋 완료됐다. 아래 U-01(소유권+공수)/U-03(순서)은 P02B(`3ae916a`)·P03(`a9d1d24`)에서 흡수 판정됐고, U-02는 P02+P04 공동(`3ae916a`+`d2f176c`)으로 해소됐다. U-04(인용 정정)·U-05(VM 병렬 옵션 미포함)도 문서 정리(P09)에서 해소됐다: U-04는 `GOWAIT_PARALLEL_RFC.md` §2 각주에서 `native.rs:604`를 심볼 기준(`flow_method`/`parallel_flow_method`, `find_unsupported_async_node`)으로 정정했고, U-05는 `un run`/`un native` 기본 deferred + opt-in 전용 `un build --parallel`로 확정했다. P09 자체도 본 Work `W-2026-11-27-REMSCAN-04`에서 완료(커밋 없음). §3.5의 TD-54/TD-55/TD-56도 해결 상태로 연결했다.
 
 - **U-01 (신규, 소유권)**: `rust/nrt/src/net_native.rs:21,30`의 `&'static mut` 2개는 RFC §2 표에도,
   P02(`class/obj/list/dict`)·P03(`globals/closure/abi`) 소유 파일 표에도 없다.
@@ -166,8 +168,11 @@ C-10 하위 Work ID 발급). 이 감사에서 **새로 확인이 필요한 항�
 - **U-04 (신규, 문서 인용)**: RFC §2의 `nrt/src/native.rs:604` 인용은 현재 줄 내용과 맞지 않는다.
   plain build 거부 지점이 `compiler.rs:272` 하나인지, NRT 쪽에도 별도 fallback 심볼이 필요한지
   확인하는가? (필요 시 P06/P07 범위)
+  > **(2026-11-27 각주 — U-04 해결)**: 위 문항은 2026-11-25 작성 시점 기준이다. 현재 `rust/nrt/src/native.rs:604`는 `flow_atomic_bool`의 에러 반환이며, flow/atomic은 `native.rs`의 cooperative `flow` shim(`flow_call`/`flow_method`/`flow_atomic_int`/`flow_atomic_bool`)과 opt-in `parallel_flow_method`로 구현됐다. plain build 거부는 `rust/src/compiler.rs`의 `find_unsupported_async_node` 하나이고 NRT 별도 fallback 심볼은 필요 없다. `GOWAIT_PARALLEL_RFC.md` §2·근거 색인 각주에 심볼 기준 정정을 반영했다(본 감사 A-21도 갱신).
 - **U-05 (범위 재확인)**: VM 측 A-22~A-28을 전부 `won't-fix for opt-in`으로 분류한 것 — 즉
   **"un run --parallel" 같은 VM 병렬 옵션은 이번 범위에 없다**는 점을 재확인하는가?
+
+  > **(2026-11-27 각주 — U-05 해결)**: 재확인 완료. VM 병렬 옵션(`un run --parallel` 등)은 범위에 없고, `un run`(VM)·`un native`(Vm 모드)는 기본 deferred `go`/`wait`를 유지한다. OS 스레드 병렬은 plain `un build --parallel` 전용 opt-in이며 `--embed`와 상호배제(D-099), `un check`도 영향 없음. opt-in 전용 게이트 `scripts/gowait-parallel.ps1`(9/9)만 별도로 존재한다.
 
 ---
 
@@ -184,3 +189,5 @@ C-10 하위 Work ID 발급). 이 감사에서 **새로 확인이 필요한 항�
 | **사용자 재확인 필요** | U-01(`net_native.rs` 소유권+공수), U-02(`PENDING` 공동 소유), U-03(P02∥P03 순서와 abi 검증 게이트), U-04(RFC `native.rs:604` 인용 정정), U-05(VM 병렬 옵션 미포함 확인) + 기존 C-1~C-12 미승인 유지. |
 | **Git 상태** | **커밋 없음.** 이 세션은 신규 파일 1개만 추가함(`?? docs/project/GOWAIT_THREAD_SAFETY_AUDIT.md`). 작업 디렉터리의 선행 변경(`M AGENTS.md`, `?? docs/project/GOWAIT_IMPLEMENTATION_PLAN.md`)은 **일체 건드리지 않음**. (각주: 위는 **P01 자체 한정** — 후속 P02B~P08은 커밋 완료, 본 문서 갱신도 커밋 없음.) |
 | **완료 판정** | **`review`** (정적 감사 산출물 완성). 구현 착수는 U-01~U-05 및 C-1~C-12 승인과 하위 Work ID 발급 후 — `merged` 아님. (각주: **P01 자체 한정**; 2026-11-27 현재 후속 구현은 완료, 본 감사 문서의 상태는 historical로 보존.) |
+
+> **(2026-11-27 각주 — 현재 상태, HEAD `9526cbb`)**: 위 표의 U-01~U-05 "재확인 필요", "P02~P05 예산 ... 판정 필요", "완료 판정 review"는 P01 자체 한정의 historical 서술이다. 현재는 U-01~U-05 전부 해소됐고 P09까지 완료(본 Work `W-2026-11-27-REMSCAN-04`, 커밋 없음). 본 감사 문서의 historical 본문·날짜·과거 커밋은 보존한다.

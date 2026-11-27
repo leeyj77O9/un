@@ -5,6 +5,8 @@
 > (각주: 최초 작성 시점 상태는 "설계·Work 분해만 완료. 코드·테스트·스크립트 변경 없음, 커밋 없음"이었다.)
 > 인용된 `path:line`은 작성 시점(2026-11-25) 기준이며 현재 코드와 다를 수 있다 — 심볼명 기준으로 해석한다.
 >
+> **(2026-11-27 각주 — P09 완료, HEAD `9526cbb`)** 위 상태 줄의 "P09(문서 정리)만 잔여"는 HEAD `0d98743` 기준 당시 서술이다. P09는 본 Work `W-2026-11-27-REMSCAN-04`에서 완료했다(커밋 없음). 단, cursor 문서 검수 Work `W-2026-11-27-001`이 §3.5의 opt-in divergence 3건을 포함한 일부 문서 정리를 이미 수행했음을 각주로 남긴다(§3.5의 세 항목 해결 기록은 W-2026-11-27-002 기준으로 historical 보존).
+>
 > 선행: `docs/project/GOWAIT_PARALLEL_RFC.md` 전체(특히 §5 추천안 C, §6 마일스톤, §7 체크리스트, §8 결론),
 > `AGENTS.md` MANDATORY(규칙 1~8), `docs/OPENCODE_SESSION_SYSTEM.md` §3.1 소유권 / §8 통합·검증,
 > `docs/project/DECISIONS.md` D-012 / D-054 / D-061 / D-062 / D-080(+ RFC §7.1이 요구하는 D-063) / D-099,
@@ -85,6 +87,8 @@ AGENTS.md MANDATORY의 §8 지시(**cooperative concurrency는 의도된 계약�
 
 > **Work 상태 (2026-11-27 갱신, HEAD `0d98743`)**: **P00 완료**(설계 문서 산출물, 별도 커밋 없음) · **P01 완료**(감사 산출물) · **P02 완료**(`3ae916a`, P02B 포함) · **P03 완료**(`a9d1d24`) · **P04 완료**(`d2f176c`) · **P05 완료**(`9d63c7f`; scheduler 스파이크 포함) · **P06 완료**(`a7b39ea` / `fc7e5f8` / `baaefba`) · **P07 완료**(`013858a` / `1b258b0`) · **P08 완료**(`488bf0b`; `scripts/gowait-parallel.ps1` + `test/parallel/manifest.txt` + `.github/workflows/build.yml`의 `Test (go/wait opt-in parallel gate)` 스텝) · **P09 잔여**(문서 정리; 본 Work W-2026-11-27-001 그룹 C가 일부 수행 — 아래 §3.5의 opt-in divergence 3건 포함). 표의 공수·완료 조건은 작성 시점 추정치로 보존한다.
 
+> **(2026-11-27 각주 — P09 상태 갱신, HEAD `9526cbb`)** 위 "P09 잔여"는 HEAD `0d98743` 기준이다. P09 완료: 4개 허용 문서(`docs/guides/TEST_GUIDE.md`, 본 문서, `docs/project/GOWAIT_PARALLEL_RFC.md`, `docs/project/GOWAIT_THREAD_SAFETY_AUDIT.md`)의 현재 상태 각주만 갱신했고 커밋은 없다. cursor 문서 검수 Work `W-2026-11-27-001`의 일부 수행 사실은 위에 historical로 보존한다.
+
 **합계 20.0 인일** (RFC 안 C 밴드 **16–22 인일**의 중앙값; W-00~W-09의 합). 리뷰/CI 시간 제외, 1인 기준.
 
 ### 2.1 의존 그래프와 병렬 실행 경계
@@ -163,6 +167,8 @@ P08(`488bf0b`) 완료 후 opt-in 전용 게이트가 관찰한 차이를 아래�
 1. **TD-54 — future 결과 조회 API 차이 (documented divergence)**: 병렬 plain exe의 `pool.submit` future는 **`.value()`만 지원**하고, VM(`un run`)은 **`wait`만 지원**한다. opt-in 경로에서 `wait`를 쓰는 프로그램은 기본 경로와 동일하게 동작하지 않으므로, `--parallel` 문서화 시 이 차이를 명시해야 한다(P09 잔여).
 2. **TD-55 — task 내부 throw의 traceback 프레임 차이 (documented divergence)**: 병렬 task 안에서 throw된 예외는 `wait` 지점의 **error 메시지가 동일**하지만, VM의 traceback 프레임(`-> <module>`, `-> go`)이 **누락될 수 있다**. `scripts/gowait-parallel.ps1` 게이트는 error 문구만 검증하므로 프레임 차이는 회귀 실패로 잡히지 않는다(P09 잔여).
 3. **TD-56 — 스케줄러 lost-wakeup 가능성 (잠재 이슈, 확정 버그 아님)**: `rust/nrt/src/scheduler.rs`의 `cv.notify_all()`이 shared lock 없이 호출되고 `join_full`에 watchdog이 없다. **1회 30초 타임아웃이 관측됐으나 이후 100회 재현 시 재발하지 않았다.** 따라서 재현 조건이 확정된 버그가 아니라 잠재 이슈로만 기록한다(P09 잔여; 수정은 별도 Work/사용자 승인 대상 — 이번 작업은 문서화만).
+
+> **(2026-11-27 각주 — §3.5 현재 상태)**: 위 항목별 "(P09 잔여)"는 관측 시점 표기이며 historical로 보존한다. 서두의 해결 기록(2026-11-27 W-2026-11-27-002)과 상단 P09 완료 각주가 현재 상태 기준이다. 기본 deferred 경로와 byte-identical 게이트는 변하지 않았다.
 
 ---
 
@@ -299,3 +305,5 @@ P08(`488bf0b`) 완료 후 opt-in 전용 게이트가 관찰한 차이를 아래�
 | **사용자 재확인** | C-1~C-12 (진입점, opt-in 범위, std 전용, ABI 3개, CLI 옵션, 결정 개정 문구, 게이트 범위, 테스트 기대값 무수정, 공수·순서, Work ID 발급, 기존 변경 보존, 안 A 미승인) |
 | **Git 상태** | 최초 작성 시점: **커밋 없음.** 선행 수정 3건(`M AGENTS.md`, `M rust/nrt/src/native.rs`, `M rust/src/tir.rs`) 존재, 일체 건드리지 않음, 신규 파일만 추가(`?? docs/project/GOWAIT_IMPLEMENTATION_PLAN.md`). **(2026-11-27 현재)** P00~P08 구현이 각각 커밋됨(`9d63c7f`, `3ae916a`, `a9d1d24`, `d2f176c`, `a7b39ea`/`fc7e5f8`/`baaefba`, `013858a`/`1b258b0`, `488bf0b`); 본 문서-갱신 작업에서는 커밋 없음. |
 | **완료 판정** | 최초 작성 시점: `review` (설계 산출물 완성), 구현 착수는 C-1~C-12 승인 및 하위 Work ID 발급 후. **(2026-11-27 현재)** C-1~C-12 승인 갈음, P00~P08 구현 완료, P09(문서 정리)만 잔여. |
+
+> **(2026-11-27 각주 — P09 완료)** 위 표의 "P09(문서 정리)만 잔여"는 HEAD `0d98743` 기준 historical 서술이다. HEAD `9526cbb`에서 P09 완료(본 Work `W-2026-11-27-REMSCAN-04`, 커밋 없음).
