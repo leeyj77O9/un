@@ -1537,8 +1537,15 @@ fn build_cmd(args: &[String]) {
 
     if !lowered.class_names.is_empty() {
         d.push_str("    fn nrt_register_class(name: *const u8, len: usize) -> i64;\n");
-        d.push_str("    fn nrt_register_field(class: i64, name: *const u8, len: usize);\n");
-        d.push_str("    fn nrt_register_method(class: i64, name: *const u8, len: usize, ptr: usize, kinds: *const u8, kinds_len: usize, ret_kind: u8);\n");
+        // Emit the registration helpers only when the driver actually calls
+        // them: unused `extern` declarations raise `dead_code` warnings in
+        // the generated crate.
+        if lowered.class_field_order.iter().any(|names| !names.is_empty()) {
+            d.push_str("    fn nrt_register_field(class: i64, name: *const u8, len: usize);\n");
+        }
+        if !emit_outcome.class_methods.is_empty() {
+            d.push_str("    fn nrt_register_method(class: i64, name: *const u8, len: usize, ptr: usize, kinds: *const u8, kinds_len: usize, ret_kind: u8);\n");
+        }
         d.push_str("    fn nrt_freeze_classes();\n");
     }
     let mut declared: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1582,6 +1589,27 @@ fn build_cmd(args: &[String]) {
             "    unsafe {{ nrt_register_global({name:?}.as_bytes().as_ptr(), {name:?}.len()) }};\n"
         ));
     }
+    // A class handle is only read by the field/method registration loops.
+    // Prefix the binding with `_` when nothing reads it so the generated
+    // driver stays warning-free (`nrt_register_class` is still called for its
+    // side effect either way).
+    let mut used_classes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (class_id, names) in lowered.class_field_order.iter().enumerate() {
+        if !names.is_empty() {
+            used_classes.insert(class_id);
+        }
+    }
+    for (class_name, _, _, _, _) in &emit_outcome.class_methods {
+        let class_id = lowered.class_names.iter().position(|n| n == class_name).unwrap_or(0);
+        used_classes.insert(class_id);
+    }
+    let class_var = |class_id: usize| {
+        if used_classes.contains(&class_id) {
+            format!("c{class_id}")
+        } else {
+            format!("_c{class_id}")
+        }
+    };
     // INHERIT-WIRING decision (W-2026-11-25-INHERITWIRING): `class_parents` is
     // recorded in TIR, but the driver deliberately does NOT call
     // `nrt_register_class_parent`. Measured on `class Child: Base`, the VM's
@@ -1592,21 +1620,24 @@ fn build_cmd(args: &[String]) {
     // `Base` and break byte-identical parity. Wire them only together with a
     // VM semantics change (and renewed 3-lane evidence).
     for (class_id, class_name) in lowered.class_names.iter().enumerate() {
+        let var = class_var(class_id);
         d.push_str(&format!(
-            "    let c{class_id} = unsafe {{ nrt_register_class({class_name:?}.as_bytes().as_ptr(), {}) }};\n",
+            "    let {var} = unsafe {{ nrt_register_class({class_name:?}.as_bytes().as_ptr(), {}) }};\n",
             class_name.len()
         ));
     }
     for (class_id, names) in lowered.class_field_order.iter().enumerate() {
+        let var = class_var(class_id);
         for name in names {
             d.push_str(&format!(
-                "    unsafe {{ nrt_register_field(c{class_id}, {name:?}.as_bytes().as_ptr(), {}) }};\n",
+                "    unsafe {{ nrt_register_field({var}, {name:?}.as_bytes().as_ptr(), {}) }};\n",
                 name.len()
             ));
         }
     }
     for (class_name, method_name, tir_i, _arity, ret_kind) in &emit_outcome.class_methods {
         let class_id = lowered.class_names.iter().position(|n| n == class_name).unwrap_or(0);
+        let var = class_var(class_id);
         let f = &lowered.functions[*tir_i];
         let kinds: Vec<u8> = f.params.iter().skip(1).map(|t| match t {
             unvm::tir::TirTy::Int => 0u8,
@@ -1617,7 +1648,7 @@ fn build_cmd(args: &[String]) {
         let kind_const = format!("KINDS_{class_id}_{tir_i}");
         d.push_str(&format!("    const {kind_const}: &[u8] = &{kinds:?};\n"));
         d.push_str(&format!(
-            "    unsafe {{ nrt_register_method(c{class_id}, {method_name:?}.as_bytes().as_ptr(), {}, un_tir_{tir_i} as *const () as usize, {kind_const}.as_ptr(), {kind_const}.len(), {ret_kind}) }};\n",
+            "    unsafe {{ nrt_register_method({var}, {method_name:?}.as_bytes().as_ptr(), {}, un_tir_{tir_i} as *const () as usize, {kind_const}.as_ptr(), {kind_const}.len(), {ret_kind}) }};\n",
             method_name.len()
         ));
     }

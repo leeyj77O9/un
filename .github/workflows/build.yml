@@ -39,7 +39,7 @@ jobs:
       - name: Test (cargo test)
         shell: powershell
         run: |
-          rustup run stable-x86_64-pc-windows-gnu cargo test --release --manifest-path rust/Cargo.toml
+          rustup run stable-x86_64-pc-windows-gnu cargo test --release --workspace --manifest-path rust/Cargo.toml
 
       - name: Test (Compile Mode)
         shell: powershell
