@@ -359,6 +359,10 @@ Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일�
   파일을 넘나드는 호버·정의로 이동과 상대 import(`use .foo` / `use ..pkg`) 해석도
   지원한다. 에디터 안에서 `Un: Run File` 버튼(에디터 제목 바/우클릭/상태 바)으로
   현재 파일을 바로 `un run`으로 실행할 수 있다.
+- `un dap`는 **opt-in 바이트코드 전용** Debug Adapter Protocol 서버다.
+  stdin/stdout으로 동작하며 `un run`으로 스크립트를 실행하고 `.unbc` source map으로
+  중단점을 검증한다. phase 1에는 일시정지/스텝과 스택·변수 검사가 없다
+  ([CLI.ko.md, "un dap" 절](guides/CLI.ko.md#un-dap) 참조).
 
 ### 첫 프로그램
 
@@ -428,7 +432,8 @@ Rust 테스트는 `cargo test --release --workspace` 435 passed(nrt 97 + nrt sch
 lib 301 + un bin 24 + playground 8)다. JIT differential 102 파일 / 0 차이, `.unbc` 왕복
 Positive 51/51 · Negative 42 identical(9 compile-rejected skip), Compile 교차 검증 42/0,
 exe 동치 검증 78/0, edge-fuzz 7 케이스 / 0 차이, JIT strict canary 5/5이다.
-(2026-11-27 재측정)
+(2026-11-27 재측정) opt-in `scripts\gowait-parallel.ps1` go/wait 병렬 게이트는
+같은 기준에서 9/9다.
 
 벤치마크는 6레인(Un VM, Un JIT, Compile Mode, standalone exe, CPython, Node.js)을 같은
 입력·알고리즘·측정 절차로 반복 측정하고, 결과를
@@ -783,7 +788,7 @@ Stdlib          네이티브 모듈 (`native::init` 명시적 등록, 리플렉�
 - `rust/src/compiler.rs`는 역탈당·최적화된 AST를 바이트코드 Proto로 컴파일한다.
 - `rust/src/vm/`은 `Proto`를 레지스터 기계로 실행한다(스택 기계 바이트코드를 `transfer.rs`가 레지스터 계획으로 번역한다). `Op` enum은 explicit `#[repr(u8)]`로 고정되어 있고, `Proto`는 `code`/`consts`/`names`/`protos`/`source_map`을 owns한다.
 - `rust/src/runtime/scope.rs`는 부모 체인을 갖는 슬롯 기반 심볼 테이블을 제공한다. `Scope`의 slot table에서 `Set`은 declaring scope에 write하고(`for` body의 `sum += v` 축적), `SetLocal`/`SetLocalOrDeclare`는 local 전용, `Declare`는 덮지 않는다.
-- `rust/src/runtime/world/`는 전역 상태(`path`, `global_scope`, `natives`, `stdout`, `allowed`)를 owns하고 모듈 캐시를 관리한다(책임별로 `world/` 하위 모듈로 분할됨).
+- `rust/src/runtime/world/`는 전역 상태(`path`, `global_scope`, `natives`, `stdout`, `allowed`)를 owns하고 모듈 캐시를 관리한다(책임별로 `world/` 하위 모듈로 분할됨; 조회마다 소스 바이트 다이제스트를 검사해 내용 변경 시 캐시를 무효화한다).
 - `rust/src/native/`는 표준 라이브러리 모듈(`io`, `fs`, `re`, `math`, `iter`, ...)이다. 네이티브 모듈은 `Global`과 같은 방식으로 어셈블리 없이 리플렉션으로 자동 발견되지 않고, `native::init`이 명시적으로 등록한다.
 - `rust/playground/`는 `unvm`을 웹 플레이그라운드용으로 감싼 WASM 진입점(`PlaygroundRunner.RunCode`의 Rust 대응)이다.
 
@@ -796,7 +801,7 @@ Un/
 |-- rust/
 |   |-- Cargo.toml / rust-toolchain.toml
 |   |-- src/
-|   |   |-- main.rs          (CLI: run/compile/check/native/obj/build/lsp/help +
+|   |   |-- main.rs          (CLI: run/compile/check/native/obj/build/lsp/dap/help +
 |   |   |                    tokens/ast/desugar/opt/dis/dis-reg 진단 서브커맨드)
 |   |   |-- lib.rs
 |   |   |-- bytecode/        (opcodes, instruction, Program, Proto, unbc container)
@@ -893,7 +898,7 @@ class Heap
 - 바이트코드 컴파일러와 레지스터 기반 VM (lexer, parser, desugarer, optimizer, compiler, vm)
 - 핫 패스 Int 부분집합(loops, 산술, 비트연산, iter.range, FusedIntMulAdd, IntVec/IntDict intrinsic, Int 필드 위주 클래스 메서드, math Float intrinsic)을 native 코드로 컴파일하는 Cranelift JIT (UV_JIT=0으로 비활성화, UV_JIT=2로 strict canary). Int-Int 전용 `d[k] = v` / `d[k]` IntDict intrinsic과 Bool 반환도 포함.
 - 제네릭 함수/클래스(`fn f[T]`, `class Box[T]`)와 호출부 추론, 명시적 타입 인자(`f[int](42)`), 제약(`[T: int | float]`)
-- 타입 별칭(`type Id = int | str`), 패턴 가드·or-pattern·중첩 구조 분해, `match`/`un check`의 `is` 기반 타입 좁히기
+- 타입 별칭(`type Id = int | str`), 패턴 가드·or-pattern·중첩 구조 분해, `match`/`un check`의 `is` 기반 타입 좁히기 (어노테이션된 점 표기 클래스 필드 경로도 분기 한정 narrowing fact에 참여; 선언 타입·런타임 의미론은 불변)
 - 바이트 리터럴(`b"..."`), 12개 함수의 `bytes` 모듈, `fs.read_bytes`/`fs.write_bytes` 바이너리 파일 I/O — plain `un build`에서 네이티브 지원
 - 페이로드를 갖는 enum variant(`Test.a(42)`)와 `match` 분해
 - Compile Mode(`un check`/`un native`)와 VM 없는 독립 실행형 `un build`/`un obj` (libnrt.a)
@@ -901,6 +906,7 @@ class Heap
   포함한 class/variant pattern AOT, `func(..)` 반환 타입, CLI 빌드 캐시
   (진짜 `go`/`wait` 병렬은 위의 `un build --parallel` 항목 참조)
 - LSP 언어 서버(`un lsp`)와 VS Code 확장 `un-language`
+- opt-in 바이트코드 전용 DAP 서버(`un dap`): phase 1은 stdio로 `.unbc` source map 기반 중단점 검증을 제공하며, 일시정지/스텝과 네이티브 DWARF는 범위 밖 ([CLI.ko.md, "un dap" 절](guides/CLI.ko.md#un-dap))
 - `un build`(plain·`--embed`)의 기본 fully typed mode와 escape hatch `--allow-dynamic` (`un run`은 동적 유지)
 - no-VM AOT 커버리지 확대: `bytes` 모듈·바이트 리터럴, `http`/`ws`, tuple/set, 슬라이스 읽기·할당, FString·삼항, 빈 리터럴, `list.clear()`/`list.resize()`
 - 명시적 상대 import(`use .foo` / `use ..pkg`)와 LSP 사용자 모듈 멤버 자동완성·크로스 파일 호버/정의로 이동

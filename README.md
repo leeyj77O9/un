@@ -373,6 +373,10 @@ runs in the interpreter with identical semantics.
   (`use .foo` / `use ..pkg`) resolve in the language server. The extension adds
   an `Un: Run File` button (editor title bar / right-click / status bar) that
   saves the current file and runs it in a terminal as `un run <file>`.
+- `un dap` is an **opt-in, bytecode-only** Debug Adapter Protocol server over
+  stdin/stdout. It launches scripts through `un run` and verifies breakpoints
+  against `.unbc` source maps; pause/step and stack/variable inspection are not
+  implemented in phase 1 (see [CLI.md, "un dap" section](docs/guides/CLI.md#un-dap)).
 
 ### First program
 
@@ -444,7 +448,8 @@ Negative 51 checks matched + 0 documented divergences, and Known 0 files
 playground 8). JIT differential: 102 files, 0 differences. `.unbc` round-trip:
 Positive 51/51, Negative 42 identical (9 compile-rejected skips), Compile
 cross-check 42/0, exe equality 78/0, edge-fuzz 7 cases / 0 differences,
-JIT strict canary 5/5.
+JIT strict canary 5/5. The opt-in `scripts\gowait-parallel.ps1` go/wait
+parallel gate is 9/9 on the same baseline.
 
 Benchmarks measure 6 lanes (Un VM, Un JIT, Compile Mode, standalone exe, CPython,
 Node.js) with warmup and repeated runs; results go to
@@ -817,7 +822,7 @@ Key components:
 - `rust/src/compiler.rs` compiles desugared, optimized AST to bytecode Protos.
 - `rust/src/vm/` runs Protos on a register machine (stack bytecode is translated to a register plan by `transfer.rs`); `Op` is an explicit `#[repr(u8)]` enum, `Proto` owns `code`/`consts`/`names`/`protos`/`source_map`.
 - `rust/src/runtime/scope.rs` provides slot-based symbol tables with parent chains.
-- `rust/src/runtime/world/` owns global state (`path`, `global_scope`, `natives`, `stdout`, `allowed`) and the module cache, split by responsibility into submodules.
+- `rust/src/runtime/world/` owns global state (`path`, `global_scope`, `natives`, `stdout`, `allowed`) and the module cache, split by responsibility into submodules (cache lookups are gated by a source-byte digest, so edits invalidate the entry).
 - `rust/src/native/` holds the standard library modules. They are registered explicitly in `native::init`, without assembly reflection.
 - `rust/playground/` wraps `unvm` as an entry point for the web playground (the Rust equivalent of `PlaygroundRunner.RunCode`).
 
@@ -830,7 +835,7 @@ Un/
 |-- rust/
 |   |-- Cargo.toml / rust-toolchain.toml
 |   |-- src/
-|   |   |-- main.rs          (CLI: run/compile/check/native/obj/build/lsp/help +
+|   |   |-- main.rs          (CLI: run/compile/check/native/obj/build/lsp/dap/help +
 |   |   |                    tokens/ast/desugar/opt/dis/dis-reg diagnostics)
 |   |   |-- lib.rs
 |   |   |-- bytecode/        (opcodes, instruction, Program, Proto, unbc container)
@@ -927,7 +932,7 @@ Implemented:
 - Bytecode compiler and register-based VM (lexer, parser, desugarer, optimizer, compiler, vm)
 - Hot-path Int Cranelift JIT (Int loops, arithmetic and bit ops, `iter.range`, FusedIntMulAdd, class methods over Int fields, IntVec/IntDict intrinsics, math Float intrinsics) (disable with `UV_JIT=0`, strict canary with `UV_JIT=2`). Includes Int-only IntDict intrinsics for `d[k] = v` / `d[k]` patterns and Bool returns.
 - Generic functions/classes (`fn f[T]`, `class Box[T]`) with call-site inference, explicit type arguments (`f[int](42)`), and bounds (`[T: int | float]`)
-- Type aliases (`type Id = int | str`), guarded/or-patterns, nested destructuring, and `is`-based narrowing in `match` / `un check`
+- Type aliases (`type Id = int | str`), guarded/or-patterns, nested destructuring, and `is`-based narrowing in `match` / `un check` (annotated dotted class-field paths also feed branch-local narrowing facts; declared field types and runtime semantics are unchanged)
 - Byte literals (`b"..."`), the 12-function `bytes` module, and `fs.read_bytes` / `fs.write_bytes` for binary file I/O — now native in plain `un build`
 - Data-carrying enum variants (`Test.a(42)`) with `match` destructuring
 - Compile Mode (`un check`/`un native`) and standalone `un build`/`un obj` (libnrt.a, no VM)
@@ -935,6 +940,7 @@ Implemented:
   class/variant pattern AOT with named field/spread, `func(..)` return types, and the
   CLI build cache (real `go`/`wait` parallelism is listed above under `un build --parallel`)
 - LSP language server (`un lsp`) and the `un-language` VS Code extension
+- Opt-in bytecode-only DAP server (`un dap`): phase 1 verifies breakpoints against `.unbc` source maps over stdio; pause/step and native DWARF remain out of scope ([CLI.md, "un dap" section](docs/guides/CLI.md#un-dap))
 - Fully typed `un build` (plain and `--embed`) by default, with `--allow-dynamic` as the escape hatch; `un run` stays dynamic
 - Expanded no-VM AOT coverage: `bytes` module and byte literals, `http`/`ws`, tuple/set, slice reads and assignment, FString/ternary, empty literals, `list.clear()`/`list.resize()`
 - Explicit relative imports (`use .foo` / `use ..pkg`) and LSP user-module member completion plus cross-file hover/definition

@@ -71,6 +71,9 @@
   처리되지 않은 오류는 `unrt_dump_uncaught`가 stdout에 출력한 뒤 `exit(1)`한다
   (`rust/src/unrt.rs:16-103`, `docs/compile/OBJ_MILESTONES.md:125-143`).
 - 주의: `unrt_len`은 raw i64가 아니라 **Obj 핸들**을 반환한다(`docs/compile/OBJ_MILESTONES.md:243-244`).
+  (각주: 2026-11-27 커밋 `41c3065`로 NRT의 `unrt_len`도 VM과 같은 **UTF-16 code unit**
+  길이를 반환하도록 맞췄다. cross-lane `len` 동치성은
+  `test/compile/build/type_builtins.un`의 회귀 assertion으로 고정되어 있다.)
 - 안정성 규칙: 새 `unrt_*` 심볼은 ARC-00 승인이 필요하고 **기존 심볼 시그니처 변경은 금지**다
   (`docs/project/COMPILER_LANGUAGE_ROADMAP.md:21`).
 
@@ -264,6 +267,13 @@ fn add(a, b)                      # compile error: parameter 'a' requires a type
 - 공통 원칙(`COMPILER_LANGUAGE_ROADMAP.md:18-23`): byte-identical 유지, ABI 신중, `--embed` escape hatch,
   기존 게이트 통과. 새 심볼/경계 변경은 ARC-00 승인 사항이다(`docs/SESSION_ARCHITECTURE.md:310`).
 - 우선순위 제안: `TOOL1`(빌드 비용) → `TOOL2`(디버깅 경험) → `TOOL3`(배포) → `TOOL4`(생태계).
+
+> 현재 상태 각주(2026-11-27, Work `W-2026-11-27-FINAL-U-A`): 위 TOOL2 제안은 보류 기록으로
+> 그대로 보존한다. bytecode-only DAP 어댑터 `un dap`(phase 1)는 이미 구현되어 stdio로 DAP
+> 메시지를 처리하고, `un run` 자식 프로세스의 출력·종료 이벤트를 전달하며, 중단점은
+> `.unbc` source map으로 정적 검증한다. 잔여 항목은 pause/step(일시정지·스텝), 스택/변수
+> 검사, 네이티브 DWARF 디버그 심볼로 아직 제안/확인 필요 상태다
+> (`rust/src/dap.rs:1-14`, `docs/guides/CLI.md:370-398`, 부록 B 4번).
 
 ## 부록 A. 근거 파일 색인
 

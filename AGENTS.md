@@ -40,8 +40,9 @@ C:\dev\un/
 ├─ rust/
 │  ├─ Cargo.toml            # unvm 라이브러리 + unvm CLI + unvm-playground workspace
 │  ├─ src/
-│  │  ├─ main.rs             # CLI 진입점 (run/compile/check/native/obj/build/lsp/help)
+│  │  ├─ main.rs             # CLI 진입점 (run/compile/check/native/obj/build/lsp/dap/help)
 │  │  ├─ lib.rs
+│  │  ├─ dap.rs              # opt-in bytecode-only DAP 서버 (stdio; 기본 실행 경로 변경 없음)
 │  │  ├─ bytecode/           # Op(explicit #[repr(u8)]), Instruction, Program, Proto, unbc
 │  │  ├─ lexer.rs / parser.rs / optimize.rs / compiler.rs / module.rs
 │  │  ├─ vm/                 # 단일 실행 모듈: register VM (mod.rs) + stack→register 번역(transfer.rs)
@@ -214,7 +215,9 @@ C:\dev\un
   어노테이션 힌트를 출력한다. 검증은 `scripts\obj-demo.ps1`, `scripts\exe-diff.ps1`
   (no-VM 마커 + exe 크기 + 클래스/모듈 출력 비교), 진행 상황은
   `docs/compile/OBJ_MILESTONES.md`.
-- **언어 기능(2026-11-23)**: 타입 별칭 `type Name = Ty`, 패턴 가드·or-pattern·중첩 구조 분해·`case x is T` narrowing, bytes 리터럴 `b"..."`과 `bytes` 모듈(12함수)·`fs.read_bytes`/`write_bytes`를 지원한다. `bytes`는 전용 `Payload::Bytes(Vec<u8>)` 표현을 쓴다(NRT tag 13; `native/bytes.rs`의 `bytes_obj`/`as_bytes`/`is_bytes` 3 어댑터가 생성·조회·판정, 구 `List<Int>` 표현은 전환 호환용으로 읽기만 한다 — D-098 구현 완료). plain build도 `nrt_supported`가 허용한다(`nrt/src/bytes_native.rs`, `test/compile/build/bytes_literal.un`). `un check`는 union narrowing과 exhaustiveness를 타입 수준에서 정밀화했다.
+- **언어 기능(2026-11-23)**: 타입 별칭 `type Name = Ty`, 패턴 가드·or-pattern·중첩 구조 분해·`case x is T` narrowing, bytes 리터럴 `b"..."`과 `bytes` 모듈(12함수)·`fs.read_bytes`/`write_bytes`를 지원한다. `bytes`는 전용 `Payload::Bytes(Vec<u8>)` 표현을 쓴다(NRT tag 13; `native/bytes.rs`의 `bytes_obj`/`as_bytes`/`is_bytes` 3 어댑터가 생성·조회·판정, 구 `List<Int>` 표현은 전환 호환용으로 읽기만 한다 — D-098 구현 완료). plain build도 `nrt_supported`가 허용한다(`nrt/src/bytes_native.rs`, `test/compile/build/bytes_literal.un`). `un check`는 union narrowing과 exhaustiveness를 타입 수준에서 정밀화했다. (각주: 어노테이션된
+  dotted property path도 분기 한정 narrowing fact에 참여한다 — `0ae845d`. 좁힘은 해당 분기에만
+  적용되는 fact며 클래스 필드의 선언 타입은 불변이고 런타임 의미론도 바뀌지 않는다.)
 - **제네릭 제약**: 타입 파라미터마다 제약을 하나 둘 수 있다(`fn add[T: int | float](a: T, b: T) -> T`). 사용 가능한 이름은 `int`, `float`, `int | float`, `bool`, `str`, `list`, `dict`와 클래스 이름이다. 산술 연산 `+ - * / // **`은 제약이 `int`, `float` 또는 `int | float`일 때만 허용되고, 제약 없는 `T + T`는 컴파일 오류다. `%`는 위 세 가지 제약에서, 비트연산은 `int` 제약에서 지원한다. 숫자 union(`int | float`) 산술은 결과도 union으로 추론되고, 고정 폭 타입(`i8` 등)은 상수 전파 기반 범위 검사를 수행한다. 제약은 호출부 인자에도 적용된다(예: `int | float`에 `str` 전달 시 거부).
 - `Runner.RunCore` 대응: 파싱 → desugar → optimize → compile → evaluate를 순서대로 수행한다.
   `Runner.Load`는 `Global.PATH` 기준으로 파일을 읽고 CRLF를 LF로 정규화한다.
@@ -225,7 +228,9 @@ C:\dev\un
   테스트나 플레이그라운드에서 상태를 바꾸면 반드시 복원한다.
 - 모듈 import는 `use` 키워드로 선언하고, 현재 파일 기준 상대 경로를 먼저 찾고,
   없으면 Global.PATH 기준으로 찾는다. 디렉터리 모듈은 `mod.un` 또는 디렉터리 내 모든
-  `.un` 파일을 로드한다.
+  `.un` 파일을 로드한다. (각주: 캐시 키는 canonical path지만 조회마다 소스 바이트
+  다이제스트로 검사해 내용이 변경되면 기존 엔트리를 retire하고 새 `Program.id`로
+  재컴파일한다 — `rust/src/module.rs:279-285`, `rust/src/runtime/world/caches.rs:325-353`.)
 - `PlaygroundRunner`의 Rust 대응은 `rust/playground/`다. `MemoryFileSystem` 대신
   `World`의 전역 상태로 sandbox stdout을 측정하고, `finally`에서 전역 상태를 복원한다.
 
@@ -249,7 +254,8 @@ C:\dev\un
   `.un` 스크립트를 실행한다: `scripts/test.ps1`(test), `scripts/bench.ps1`(bench, 6레인),
   `scripts/differential.ps1`(JIT on/off 비교), `scripts/unbc-roundtrip.ps1`(.unbc 왕복),
   `scripts/compile-check.ps1`(Compile Mode 교차 검증), `scripts/exe-diff.ps1`(no-VM exe 동치),
-  `scripts/edge-fuzz.ps1`(크로스 레인 fuzz), `scripts/bench-report.ps1`(HTML 리포트/-Gate).
+  `scripts/edge-fuzz.ps1`(크로스 레인 fuzz), `scripts/gowait-parallel.ps1`(opt-in go/wait 병렬 게이트),
+  `scripts/bench-report.ps1`(HTML 리포트/-Gate).
 - `scripts/unbc-roundtrip.ps1`은 Positive manifest 전체와 negative 중 컴파일 가능한
   파일을 `un run` vs `un compile` + `un run <file>.unbc`로 실행해 stdout/stderr/
   exit code를 바이트 비교한다. `-IncludeNegative`를 쓰면 negative manifest도 포함한다.
@@ -259,7 +265,7 @@ C:\dev\un
   Known 0이다. runner는 `[FAIL]`이 증가하면 exit 1로 끝난다. (2026-11-23 재측정)
   그 외 게이트(2026-11-27 실측): `cargo test --release --workspace` 435 passed, differential 102 파일 / 0 차이,
   `.unbc` 왕복 Positive 51/51 + Negative 42 identical(9 skip), compile-check 42/0, exe-diff 78/0,
-   edge-fuzz 7 케이스 / 0 차이, JIT strict canary 5/5.
+   edge-fuzz 7 케이스 / 0 차이, JIT strict canary 5/5, opt-in `scripts/gowait-parallel.ps1` 9/9.
 - `test/negative/manifest.txt`는 `path|expected exit|expected substring` 행으로
   stderr와 exit code를 검증한다(파싱 오류, 미처리 예외, stack overflow 포함).
 - `test/KnownFailures.txt`의 파일은 runner가 KNOWN FAIL로 기록하고 Positive 집계에
