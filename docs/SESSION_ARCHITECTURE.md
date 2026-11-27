@@ -62,6 +62,11 @@ Un은 들여쓰기 기반 문법·패턴 매칭·명시적 `go`/`wait`를 제공
 | 네이티브 모듈 23개 | 완성 | `native/mod.rs:33-60` 등록, `test/unit/native/` 20개 |
 | 메트릭/프로파일링 | 사용 여부 불명확 | `native/inspect.rs`, `native/stopwatch.rs`는 있으나 전용 게이트 없음 |
 
+> **(2026-11-27 각주 — §1 `데이터 variant의 plain build` 행, `89f5415`)** 위
+> "미구현(거부)"는 작성 시점 historical 스냅샷으로 보존한다. 현재는 **plain build 지원**으로
+> 정정됐다(BIG-11 `89f5415`): `nrt_supported`가 데이터 variant를 허용하며 `--embed` 안내가
+> 더 이상 필요하지 않다. 아래 §12의 관련 서술도 historical 기록으로 남긴다.
+
 ---
 
 ## 2. 실제 아키텍처 개요
@@ -632,6 +637,11 @@ ARC-00은 다음을 수행하되 전문 구현은 대신하지 않는다.
 15. **공유 `un.exe` 경쟁** — 여러 세션이 `-Rebuild`를 동시에 돌리면 바이너리 교체 중 실행.
 16. **빌드 실패 관측 이력** — 실제 병렬 편집에서 E0119/E0004/E0433 연속 발생(§8.4).
 
+> **(2026-11-27 각주 — §12 항목 11 `CI 게이트 약함` 해결)** 위 진단은 2026-11-23
+> historical 서술로 보존한다. 현재 `.github/workflows/build.yml:44-47`은
+> `cargo test --release --workspace`를 실행해 playground 8개를 포함한 **435**개 전부를
+> 커버한다(이번 세션 실측 435 passed). 234 중 226만 커버되던 차이는 해소됐다.
+
 ---
 
 ## 13. 추가 확인이 필요한 사항
@@ -648,6 +658,14 @@ ARC-00은 다음을 수행하되 전문 구현은 대신하지 않는다.
 | 기준치 재측정 | Positive 1606 / compile-check 33 / exe-diff 42가 현재 HEAD에서 그대로인지 실행 확인 | QA-09 |
 | WASM 빌드 게이트 | CI가 WASM 타깃을 설치만 하고 빌드하지 않음 — 게이트 추가 여부 | ARC-00 + TOOL-08 |
 | 사용자 커밋 정책 | 에이전트 커밋 금지 규칙 유지 여부(사용자가 직접 수행) | ARC-00 |
+
+> **(2026-11-27 각주 — §13 `CI --workspace 수정` 행 해결)** 위 확인 필요 항목은
+> historical 보존. 현재 CI가 `cargo test --release --workspace`를 실행해 문서 기준치와
+> 일치한다(이번 세션 실측 **435 passed**).
+>
+> **(2026-11-27 각주 — §13 `WASM 빌드 게이트` 행 해결)** 위 항목도 historical 보존.
+> 현재 `.github/workflows/build.yml:27,37`은 `wasm32-unknown-unknown` 타깃 설치와
+> `unvm-playground` WASM 빌드를 게이트로 실행한다.
 
 ---
 

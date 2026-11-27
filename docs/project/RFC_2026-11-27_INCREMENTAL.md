@@ -8,6 +8,12 @@
 > 실제 존재하는 위 경로를 사용했다. 산출물은 **이 문서 1개**뿐이다.
 > 인용된 `path:line`은 위 HEAD의 파일을 정적 확인한 결과다. 아래에서 **제안**으로
 > 표시한 항목만 설계안이고, 나머지는 코드·문서에서 확인한 현재 사실이다.
+>
+> **(2026-11-27 각주 — 캐시 현재 digest 게이트 구현 완료)** 제안한 모듈 캐시 내용
+> 무효화가 구현·승인됐다(`fe959eb`/`3c80a18`, `docs/project/DECISIONS.md` D-100):
+> 유효키 `(canonical path, source digest)`, 정리는 `module_cache_remove` 경유, 공개 API
+> 불변. 아래 "제안" 본문은 historical 스냅샷으로 그대로 보존한다.
+>
 > 선행 문서: `docs/spec/ARCHITECTURE.md:156-212`, `docs/project/DECISIONS.md`
 > D-093(`1310-1335`) / D-094(`1337-1360`), `docs/OPENCODE_SESSION_SYSTEM.md:118-165`,
 > `docs/guides/CLI.md:303-313`.

@@ -1332,6 +1332,12 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
 - **근거**: `MEM-01`(경로별 메모리 모델), `MEMPLAN-01`(Weak 전환 시 byte-identical 위반
   및 JIT raw receiver UAF 위험), `test/unit/runtime/classes.un`의 bound-method 수명,
   `test/unit/runtime/async.un`의 lambda escape, `vendor/cranelift-jit/src/memory/system.rs`.
+  > **(2026-11-27 각주 — BIG 구현 커밋 연결, append-only)** 위 근거 행은 D-093 작성 시점
+  > historical 서술로 지우지 않고 보존한다. 이후 BIG 구현은 D-093 §3/§4의 실행 경계 계약 위에서
+  > 진행됐다: BIG-01 `4a4eb25`/`0ae845d`(narrowing 일반화), BIG-02 `5399880`/`c1bb1ef`
+  > (bytecode-only `un dap`, ABI/`Op`/`Ty` 무변경), BIG-03 `fe959eb`/`3c80a18`
+  > (모듈 캐시 내용 무효화, 유효키 `(canonical path, source digest)`, `module_cache_remove`
+  > 경유 정리 — D-100). 공개 API·C ABI·`Op` discriminant 불변 계약은 그대로다.
 - **검증**: 전체 게이트(Positive 51/1638, differential 102/0, roundtrip 51/51+42,
   compile-check 37/0, exe-diff 63/0, strict canary 5종)와 embed 반복 실행 회귀.
 ## D-094 | 모듈 unload는 opt-in으로 허용하되 객체 메모리는 유계 누수 유지 | Accepted
@@ -1476,6 +1482,41 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   6. 안 A(기본 의미론을 진짜 병렬로 전환)는 **미승인·미채택 유지**다. byte-identical 게이트의 비교 강도를 낮추지 않는다.
 - **영향 파일**: `rust/src/{main.rs,tir.rs,natcode.rs,unrt.rs}`, `rust/nrt/src/{scheduler.rs,abi.rs,native.rs,...}`, `rust/src/native/{flow.rs,atomic.rs}`, `scripts/gowait-parallel.ps1`, `test/parallel/manifest.txt`, `.github/workflows/build.yml`.
 - **검증**: `cargo test --release --workspace` 430, `scripts/test.ps1` 51 files / 1638 / 0 / 0, `differential` 102/0, `compile-check` 42/0, `exe-diff` 78/0. 기본 8게이트 무변경, opt-in 게이트는 별도 비교(`RESULT|` 집합 + exit + error 문구).
+  > **(2026-11-27 각주 — 작성 시점 스냅샷, 현재 435)** 위 `cargo test` **430**은 D-099 작성
+  > 시점의 historical 수치다. 현재 HEAD `3c80a18` 실측은 **435 passed / 0 failed**이며
+  > `scripts/test.ps1` 51 files / 1638 / 0 / 0, differential 102/0, compile-check 42/0,
+  > exe-diff 78/0, unbc-roundtrip 51/51 + 42 identical, strict canary 5/5도 재확인됐다.
+  > D-099의 승인 문구와 기존 결정은 변경하지 않는다.
 - **구현 상태**: P00~P08 완료(P05 `9d63c7f`, P02B `3ae916a`, P03 `a9d1d24`, P04 `d2f176c`, P06 `a7b39ea`/`fc7e5f8`/`baaefba`, P07 `013858a`/`1b258b0`, P08 `488bf0b`). **P09(문서 정리) 잔여** — opt-in documented divergence는 `TECHNICAL_DEBT.md` TD-54/TD-55, 잠재 이슈는 TD-56 참조.
   > **(2026-11-27 각주 — P09 완료, append-only)** 위 "**P09(문서 정리) 잔여**"는 HEAD `0d98743` 기준 historical 서술로 지우지 않고 보존한다. `docs/project/GOWAIT_IMPLEMENTATION_PLAN.md:8,90`에 따라 P09는 완료됐다 (HEAD `9526cbb`, Work `W-2026-11-27-REMSCAN-04`, 커밋 없음; 4개 허용 문서의 현재 상태 각주 갱신). D-099의 승인 문구와 기존 결정은 변경하지 않는다.
 - **근거**: `docs/project/GOWAIT_PARALLEL_RFC.md` §5/§8, `docs/project/GOWAIT_IMPLEMENTATION_PLAN.md` §0 I1~I5/§3.5/§6, `docs/project/GOWAIT_THREAD_SAFETY_AUDIT.md`, `AGENTS.md` MANDATORY 규칙 6·8.
+
+## D-100 | BIG-01/02/03 구현 반영: narrowing 확장, bytecode-only `un dap`, 모듈 캐시 내용 무효화 | Accepted
+
+- **배경/범위**: 2026-11-27 BIG 구현(W-2026-11-27-BIG-01/02/03)의 결과를 기존 결정과
+  충돌 없이 반영한다. trait/interface(TRAIT)는 **향후 결정 사안으로 번호 미정**이며
+  이 결정으로 승인하지 않는다.
+- **결정**:
+  1. **`un dap` 1단계를 승인한다.** bytecode-only 디버그 어댑터이며 `pause`/`step`/
+     `variables`는 `unsupported` 응답을 반환한다. `Op`/bytecode `.unbc` wire format,
+     `Ty`/`TirTy`/`CheckedProgram`, `unrt_*`/`nrt_*` C ABI는 **변경하지 않는다**.
+  2. **narrowing을 확장한다.** 분기 한정(branch-scoped)으로 적용하며, 클래스 필드 선언의
+     불변성(annotated field, 선언 타입 고정)은 변경하지 않는다.
+  3. **모듈 캐시 유효키를 `(canonical path, source digest)`로 확정한다.** 소스 내용이
+     바뀌면 digest가 달라져 캐시가 무효화되고, 정리는 `module_cache_remove` 경유로만
+     수행한다. **공개 API는 불변**이다. D-093 §3/§4의 JIT 엔트리·PLAN_CACHE 정리 경계와
+     D-094의 opt-in unload 계약은 그대로 유지한다.
+- **영향**: 설계·구현 반영만. 새 opcode, 새 C ABI 심볼, 공개 API 변경 없음.
+- **검증 (이번 세션 실측, HEAD `3c80a18`)**: `cargo test --release --workspace`
+  **435 passed / 0 failed**; 9게이트 green — `cargo build --release` 오류 0/경고 0,
+  `scripts/test.ps1` Positive **51 files / 1638 passed / 0 failed / 0 crashed** · Negative
+  51 matched · Known 0, `scripts/differential.ps1` **102 files / 0 differences**,
+  `scripts/unbc-roundtrip.ps1 -IncludeNegative` Positive **51/51** + Negative compilable
+  **42 identical**(9 compile-rejected skip), `scripts/compile-check.ps1` **42/0**,
+  `scripts/exe-diff.ps1` **78/0**, `test/test_suite.un` **109 passed / 0 failed**,
+  JIT strict canary **5/5**, edge-fuzz **7 케이스 / 0 차이**.
+- **구현 커밋**: BIG-01 `4a4eb25`/`0ae845d`, BIG-02 `5399880`/`c1bb1ef`,
+  BIG-03 `fe959eb`/`3c80a18`. 상세 매핑은 `docs/project/REFACTOR_LOG.md`의
+  "2026-11-27 — W-2026-11-27-BIG" 요약 참조.
+- **근거**: `docs/project/RFC_2026-11-27_DAP.md`, `docs/project/RFC_2026-11-27_INCREMENTAL.md`,
+  `docs/project/DECISIONS.md` D-093/D-094/D-099(기존 결정 수정 없음).

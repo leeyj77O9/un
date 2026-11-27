@@ -14,6 +14,10 @@
 > `test.ps1` 51 files / 1638, `compile-check` 42/0, `exe-diff` 78/0
 > (`docs/project/REFACTOR_SUMMARY.md` "Current baseline").
 >
+> **(추가 각주 — 현재값 435)** 위의 `cargo test` **430**은 작성 시점 historical
+> 스냅샷으로 보존한다. 이번 세션 실측(HEAD `3c80a18`) 현재값은 **435 passed / 0 failed**이며
+> 9게이트 green, JIT strict canary 5/5다(`docs/project/DECISIONS.md` D-100 검증 항목).
+>
 > 선행 문서: `docs/project/NATIVE_CONCURRENCY_DESIGN.md`(안 A/B 최초 검토, LANG2),
 > `docs/project/COMPILER_LANGUAGE_ROADMAP.md:14`(LANG2 = 안 B 완료),
 > `docs/project/DECISIONS.md` D-012 / D-054 / D-063 / D-080.

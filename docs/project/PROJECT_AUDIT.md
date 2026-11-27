@@ -19,7 +19,7 @@ Related documents:
 - `docs/project/REFACTOR_LOG.md` — dated log of the changes that were actually applied.
 - `docs/spec/ARCHITECTURE.md` — how the implementation is put together.
 - `docs/project/TECHNICAL_DEBT.md` — the debt register (items deliberately left in place).
-- `docs/project/DECISIONS.md` — language/runtime decisions (D-001 … D-099; 작성 시점에는 D-092까지였다).
+- `docs/project/DECISIONS.md` — language/runtime decisions (D-001 … D-100; 작성 시점에는 D-092까지였다).
 
 ## 1. Scope and method
 

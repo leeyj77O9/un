@@ -7,6 +7,10 @@
 
 ## 현재 기준 (2026-11-27, `0d98743`)
 
+> **(2026-11-27 각주 — 현재 기준 HEAD 갱신)** 위 표제의 `0d98743`은 작성 시점 historical
+> 스냅샷으로 지우지 않고 보존한다. 현재 기준 HEAD는 **`3c80a18`**(BIG-01/02/03 구현 반영,
+> D-100)이며 아래 표의 수치는 이 HEAD에서 재실행해 확인했다.
+
 | 게이트 | 기준 |
 |---|---|
 | `cargo build --release` | 오류 0, 경고 0 |
@@ -18,6 +22,10 @@
 | exe-diff (no-VM 동치) | **78/0** |
 | strict canary (`UV_JIT=2`) | **5/5** (Int / Float / collections / class / ops) |
 | Un JIT / Python geomean | **3.552x** (2026-11-27 05:30:10 +09:00, `9526cbb` 기준; 3.688x/`088973b`는 당시 스냅샷) |
+
+> **(현재 기준 커밋 각주 — 위 `cargo test --release --workspace` 435 행)** 위
+> **435 passed**는 HEAD `3c80a18` 실측값이다(crate별 97 + 5 + 301 + 24 + 8 = 435).
+> 작성 시점의 430은 historical 스냅샷으로 보존한다.
 
 - **(각주 — 작성 시점 스냅샷 보존)** 2026-11-24/`5d7804c` 기준 이 표는 `cargo test` **315**, compile-check **40/0**, exe-diff **71/0**, geomean **4.428x**(2026-11-24 20:47, `ca47f3f`)였다.당시 "총계 314는 `5d7804c` 커밋 메시지와 일치한다"는 문구도 그 시점 기준이다. crate별 세부는 문서 간 차이가 있었다:
   `docs/README.ko.md`는 nrt 16 + lib 267 + LSP 24 + playground 8,
@@ -40,7 +48,7 @@ Wave 1(LANG3, LANG4) 완료. Wave 2: LANG1 완료, LANG5는 opt-level 완료 + *
 1. **`un run`과 byte-identical**: stdout/stderr/exit, traceback caret까지 유지. `exe-diff.ps1` **78/0**이 회귀 게이트(당시 71/0은 작성 시점 스냅샷).
 2. **ABI 신중**: 새 `unrt_*` 심볼은 ARC-00 승인, 기존 심볼 시그니처 변경 금지.
 3. **`--embed`는 escape hatch**: 지원 범위를 넓히되 기존 동작을 깨지 않는다.
-4. **검증 (2026-11-27 실측)**: build 0/0, workspace **430**, test.ps1 51/1638, compile-check **42/0**, exe-diff **78/0**,
+4. **검증 (2026-11-27 실측)**: build 0/0, workspace **435**, test.ps1 51/1638, compile-check **42/0**, exe-diff **78/0**,
    differential 102/0, unbc 51/51+42, strict canary 5/5. (당시 314/41/75는 작성 시점 스냅샷.) 상세는 위 '현재 기준' 표 참조.
 
 ## 3. 보류/별도 RFC
@@ -48,6 +56,23 @@ Wave 1(LANG3, LANG4) 완료. Wave 2: LANG1 완료, LANG5는 opt-level 완료 + *
 - trait/interface, HKT, const generic — 문서/설계 선행(높은 난이도).
 - 패키지 매니저, 크로스 컴파일, DAP/디버그 심볼 — 별도 생태계 Work.
 - 메모리 소유권/arena 해제 — 거동 변경이라 별도 RFC.
+
+### 3.1 설계 RFC 색인 (2026-11-27)
+
+2026-11-27 BIG 시리즈의 설계 문서 색인이다. 제안 본문은 각 RFC 파일에 보존하며,
+승인·구현 여부는 연결된 결정/각주를 따른다.
+
+| RFC | Work ID | 상태/연결 |
+| --- | --- | --- |
+| `RFC_2026-11-27_DAP.md` | W-2026-11-27-BIG-02 | 1단계 bytecode-only 구현 완료 → D-100 |
+| `RFC_2026-11-27_INCREMENTAL.md` | W-2026-11-27-BIG-03 | 캐시 현재 digest 게이트 구현 완료 → D-100 |
+| `RFC_2026-11-27_TRAIT.md` | W-2026-11-27-BIG-04 | 제안/미승인 — 향후 결정(번호 미정) |
+| `RFC_2026-11-27_PACKAGE_MANAGER.md` | W-2026-11-27-BIG-05 | RFC 초안/미승인 |
+| `RFC_2026-11-27_CROSS_COMPILE.md` | W-2026-11-27-BIG-06 | 조사/스파이크 계획만 (구현 커밋 없음) |
+| `RFC_2026-11-27_NEW_IR.md` | W-2026-11-27-BIG-07 | 제안서/검토 전 |
+| `RFC_2026-11-27_MEMORY_RELEASE.md` | W-2026-11-27-BIG-08 | DRAFT/미승인 |
+| `RFC_2026-11-27_HKT_CONST_GENERICS.md` | W-2026-11-27-BIG-09 | 조사+설계 제안/미승인 |
+| `RFC_2026-11-27_LSP_WORKSPACE.md` | W-2026-11-27-BIG-10 | 제안/미승인 |
 
 ## 4. 잔여 항목 (2026-11-24, DOC-01 교차 확인)
 
@@ -59,7 +84,12 @@ Wave 1(LANG3, LANG4) 완료. Wave 2: LANG1 완료, LANG5는 opt-level 완료 + *
 | `go`/`wait` 진짜 병렬(안 A) | LANG2는 안 B(명시 거부)만 완료; D-012/D-054/D-063 폐기·byte-identical 충돌로 RFC 대기. **안 C(opt-in)는 D-099로 구현 완료(P08 `488bf0b`), 안 A는 여전히 미승인** | RFC(안 A) / 안 C 완료 |
 | CLI 빌드 캐시 기초 | LANG5의 opt-level은 완료, 당시 캐시(TOOL1) 미착수로 적혔음 | **구현 완료 (2026-11-27)** |
 | TD-10 / TD-20 / TD-21 / TD-47 | `TECHNICAL_DEBT.md` — refcount-clone 잔여, frame/scope 중복, equality·clone 중복, os/sys helper 중복(won't-fix) | 저우선 잔여 |
-| trait/interface, HKT, const generic / 패키지 매니저 / 크로스 컴파일 / DAP / arena 해제 | 위 §3 | 설계·생태계 보류 |
+| trait/interface, HKT, const generic / 패키지 매니저 / 크로스 컴파일 / DAP / arena 해제 | 위 §3 / **§3.1 RFC 색인** | 설계·생태계 보류 (DAP·증분 캐시는 1단계 구현 완료 → D-100) |
+
+> **(2026-11-27 각주 — 위 §4 표 TD-20/21 행)** 위 "저우선 잔여"는 2026-11-24 작성 시점
+> 스냅샷으로 historical 보존한다. 현재 상태는 **Mitigated**(`TECHNICAL_DEBT.md` row 26/27,
+> W-2026-11-27-003-TD20/TD21): TD-20은 `vm::ArgFrame` 제거·`Args` 공용화, TD-21은
+> `bool_compare` 공유 추출이다. TD-10/TD-47 서술은 그대로 유지한다.
 
 - 확인 필요: `native/bytes.rs`의 임시 `List<Int>` 표현을 `Payload::Bytes`로 교체하는 어댑터 3함수
   (AGENTS.md의 후속 지점). 원본 `COMPILER_LANGUAGE_GAPS.md` 부재로 초기 분석 근거는 ROADMAP 인용뿐이다.

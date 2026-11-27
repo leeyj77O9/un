@@ -8,6 +8,12 @@
 | 산출물 | 이 문서 **한 파일** (`docs/project/RFC_2026-11-27_HKT_CONST_GENERICS.md`) |
 | 근거 규칙 | 추측 금지. 모든 판단에 `path:line` 근거를 붙인다. 확인되지 않은 것은 "확인 필요"로 표시한다. |
 
+> **(2026-11-27 각주 — 양쪽 435 정렬)** 이 RFC가 인용하는 현재 기준 문서와
+> `docs/project/DECISIONS.md` D-100 검증 항목의 `cargo test --release --workspace`
+> 수치를 **435 passed**(HEAD `3c80a18`)로 정렬했다. 아래 본문(예: ROADMAP `:43`의 430
+> 인용)은 작성 시점 historical 스냅샷으로 보존하며, "승인 전까지 구현 지시 아님"
+> 계약도 그대로다. 이 RFC 자체는 미승인이다.
+
 ## 0. 범위와 소유권
 
 - 작업 지시상 작업 디렉터리는 `C:\Users\User\.local\share\opencode\worktree\big-09-hkt`였으나 해당 경로는 존재하지 않아(`Test-Path` = `False`), 실제 조사는 현 세션의 작업 디렉터리 `C:\dev\un`에서 수행했다.

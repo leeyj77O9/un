@@ -86,6 +86,11 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 | `scripts/exe-diff.ps1` | **78 passed / 0 failed** |
 | `scripts/bench.ps1 -Group all -Report` | 6 lanes (unvm/unjit/python/node/unnative/unbuild) self-validate; `BENCHMARK.md` regenerated per run (생성 시점 커밋 명시); Un JIT/Python geomean **3.552x** (`BENCHMARK.md`, 재생성 **2026-11-27 05:30:10 +09:00**, 커밋 **9526cbb** 기준; 2026-11-25 18:57:42/`088973b`/3.688x 및 18:51/`180d3db`는 당시 스냅샷) |
 
+> **(2026-11-27 각주 — BIG 구현 커밋 후 재실행 확인)** 위 baseline의 **435 passed**는
+> BIG 구현 커밋(BIG-01 `4a4eb25`/`0ae845d`, BIG-02 `5399880`/`c1bb1ef`, BIG-03
+> `fe959eb`/`3c80a18`; HEAD `3c80a18`) 이후 이번 세션에서 재실행해 확인한 값이다.
+> 9게이트 green, JIT strict canary 5/5. 이전 스냅샷 수치는 historical 보존한다.
+
 ## Intentionally not done / known limits
 
 - In the bytecode JIT (Int subset), class methods with Float/Bool/None fields
@@ -120,9 +125,26 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 | `docs/project/PROJECT_AUDIT.md` | Audit findings (S1/S2/S3) with fix mapping |
 | `docs/project/REFACTOR_LOG.md` | Per-pass verification records |
 | `docs/project/TECHNICAL_DEBT.md` | Debt register (open items + closed summary) |
-| `docs/project/DECISIONS.md` | D-001 … D-099, append-only (D-099 = 기본 deferred 유지 + `un build --parallel` opt-in 병렬) |
+| `docs/project/DECISIONS.md` | D-001 … D-100, append-only (D-099 = 기본 deferred 유지 + `un build --parallel` opt-in 병렬; D-100 = BIG-01/02/03 구현 반영) |
 | `docs/spec/BYTECODE.md` | `.unbc` format specification |
 | `docs/guides/TEST_GUIDE.md` | Test authoring and runner guide |
 | `docs/guides/BENCHMARK_GUIDE.md` | Benchmark methodology and caveats |
 | `BENCHMARK.md` | Generated benchmark report at the repository root; regenerate with `scripts\bench.ps1 -Group all -Report` |
 | `docs/project/REFACTOR_SUMMARY.md` | This file |
+
+### 설계 RFC (2026-11-27, 제안/미승인)
+
+2026-11-27 BIG 시리즈에서 제출된 설계 문서 색인이다. 상태는 제안 시점 기준이며,
+구현·승인 여부는 연결된 결정/각주를 따른다(제안 본문은 각 RFC 파일에 보존).
+
+| 파일 | Work ID | 상태 |
+| --- | --- | --- |
+| `docs/project/RFC_2026-11-27_DAP.md` | W-2026-11-27-BIG-02 | 제안(review) — 1단계 bytecode-only `un dap` 구현 완료 → D-100 |
+| `docs/project/RFC_2026-11-27_INCREMENTAL.md` | W-2026-11-27-BIG-03 | 제안 — 모듈 캐시 내용 무효화 구현 완료 → D-100 |
+| `docs/project/RFC_2026-11-27_TRAIT.md` | W-2026-11-27-BIG-04 | 제안/미승인 — 향후 결정, 번호 미정 |
+| `docs/project/RFC_2026-11-27_PACKAGE_MANAGER.md` | W-2026-11-27-BIG-05 | RFC 초안/미승인 |
+| `docs/project/RFC_2026-11-27_CROSS_COMPILE.md` | W-2026-11-27-BIG-06 | 조사 완료/스파이크 계획만 (P1/P2 구현 커밋 없음) |
+| `docs/project/RFC_2026-11-27_NEW_IR.md` | W-2026-11-27-BIG-07 | 제안서/검토 전 |
+| `docs/project/RFC_2026-11-27_MEMORY_RELEASE.md` | W-2026-11-27-BIG-08 | DRAFT/사용자 승인 전 |
+| `docs/project/RFC_2026-11-27_HKT_CONST_GENERICS.md` | W-2026-11-27-BIG-09 | 조사+설계 제안/미승인 |
+| `docs/project/RFC_2026-11-27_LSP_WORKSPACE.md` | W-2026-11-27-BIG-10 | 제안(조사·설계만)/미승인 |

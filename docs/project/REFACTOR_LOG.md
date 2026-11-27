@@ -2207,3 +2207,46 @@ HEAD `b45ebd5`까지 2026-11-24에 통합된 Work를 시간순으로 정리한�
 - 검증: `git diff --check`, 금지된 stale 수치/링크 재검색, D-099 상충 여부 육안 확인.
   본 세션은 테스트를 실행하지 않았으므로 게이트 통과로 보고하지 않는다(430 등 수치는
   상위 세션 실측값을 인용한 문서 갱신). 커밋 없음.
+
+## 2026-11-27 — W-2026-11-27-BIG (BIG-01~BIG-11) 요약
+
+> append-only 기록. 위 기존 로그(2026-11-24 GOWAIT/D-099 포함)는 historical 서술로
+> 그대로 보존한다. 이번 세션은 문서 전용이며 커밋/푸시 없음, 코드 수정 없음,
+> `main.un` 미수정, `docs/audit/evidence/**` 읽기 전용.
+
+### BIG Work → 커밋 매핑
+
+| Work | 커밋 | 내용 |
+| --- | --- | --- |
+| BIG-01 | `4a4eb25` / `0ae845d` | typeck narrowing 일반화·property/path narrowing |
+| BIG-02 | `5399880` / `c1bb1ef` | bytecode-only `un dap` 1단계 (D-100) |
+| BIG-03 | `fe959eb` / `3c80a18` | 모듈 캐시 내용 무효화 `(canonical path, source digest)` (D-100) |
+| BIG-04 | `663de5b` | trait/interface RFC 제출 (향후 결정, 번호 미정) |
+| BIG-05 | `f2800f4` | 패키지 매니저 RFC |
+| BIG-06 | `22943f9` | 크로스 컴파일 **RFC만** (P1/P2 구현 커밋 없음) |
+| BIG-07 | `d62a75a` | 신규 IR(SSA) 검토 RFC |
+| BIG-08 | `ee875f7` | Memory Release 계약 재검토 RFC 초안 |
+| BIG-09 | `b18da2d` | HKT / const generic 조사 RFC |
+| BIG-10 | `4e8d2df` | LSP 워크스페이스 RFC |
+| BIG-11 | `89f5415` | 데이터 variant plain build 지원 상태 정정 (`SESSION_ARCHITECTURE.md:59`) |
+
+### 문서 반영 (이번 세션)
+
+- `DECISIONS.md`: **D-100 append**(BIG-01/02/03 구현 반영), D-099 검증 각주
+  (430 = 작성 시점 스냅샷, 현재 435), D-093 근거 행 BIG 커밋 연결 각주. 기존 결정 수정 없음.
+- `REFACTOR_SUMMARY.md`: D 범위 D-100, 설계 RFC 색인 표(9개), baseline 435에
+  "BIG 구현 커밋 후 재실행 확인" 각주.
+- `COMPILER_LANGUAGE_ROADMAP.md`: 현재 기준 HEAD `3c80a18`, workspace 435,
+  §3.1 RFC 색인, TD-20/21 Mitigated 각주.
+- `TECHNICAL_DEBT.md`: Resolved 목록에 TD-20/21/54/55/56 추가,
+  TD-49 `unrt_len` UTF-16 parity 각주(`41c3065`).
+- `GOWAIT_PARALLEL_RFC.md` / `RFC_2026-11-27_{DAP,INCREMENTAL,TRAIT,HKT_CONST_GENERICS}.md`,
+  `SESSION_ARCHITECTURE.md`, `AUDIT_REVIEW.md`: 현재값·구현 완료 각주만 추가,
+  제안 본문과 historical 스냅샷은 보존.
+
+### 검증
+
+- 이번 세션 실측(HEAD `3c80a18`): `cargo test --release --workspace` **435 passed**,
+  9게이트 green, JIT strict canary **5/5**.
+- `git diff --check` clean. 커밋/푸시 없음, 코드 수정 없음, `docs/audit/evidence/**` 미수정.
+  `review` ≠ `merged`.

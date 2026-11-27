@@ -45,12 +45,23 @@ Severity:
 | TD-55 | low | **opt-in documented divergence**: 병렬 task 내부 throw는 `wait` 지점의 error 메시지가 VM과 동일하지만, VM traceback 프레임(`-> <module>`, `-> go`)이 누락될 수 있다 | `rust/nrt/src/trace.rs`, `rust/nrt/src/scheduler.rs`, `scripts/gowait-parallel.ps1` | **Resolved (2026-11-27, W-2026-11-27-002/CMP+NRT)**: `install_merged`가 waiter 프레임 위에 worker 프레임을 병합하고 worker error site를 유지; parallel Await는 wait 프레임을 복원하고 `emit_set_error_site`를 호출하지 않음. 병렬 thunk 이름도 `__lambda_N`으로 통일. default/parallel traceback이 프레임·이름·error site까지 byte-identical(직접 출력 비교). |
 | TD-56 | low | **잠재 이슈(확정 버그 아님)**: `rust/nrt/src/scheduler.rs`의 `cv.notify_all()`이 shared lock 없이 호출되고 `join_full`에 watchdog이 없다. 1회 30초 타임아웃이 관측됐으나 이후 100회 재현 시 재발하지 않음 | `rust/nrt/src/scheduler.rs` | **Mitigated (2026-11-27, W-2026-11-27-002/NRT)**: `Shared.completion_seq`를 두고 모든 완료 지점에서 shared lock 하에서 증가·notify. `join_inner`/`join_timeout`은 seq 변화를 조건으로 대기(wait_while)해 lost-wakeup 경로 제거. 2000태스크 단위 테스트 + 500×go/wait 20회 스트레스(0 실패) 통과. 원 관측(1회 30초 타임아웃)은 재현되지 않아 확정 버그로는 기록하지 않음. |
 
+> **(TD-49 각주 — `unrt_len` UTF-16 parity, `41c3065`)** 위 TD-49 행의
+> "astral ascii keeps UTF-16 units (parity, untouched)" 서술은 historical 보존이다.
+> NRT의 `unrt_len`은 VM의 UTF-16 code unit 기준 문자열 길이와 일치하도록 정렬됐고
+> (`41c3065`, `fix(nrt): match VM UTF-16 string length in unrt_len`), plain exe와
+> `un run`의 길이 계약이 byte-identical하다.
+
 ## Resolved in 2026-11
 
 evidence and `docs/project/DECISIONS.md` for the semantics decisions):
 TD-01, TD-02, TD-04, TD-05, TD-06, TD-07, TD-12, TD-13, TD-14, TD-15, TD-16, TD-19, TD-23,
-TD-25, TD-28, TD-29, TD-30, TD-31, TD-32, TD-33, TD-34, TD-35, TD-36, TD-37, TD-39, TD-40, TD-41, TD-42, TD-43, TD-44, TD-45, TD-46, TD-48, TD-49, TD-50, TD-51, TD-53.
+TD-25, TD-28, TD-29, TD-30, TD-31, TD-32, TD-33, TD-34, TD-35, TD-36, TD-37, TD-39, TD-40, TD-41, TD-42, TD-43, TD-44, TD-45, TD-46, TD-48, TD-49, TD-50, TD-51, TD-53, TD-20, TD-21, TD-54, TD-55, TD-56.
 TD-03, TD-08 (mitigated), TD-09, TD-11, TD-17, TD-18, TD-24, TD-26, TD-38 also closed in 2026-11.
+
+> **(2026-11-27 각주 — 위 Resolved 목록 보강)** 목록 끝에 추가한 **TD-20/TD-21/TD-56**은
+> 상태 열 기준 **Mitigated**, **TD-54/TD-55**는 **Resolved**다. 다섯 항목 모두
+> 2026-11-27에 정리되어 이 목록에 함께 수록한다. 최종 상태 판정은 위 표가 기준이며
+> 기존 목록의 historical 수치는 삭제하지 않았다.
 
 - **TD-52** (JIT locals mis-resolution, fixed 2026-11-19): the Int-JIT resolved
   frame-local slots via the program's *global* name table indexed by

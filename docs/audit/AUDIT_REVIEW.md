@@ -776,6 +776,11 @@ EN `docs/README.md:599` 같은 위치: `using pool = flow.spawn(2)`. 동일 문�
   `JIT strict canary (UV_JIT=2)` → `JIT Float strict canary (UV_JIT=2)`. **양 canary 스텝 존재 확인.**
   문서(AGENTS.md:90)의 묘사와 단계 이름·순서 일치. 단 CI는 `cargo test`를 `--workspace` 없이 실행하는데
   이번 로컬 실행은 `--workspace`로 218개를 확인했으므로 CI는 lib 213개만 커버(playground 5개 미포함) — 경미한 차이.
+  > **(2026-11-27 각주 — `--workspace` 해결)** 위 감사 시점 진단(218/213, playground 5개
+  > 미포함)은 historical 서술로 그대로 보존한다. 현재 CI(`.github/workflows/build.yml:47`)는
+  > `cargo test --release --workspace`를 실행하며, 이번 세션 로컬 실측도 **435 passed**
+  > (nrt 97 + scheduler_spike 5 + lib 301 + un bin 24 + playground 8)로 전체 crate를 커버한다.
+  > playground 미실행 차이는 해소됐다.
 
 ## 11. Documentation Consistency
 
