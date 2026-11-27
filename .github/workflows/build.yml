@@ -31,6 +31,11 @@ jobs:
         run: |
           rustup run stable-x86_64-pc-windows-gnu cargo build --release --manifest-path rust/Cargo.toml
 
+      - name: Build (WASM playground)
+        shell: powershell
+        run: |
+          rustup run stable-x86_64-pc-windows-gnu cargo build --release --target wasm32-unknown-unknown --manifest-path rust/Cargo.toml -p unvm-playground
+
       - name: Test (scripts/test.ps1)
         shell: powershell
         run: |
