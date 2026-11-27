@@ -581,11 +581,33 @@ fn find_gnu_toolchain() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     None
 }
 
+/// One user module inlined into a plain build. `key` identifies the module
+/// instance (canonical file path + local alias); `text` is the exact fragment
+/// appended to the combined source. The build cache records a digest of
+/// `text` per module instead of one digest for the whole inlined blob.
+struct InlineModule {
+    key: String,
+    text: String,
+}
+
+/// Combined source plus the per-module fragments that produced it.
+struct InlineBundle {
+    code: String,
+    modules: Vec<InlineModule>,
+}
+
+/// Consumers that only need the final source (the plain build path) keep using
+/// this entry point. The build-cache path calls `inline_user_modules` directly
+/// so it can see each module fragment separately.
+fn inline_user_modules_text(code: &str, input: &str) -> Result<String, String> {
+    inline_user_modules(code, input).map(|bundle| bundle.code)
+}
+
 /// Resolve simple user modules for the no-VM build path. Native modules
 /// (`io`, `math`, ...) are left alone. Only flat `use a.b as alias` imports of
 /// files containing functions are supported; the files are textually inlined
 /// with mangled names so spans stay consistent with the combined source.
-fn inline_user_modules_text(code: &str, input: &str) -> Result<String, String> {
+fn inline_user_modules(code: &str, input: &str) -> Result<InlineBundle, String> {
     // Discover native modules from the same registry the runtime uses. A
     // hand-maintained list here previously omitted `bytes`, making plain build
     // mistake `use bytes` for a user module file.
@@ -593,6 +615,7 @@ fn inline_user_modules_text(code: &str, input: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut aliases: Vec<(String, String)> = Vec::new();
     let mut appended = String::new();
+    let mut modules: Vec<InlineModule> = Vec::new();
     // `use math {sqrt, floor}` binds the member names into the VM scope at
     // runtime. The plain build skips `use` entirely and lowers native calls
     // from the spelled `module.member(...)` shape, so collect the imported
@@ -705,6 +728,9 @@ fn inline_user_modules_text(code: &str, input: &str) -> Result<String, String> {
             })?;
             let text = std::fs::read_to_string(&file)
                 .map_err(|e| format!("cannot read module '{}': {e}", file.display()))?;
+            // Everything appended from here until the end of this module is
+            // its cacheable fragment (normalised/mangled, comments stripped).
+            let fragment_start = appended.len();
             // Collect module-level global names first (simple `name = ...` lines).
             let mut globals: Vec<String> = Vec::new();
             for l in text.lines() {
@@ -755,6 +781,14 @@ fn inline_user_modules_text(code: &str, input: &str) -> Result<String, String> {
                     return Err(format!("module '{}' has unsupported top-level statement", file.display()));
                 }
             }
+            let canonical = std::fs::canonicalize(&file)
+                .unwrap_or_else(|_| file.clone())
+                .to_string_lossy()
+                .into_owned();
+            modules.push(InlineModule {
+                key: format!("{canonical}|{alias}"),
+                text: appended[fragment_start..].to_string(),
+            });
             aliases.push((alias, path_full.to_string()));
             continue;
         }
@@ -777,7 +811,7 @@ fn inline_user_modules_text(code: &str, input: &str) -> Result<String, String> {
     // Module text first so its globals initialize before main-file globals.
     let mut result = appended;
     result.push_str(&rewritten);
-    Ok(result)
+    Ok(InlineBundle { code: result, modules })
 }
 
 fn is_simple_ident(name: &str) -> bool {
@@ -1065,45 +1099,108 @@ fn build_toolchain_identity(embed: bool) -> Option<String> {
     ))
 }
 
-/// Key = source bytes + inlined user modules + build flags + target triple +
-/// toolchain/runtime identity. Hashing happens before validation; on a hit the
-/// validation would have succeeded too, so stdout/stderr/exit stay identical.
-fn build_cache_key(
+/// Cache plan for one `un build`: the exe key plus the ordered module
+/// dependency graph it was derived from. The graph is persisted beside the
+/// cached exe and verified on restore, so an edited module invalidates exactly
+/// the entries that import it while unrelated entries keep their cached exe.
+struct BuildCachePlan {
+    key: String,
+    modules: Vec<(String, String)>,
+}
+
+/// Key = source bytes + one digest per inlined user module + build flags +
+/// target triple + toolchain/runtime identity. The old key hashed one digest of
+/// the whole inlined blob; the combined text is a deterministic function of the
+/// raw source bytes, the ordered module fragments and the toolchain identity,
+/// so the new key covers the same inputs while making the dependency graph
+/// explicit. Hashing happens before validation; on a hit the validation would
+/// have succeeded too, so stdout/stderr/exit stay identical.
+fn build_cache_plan(
     input: &str,
     source_bytes: &[u8],
     embed: bool,
     allow_dynamic: bool,
     opt_level: &str,
     parallel: bool,
-) -> Option<String> {
+) -> Option<BuildCachePlan> {
     let identity = build_toolchain_identity(embed)?;
     let text = String::from_utf8_lossy(source_bytes);
     let normalized: String = Source::new(input, &text).code.iter().collect();
-    // Reuse the real inliner so module contents are part of the key. Its
-    // diagnostics are still emitted later by the normal build path.
-    let bundle = inline_user_modules_text(&normalized, input);
-    let mut buf = Vec::new();
-    cache_push(&mut buf, "un-build-cache-v1");
-    cache_push(&mut buf, input);
-    buf.extend_from_slice(&(source_bytes.len() as u64).to_le_bytes());
-    buf.extend_from_slice(source_bytes);
-    match &bundle {
-        Ok(code) => {
-            cache_push(&mut buf, "inline");
-            cache_push(&mut buf, code);
+    // Reuse the real inliner so module contents are part of the key. A plain
+    // build that cannot inline exits with the same diagnostic on the normal
+    // path; no exe is stored under that key, so there is nothing stale to hit.
+    let mut inline_buf = Vec::new();
+    let modules = match inline_user_modules(&normalized, input) {
+        Ok(bundle) => {
+            cache_push(&mut inline_buf, "module-graph-v1");
+            let modules: Vec<(String, String)> = bundle
+                .modules
+                .iter()
+                .map(|m| (m.key.clone(), cache_digest(m.text.as_bytes())))
+                .collect();
+            cache_push(&mut inline_buf, &modules.len().to_string());
+            for (path, digest) in &modules {
+                cache_push(&mut inline_buf, path);
+                cache_push(&mut inline_buf, digest);
+            }
+            modules
         }
         Err(message) => {
-            cache_push(&mut buf, "inline-error");
-            cache_push(&mut buf, message);
+            cache_push(&mut inline_buf, "inline-error");
+            cache_push(&mut inline_buf, &message);
+            Vec::new()
         }
+    };
+    let mut base = Vec::new();
+    cache_push(&mut base, "un-build-cache-v1");
+    cache_push(&mut base, input);
+    base.extend_from_slice(&(source_bytes.len() as u64).to_le_bytes());
+    base.extend_from_slice(source_bytes);
+    cache_push(&mut base, if embed { "embed" } else { "plain" });
+    cache_push(&mut base, if allow_dynamic { "dynamic" } else { "typed" });
+    cache_push(&mut base, if parallel { "parallel" } else { "cooperative" });
+    cache_push(&mut base, opt_level);
+    cache_push(&mut base, "x86_64-pc-windows-gnu");
+    cache_push(&mut base, &identity);
+    let mut buf = Vec::new();
+    cache_push(&mut buf, &cache_digest(&base));
+    buf.extend_from_slice(&inline_buf);
+    Some(BuildCachePlan { key: cache_digest(&buf), modules })
+}
+
+const MODULE_GRAPH_MAGIC: &str = "module-graph-v1";
+
+fn cache_graph_path(key: &str) -> std::path::PathBuf {
+    build_cache_dir().join(format!("{key}.mods"))
+}
+
+/// Persist the dependency graph next to the cached exe. A missing or
+/// mismatched graph invalidates the entry so a stale exe is never served.
+fn cache_graph_save(key: &str, modules: &[(String, String)]) -> bool {
+    let mut text = String::from(MODULE_GRAPH_MAGIC);
+    text.push('\n');
+    for (identity, digest) in modules {
+        text.push_str(identity);
+        text.push('\t');
+        text.push_str(digest);
+        text.push('\n');
     }
-    cache_push(&mut buf, if embed { "embed" } else { "plain" });
-    cache_push(&mut buf, if allow_dynamic { "dynamic" } else { "typed" });
-    cache_push(&mut buf, if parallel { "parallel" } else { "cooperative" });
-    cache_push(&mut buf, opt_level);
-    cache_push(&mut buf, "x86_64-pc-windows-gnu");
-    cache_push(&mut buf, &identity);
-    Some(cache_digest(&buf))
+    std::fs::write(cache_graph_path(key), text).is_ok()
+}
+
+fn cache_graph_matches(key: &str, modules: &[(String, String)]) -> bool {
+    let Ok(text) = std::fs::read_to_string(cache_graph_path(key)) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(MODULE_GRAPH_MAGIC) {
+        return false;
+    }
+    let recorded: Vec<&str> = lines.collect();
+    recorded.len() == modules.len()
+        && recorded.iter().zip(modules).all(|(line, (identity, digest))| {
+            *line == format!("{identity}\t{digest}")
+        })
 }
 
 fn cache_entry_paths(key: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -1116,13 +1213,17 @@ fn cache_diag_paths(key: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 }
 
 /// Restores a cached executable. Returns false (without output) when the copy
-/// fails, so the caller falls back to the ordinary build path.
-fn build_cache_restore(key: &str, output: &str) -> bool {
+/// fails or the recorded module graph no longer matches, so the caller falls
+/// back to the ordinary build path (cache invalidation fallback).
+fn build_cache_restore(key: &str, output: &str, modules: &[(String, String)]) -> bool {
     if build_cache_disabled() {
         return false;
     }
     let (cached_exe, skipped_path) = cache_entry_paths(key);
-    if !cached_exe.is_file() || std::fs::copy(&cached_exe, output).is_err() {
+    if !cached_exe.is_file() || !cache_graph_matches(key, modules) {
+        return false;
+    }
+    if std::fs::copy(&cached_exe, output).is_err() {
         return false;
     }
     // `skipped:` warnings are part of the plain-build stderr; replay them.
@@ -1147,12 +1248,23 @@ fn build_cache_replay_diag(key: &str) {
 }
 
 /// Best effort: a cache write failure must never change build success.
-fn build_cache_save(key: &str, output: &str, skipped: &[String], stdout: &[u8], stderr: &[u8]) {
+fn build_cache_save(
+    key: &str,
+    output: &str,
+    modules: &[(String, String)],
+    skipped: &[String],
+    stdout: &[u8],
+    stderr: &[u8],
+) {
     if build_cache_disabled() {
         return;
     }
     let dir = build_cache_dir();
     if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    // Write the graph first: an exe without a matching graph is never restored.
+    if !cache_graph_save(key, modules) {
         return;
     }
     let temp = dir.join(format!("{key}.{}.tmp", std::process::id()));
@@ -1256,19 +1368,19 @@ fn build_cmd(args: &[String]) {
     });
 
     let opt_level = opt_level.as_deref().unwrap_or("0");
-    let key = if build_cache_disabled() {
+    let plan = if build_cache_disabled() {
         None
     } else {
-        std::fs::read(source_path_of(input))
-            .ok()
-            .and_then(|bytes| build_cache_key(input, &bytes, embed, allow_dynamic, opt_level, parallel))
+        std::fs::read(source_path_of(input)).ok().and_then(|bytes| {
+            build_cache_plan(input, &bytes, embed, allow_dynamic, opt_level, parallel)
+        })
     };
-    if let Some(ref key) = key {
-        if build_cache_restore(key, &output) {
+    if let Some(ref plan) = plan {
+        if build_cache_restore(&plan.key, &output, &plan.modules) {
             if !embed {
                 println!("un build: no-VM native runtime (no libunvm.a)");
             }
-            build_cache_replay_diag(key);
+            build_cache_replay_diag(&plan.key);
             println!("wrote {output}");
             return;
         }
@@ -1401,8 +1513,8 @@ fn build_cmd(args: &[String]) {
                 let _ = std::io::stdout().write_all(&link.stdout);
                 let _ = std::io::stderr().write_all(&link.stderr);
                 if link.status.success() {
-                    if let Some(ref key) = key {
-                        build_cache_save(key, &output, &[], &link.stdout, &link.stderr);
+                    if let Some(ref plan) = plan {
+                        build_cache_save(&plan.key, &output, &plan.modules, &[], &link.stdout, &link.stderr);
                     }
                     println!("wrote {output}");
                 } else {
@@ -1755,8 +1867,8 @@ fn build_cmd(args: &[String]) {
             let _ = std::io::stdout().write_all(&link.stdout);
             let _ = std::io::stderr().write_all(&link.stderr);
             if link.status.success() {
-                if let Some(ref key) = key {
-                    build_cache_save(key, &output, &cache_skipped, &link.stdout, &link.stderr);
+                if let Some(ref plan) = plan {
+                    build_cache_save(&plan.key, &output, &plan.modules, &cache_skipped, &link.stdout, &link.stderr);
                 }
                 println!("wrote {output}");
             } else {
