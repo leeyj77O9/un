@@ -51,6 +51,15 @@ Severity:
 > (`41c3065`, `fix(nrt): match VM UTF-16 string length in unrt_len`), plain exe와
 > `un run`의 길이 계약이 byte-identical하다.
 
+> **(2026-11-28 각주 — D-101/`e95c693`, 위 TD-39/TD-54/TD-55/TD-56 행 보존)** 위 행들의
+> "기본 deferred cooperative" 서술은 작성 시점 historical 기록이다. plain `un build`는
+> `go`/`wait`를 **기본 실제 스레드 병렬**로 실행하며 `--parallel`/`UN_PARALLEL=1`은
+> `flow`/`pool`/`atomic`의 thread-backed 전환에만 필요하다. `unrt_go`/`unrt_wait`/
+> `unrt_trace` 3심볼과 `--embed` 상호배제(exit 2) 계약은 유지되고, `un run`/`un native`/
+> `un obj`/`--embed`는 deferred를 유지한다. TD-54/55/56의 resolved/mitigated 판정은
+> 변경되지 않는다. 별도 제한: const generic은 no-VM 전용(VM 미지원), DAP DWARF는
+> 3단계 보류, 완전 증분 모듈 재컴파일은 컴파일러/링커 분리 대기로 blocked.
+
 ## Resolved in 2026-11
 
 evidence and `docs/project/DECISIONS.md` for the semantics decisions):
@@ -111,7 +120,7 @@ reports a negative match.
   > (row 27, W-2026-11-27-003-TD21). TD-10(evidence-refresh)/TD-47(won't-fix) 서술은 그대로 유지.
 - 컴파일 언어 잔여는 `docs/project/COMPILER_LANGUAGE_ROADMAP.md` §4 참조: D-096
   class/variant pattern + named field/spread, D-095 `func(..)` 반환 타입, D-097 상속/`__is__`,
-  `go`/`wait` 진짜 병렬(안 A, 미승인; opt-in 안 C는 D-099 구현 완료 — 위 TD-54/TD-55/TD-56 참조),
+  `go`/`wait` 진짜 병렬(안 A, 미승인; opt-in 안 C는 D-099 구현 완료 — 위 TD-54/TD-55/TD-56 참조) — **(2026-11-28 갱신, D-101)** 위 "안 A 미승인"은 historical. 사용자 명시 승인으로 **안 A 구현 완료**(`e95c693`): plain `un build` 기본 병렬, `un run`/`un native`는 deferred 유지,
   LANG5의 빌드 캐시 기초는 **구현 완료(2026-11-27)**.
 - 확인 필요: `native/bytes.rs`의 임시 `List<Int>` 표현을 `Payload::Bytes`로 교체하는 어댑터 3함수 —
   **(2026-11-27 각주)** D-098 **구현 완료**: VM·NRT 양쪽에 `Payload::Bytes`를 추가하고 어댑터 3함수가 새 표현을 우선 사용한다. 본 메모는 당시 스냅샷으로 보존한다.

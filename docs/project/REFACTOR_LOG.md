@@ -2250,3 +2250,48 @@ HEAD `b45ebd5`까지 2026-11-24에 통합된 Work를 시간순으로 정리한�
   9게이트 green, JIT strict canary **5/5**.
 - `git diff --check` clean. 커밋/푸시 없음, 코드 수정 없음, `docs/audit/evidence/**` 미수정.
   `review` ≠ `merged`.
+
+## 2026-11-28 — W-2026-11-27-MEGA5-DOCS 문서 반영 (review)
+
+> append-only 기록. 위 2026-11-27 BIG/GOWAIT 로그는 historical 서술로 그대로 보존한다.
+> 이번 세션은 문서 전용이며 커밋/푸시 없음, 코드 수정 없음, `main.un` 미수정,
+> `docs/audit/evidence/**` 읽기 전용. `review` ≠ `merged`.
+
+### 커밋 → 반영 매핑
+
+| 커밋 | Work | 반영된 결정/문서 |
+| --- | --- | --- |
+| `e95c693` | ANNA-P1 | D-101 1~3 — plain build 기본 `go`/`wait` 병렬 (VM은 deferred 유지) |
+| `482ddde` | CONSTGEN-P1 | D-101 4 — const generic `[N: const int]` (no-VM 전용) |
+| `9c9591e` | IR-P1 | D-101 5 — opt-in `UV_TIR_SSA=1` TIR 정리 pass |
+| `9ff043f` | DAP-P2 | D-101 6 — DAP 2단계 pause/step/stack/variables |
+| `a24d262` | INCR-P2 | D-101 7 — 모듈 fragment digest build-cache 키 |
+
+### 검증 (상위 세션 실측 인용, HEAD `a24d262`)
+
+- `cargo test --release --workspace` **451 passed / 0 failed**
+  (nrt 98 + nrt scheduler_spike 5 + unvm lib 312 + un bin 28 + playground 8).
+- build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
+  `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인.
+- 이 세션은 게이트를 실행하지 않았다(문서 전용). 통과 주장하지 않음.
+
+### 문서 반영
+
+- `DECISIONS.md`: D-099 "안 A 미승인" 조항에 `Superseded by D-101` append-only 각주,
+  EOF에 **D-101** append. D-100 및 기존 결정 본문은 변경 없음.
+- baseline 435 → 451 (`AGENTS.md`, README 한영, `REFACTOR_SUMMARY.md`, `TEST_GUIDE.md`,
+  `COMPILER_LANGUAGE_ROADMAP.md`, `ARCHITECTURE.md`, `COMPILED_LANGUAGE.md`).
+  historical 날짜·커밋·수치는 보존하고 현재 단정만 갱신.
+- 기본 의미 변경: plain build는 실제 스레드 병렬, `un run`/`un native`만 deferred.
+  `unrt_*` 3심볼·`--parallel`은 유지되되 `go`/`wait`에는 불필요.
+- 신규 기능: const generic(VM 미지원), `UV_TIR_SSA=1`, DAP 2단계(DWARF는 3단계),
+  모듈 fragment digest 캐시.
+- `REFACTOR_SUMMARY.md` / `ROADMAP` / `TECHNICAL_DEBT.md`: 현재 단정과 각주만 갱신.
+  `docs/compile/COMPILE_PROGRESS.md`도 435 단정이 있으나 **허용 파일이 아니므로 미수정**
+  (소유 세션에 보고).
+
+### 제한 / blocked
+
+- const generic은 no-VM build만 지원; VM 경로 미지원.
+- DAP DWARF/네이티브 심볼은 3단계로 미지원.
+- 증분 완전 모듈 재컴파일은 컴파일러/링커 분리 대기로 **blocked** (문서화만).

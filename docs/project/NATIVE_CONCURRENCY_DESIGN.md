@@ -160,6 +160,9 @@
 
 > 전제 변경: D-012/D-054/D-063을 폐기하고, 언어 semantics를 "deferred cooperative"에서
 > "실제 OS 스레드 병렬"로 바꾼다. 사용자 승인이 필요한 **breaking change**다.
+>
+> (각주 — **사용자 승인 완료, D-101/`e95c693`**: plain build의 기본 go/wait는 실제 병렬로
+> 전환됐다. VM 경로는 deferred 유지. 위 문구는 설계 시점 상태로 보존한다.)
 
 ### 2.1 스레드/스케줄러
 

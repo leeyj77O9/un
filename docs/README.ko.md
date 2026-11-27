@@ -69,12 +69,14 @@ Un은 Rust로 작성되었다: 소스 파일을 렉싱/파싱한 뒤 최적화(�
 
 - 백그라운드에서 표현식을 실행하고 `Future`를 반환하는 `go`
 - `Future`를 대기하는 `wait`
-- map과 submit을 제공하는 `flow.spawn(n)` 풀 핸들 (기본은 협업적 싱글스레드 런타임이라 OS 스레드를 만들지 않고, pool.map은 인자마다 결과를 만들지만 호출자 스레드에서 인라인으로 실행됨; plain `un build --parallel`로 실제 병렬 실행 opt-in)
+- map과 submit을 제공하는 `flow.spawn(n)` 풀 핸들 (`un run`/`un native` 경로는 협업적 싱글스레드 런타임이라 OS 스레드를 만들지 않고, pool.map은 인자마다 결과를 만들지만 호출자 스레드에서 인라인으로 실행됨; plain `un build`는 이제 플래그 없이 실제 병렬 `go`/`wait`를 사용하며, `--parallel`은 `flow`/`pool`/`atomic`의 thread-backed 전환에만 필요)
 
 ### 계획됨
 
 - 더 강한 정적 타입 검사
 - 패키지 매니저
+- DAP 3단계: 네이티브/DWARF 심볼과 표현식 평가
+- 완전 증분 모듈 재컴파일(컴파일러/링커 분리 대기로 blocked)
 
 ## 문법 미리보기
 
@@ -336,11 +338,13 @@ Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일�
   컴파일된다. 중첩 리스트도 element kind를 `ObjElem::List { depth, leaf }`로
   유지해 `xs[0][1]` read/write까지 plain exe에서 lowering된다
   (`docs/compile/OBJ_MILESTONES.md`).
-- `un build --parallel <file.un> [-o out.exe]`는 plain build 전용 opt-in이다:
-   `go`/`wait`를 실제 워커 스레드에서 실행하고 `flow`/`pool`/`atomic` 핸들을
-   thread-backed로 승격한다(생성된 드라이버가 `UN_PARALLEL=1` 설정). 플래그가 없으면
-   deferred cooperative 의미론이 그대로 유지된다. `--embed`와 함께 쓰면 사용법 오류
-   (exit 2, 메시지 `--parallel requires a plain build; drop --embed`)다.
+- **plain `un build`는 이제 기본적으로 `go`/`wait`를 실제 워커 스레드에서 실행한다**
+   (`e95c693`, D-101). `un run`(VM)과 `un native`(Vm 모드)는 deferred cooperative
+   의미론을 유지하고, `un obj`·`un build --embed`도 변경되지 않는다. `--parallel`은
+   유지되며 생성 드라이버에서 `UN_PARALLEL=1`을 설정하지만 **`go`/`wait`에는 더 이상
+   필요하지 않고** `flow`/`pool`/`atomic`의 thread-backed 전환에만 쓰인다. `--embed`와
+   함께 쓰면 사용법 오류(exit 2, 메시지 `--parallel requires a plain build; drop --embed`)다.
+   기존 opt-in 서술은 D-099 historical 문구로 `docs/project/DECISIONS.md`에 보존된다.
 - `un build`는 plain과 `--embed` 양쪽 모두 기본적으로 **fully typed mode**다.
   명시적 `any`/Union 어노테이션과 별칭, variadic·이름 없는 파라미터, 타입 없는 lambda
   파라미터는 진단과 함께 거부된다 — callable 파라미터는 `func(..) -> ..`를 쓸 것.
@@ -428,8 +432,9 @@ Positive 집계의 통과·실패 수에 포함하지 않는다. `test/KnownDive
 구현 간 동작이 의도적으로 다른 문서화된 차이로 기록되어 Positive/Negative 집계의 실패 수에
 포함하지 않는다. 현재 기준은 Positive 51 파일 / 1638 passed / 0 failed / 0 crashed,
 Negative 51 checks 매칭 + 0 documented divergences, Known 0 파일이다. (2026-11-23 재측정)
-Rust 테스트는 `cargo test --release --workspace` 435 passed(nrt 97 + nrt scheduler_spike 5 +
-lib 301 + un bin 24 + playground 8)다. JIT differential 102 파일 / 0 차이, `.unbc` 왕복
+Rust 테스트는 `cargo test --release --workspace` **451 passed**(nrt 98 + nrt scheduler_spike 5 +
+lib 312 + un bin 28 + playground 8)다. (2026-11-27 실측 435는 historical 스냅샷; 2026-11-28
+재측정.) JIT differential 102 파일 / 0 차이, `.unbc` 왕복
 Positive 51/51 · Negative 42 identical(9 compile-rejected skip), Compile 교차 검증 42/0,
 exe 동치 검증 78/0, edge-fuzz 7 케이스 / 0 차이, JIT strict canary 5/5이다.
 (2026-11-27 재측정) opt-in `scripts\gowait-parallel.ps1` go/wait 병렬 게이트는
@@ -648,11 +653,11 @@ io.write(wait a)    # 10
 공유 상태를 두고 경쟁이 일어나지 않게 하려면 `atomic.int`/`atomic.bool`(예: `counter.inc()`)로
 원자 연산을 할 수 있다.
 
-기본 경로는 선점형 멀티스레딩이 아닌 단일 스레드 협업 모델이다. 예외는 opt-in plain
-`un build --parallel` 실행형뿐이다: `go`/`wait`를 실제 워커 스레드에서 실행하고
-`flow`/`pool`/`atomic` 핸들을 thread-backed 형태로 승격한다(생성된 드라이버가
-`UN_PARALLEL=1` 설정). `un run`, `un native`, `--embed`, 그리고 플래그 없는 plain build는
-기존 deferred cooperative 동작을 유지한다.
+`un run`/`un native` 경로는 여전히 선점형 멀티스레딩이 아닌 단일 스레드 협업 모델이다.
+**기본 예외는 plain `un build` 실행형**이다(D-101, `e95c693`): 플래그 없이도 `go`/`wait`를
+실제 워커 스레드에서 실행하며, `flow`/`pool`/`atomic` 핸들은 `--parallel`/`UN_PARALLEL=1`
+에서 thread-backed로 전환된다. `un obj`와 `un build --embed`는 deferred cooperative
+동작을 유지한다.
 
 ```un
 use atomic
@@ -709,7 +714,7 @@ work()    # start done
 
 | 모듈 | 주요 API |
 |---|---|
-| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` — `atomic_int`/`atomic_bool` 값 생성. `get`/`set`/`add`(int 전용)/`inc`/`dec`(int 전용)/`exchange`/`compare_and_swap` 제공. 기본 single-thread 협업 경로에서는 `RefCell` 기반이며 `un build --parallel`에서는 thread-backed로 전환된다. `add`/`inc`/`dec`는 Un Int와 같은 i64 wrapping 동작 |
+| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` — `atomic_int`/`atomic_bool` 값 생성. `get`/`set`/`add`(int 전용)/`inc`/`dec`(int 전용)/`exchange`/`compare_and_swap` 제공. `un run`/`un native` 협업 경로에서는 `RefCell` 기반이며 plain `un build`에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed 전환된다. `add`/`inc`/`dec`는 Un Int와 같은 i64 wrapping 동작 |
 | `io` | `write`, `read`, `open`, `clear` |
 | `fs` | `read`/`write`/`append`/`touch`, `exists`/`file`/`dir`, `list`/`files`/`dirs`/`walk`, `copy`/`move`/`rename`/`delete`, `mkdir`/`rmdir`, `size`/`created`/`modified`/`accessed`, `join`/`parent`/`name`/`stem`/`ext`, `absolute`/`relative`/`normalize`, `cwd`/`chdir`, `temp`/`home`/`exe`/`app` |
 | `re` | `test`/`match`/`search`, `find_all`/`groups`, `replace`/`replace_all`/`split`/`escape` |
@@ -721,7 +726,7 @@ work()    # start done
 | `os` | `env`/`setenv`/`unsetenv`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`/`cpuCount`/`is64bit`/`hostname`/`username`, `args`/`exit`/`exec`, `sep`/`pathsep`/`linesep`/`tickCount` |
 | `sys` | `env`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`, `getcalldepth`/`setcalldepth`/`getrecursionlimit`/`setrecursionlimit` |
 | `time` | `sleep`(int=ms, float=초)/`now`/`utc_now`/`epoch`/`epoch_ms`/`from_epoch`/`from_epoch_ms`/`monotonic`/`monotonic_ms`/`stopwatch` (`ms`·`ns` read-only 프로퍼티) |
-| `flow` | `spawn`(pool 핸들, 기본은 협업적 싱글스레드 — 호출자 스레드에서 인라인 실행; `un build --parallel`에서는 thread-backed)과 `lock` |
+| `flow` | `spawn`(pool 핸들: `un run`/`un native` 협업 경로에서는 호출자 스레드에서 인라인 실행; plain `un build`에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed)과 `lock` |
 | `http`/`ws` | `http.connect().get`/`post`/`put`/`patch`/`delete`/`head`/`options`, `ws.connect().send`/`receive`/`close`/`is_open` |
 | `inspect` | `attr`/`global`/`getattr`/`hasattr`/`setattr`/`delattr`/`meta` |
 | `types` | `u8`/`u16`/`u32`/`u64`, `i8`/`i16`/`i32`/`i64`, `f32`/`f64` — 고정 폭 정수/실수 변환 생성자. 범위 검사는 변환 시점에만 하고 벗어나면 잡을 수 없는 예외를 발생(출력은 `error: <메시지>`). 이후 연산은 일반 `int`/`float`과 동일(`u64`는 Un int가 i64라 `i64::MAX`까지만 담김). `use types` 필요 — import가 없는 모듈에서는 고정 폭 이름(`u32` 등 포함)이 알 수 없는 타입 어노테이션이 됨 |
@@ -903,10 +908,10 @@ class Heap
 - 페이로드를 갖는 enum variant(`Test.a(42)`)와 `match` 분해
 - Compile Mode(`un check`/`un native`)와 VM 없는 독립 실행형 `un build`/`un obj` (libnrt.a)
 - 완료된 컴파일 언어 항목(`docs/project/COMPILER_LANGUAGE_ROADMAP.md`): named field/spread를
-  포함한 class/variant pattern AOT, `func(..)` 반환 타입, CLI 빌드 캐시
-  (진짜 `go`/`wait` 병렬은 위의 `un build --parallel` 항목 참조)
+  포함한 class/variant pattern AOT, `func(..)` 반환 타입, 모듈 fragment digest 기반 CLI 빌드 캐시
+  (plain `un build`의 기본 `go`/`wait` 병렬은 위 항목 참조)
 - LSP 언어 서버(`un lsp`)와 VS Code 확장 `un-language`
-- opt-in 바이트코드 전용 DAP 서버(`un dap`): phase 1은 stdio로 `.unbc` source map 기반 중단점 검증을 제공하며, 일시정지/스텝과 네이티브 DWARF는 범위 밖 ([CLI.ko.md, "un dap" 절](guides/CLI.ko.md#un-dap))
+- opt-in 바이트코드 전용 DAP 서버(`un dap`): phase 2는 stdio로 `.unbc` source map 기반 중단점 검증과 `pause`/`step`/`stackTrace`/`scopes`/`variables`를 제공하며, 네이티브/DWARF 심볼과 표현식 평가는 3단계 보류 ([CLI.ko.md, "un dap" 절](guides/CLI.ko.md#un-dap))
 - `un build`(plain·`--embed`)의 기본 fully typed mode와 escape hatch `--allow-dynamic` (`un run`은 동적 유지)
 - no-VM AOT 커버리지 확대: `bytes` 모듈·바이트 리터럴, `http`/`ws`, tuple/set, 슬라이스 읽기·할당, FString·삼항, 빈 리터럴, `list.clear()`/`list.resize()`
 - 명시적 상대 import(`use .foo` / `use ..pkg`)와 LSP 사용자 모듈 멤버 자동완성·크로스 파일 호버/정의로 이동
@@ -914,8 +919,11 @@ class Heap
 - 런타임 객체 모델과 타입 시스템
 - 표준 라이브러리 모듈
 - 비동기 실행과 워커 풀
-- plain build 전용 opt-in 병렬 실행 `un build --parallel`: 실제 `go`/`wait` 실행과
-  thread-backed `flow`/`atomic` 핸들(`UN_PARALLEL=1`); 기본은 deferred cooperative 유지
+- plain `un build`의 기본 실제 `go`/`wait` 병렬 실행(D-101); `un run`/`un native`는 deferred
+  cooperative 유지. `--parallel`/`UN_PARALLEL=1`은 thread-backed `flow`/`atomic` 핸들용으로 유지
+- const generic `[N: const int]`: 명시적·추론 정수 인자 지원(no-VM build 전용, VM 경로 미지원)
+- opt-in TIR 정리 pass `UV_TIR_SSA=1`: 도달 불가·dead-store 정리와 상수 전파(`Op`/`.unbc` 불변, 성능 주장 없음)
+- 모듈별 fragment digest 빌드 캐시 키: 사용하지 않는 모듈 수정은 캐시 hit 유지
 - 클래스, 다중 상속, `enum`, 필드 목록을 받는 클래스(`class Point(x, y)`)
 - 클래스 Property 접근자(`get`/`set`, `field`, `value`)
 - 범위 연산자 `a..b`와 지연 평가 이터레이터 체이닝
@@ -932,6 +940,8 @@ class Heap
 
 - 더 강한 정적 타입 검사
 - 패키지 매니저
+- DAP 3단계: 네이티브/DWARF 심볼과 표현식 평가
+- 완전 증분 모듈 재컴파일(컴파일러/링커 분리 대기로 blocked)
 
 ## 기여하기
 

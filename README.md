@@ -346,12 +346,15 @@ runs in the interpreter with identical semantics.
   natively in a plain build by recording the element kind in TIR. Nested lists
   keep their element kind as `ObjElem::List { depth, leaf }`, so `xs[0][1]`
   read/write is lowered for plain exes as well (`docs/compile/OBJ_MILESTONES.md`).
-- `un build --parallel <file.un> [-o out.exe]` is a plain-build-only opt-in: it
-   runs `go`/`wait` on real worker threads and promotes `flow`/`pool`/`atomic`
-   handles to thread-backed variants (`UN_PARALLEL=1` in the generated driver).
-   Without the flag the deferred cooperative semantics are unchanged. Combining
-   `--parallel` with `--embed` is a usage error — exit 2 with the message
-   `--parallel requires a plain build; drop --embed`.
+- **Plain `un build` now runs `go`/`wait` on real worker threads by default**
+   (`e95c693`, D-101). `un run` (VM) and `un native` (Vm mode) keep the deferred
+   cooperative semantics; `un obj` and `un build --embed` are likewise unchanged.
+   `--parallel` is retained and still sets `UN_PARALLEL=1` in the generated driver,
+   but it is **no longer needed for `go`/`wait`** — it only switches
+   `flow`/`pool`/`atomic` to thread-backed handles. Combining `--parallel` with
+   `--embed` remains a usage error — exit 2 with the message
+   `--parallel requires a plain build; drop --embed`. This supersedes the earlier
+   opt-in wording (D-099), which is preserved in `docs/project/DECISIONS.md`.
 - `un build` is **fully typed** by default (both plain and `--embed`): explicit
   `any`/union annotations and aliases, variadic or unnamed parameters, and
   untyped lambda parameters are rejected with a diagnostic — use
@@ -443,9 +446,9 @@ counted in the Positive pass/fail totals. Files listed in `test/KnownDivergent.t
 are documented divergences between implementations and are not counted as failures.
 The current baseline is Positive 51 files / 1638 passed / 0 failed / 0 crashed,
 Negative 51 checks matched + 0 documented divergences, and Known 0 files
-(re-measured 2026-11-23). Rust tests (2026-11-27): `cargo test --release --workspace` reports
-435 passed (nrt 97 + nrt scheduler_spike 5 + unvm lib 301 + un bin 24 +
-playground 8). JIT differential: 102 files, 0 differences. `.unbc` round-trip:
+(re-measured 2026-11-23). Rust tests (2026-11-27; re-measured 2026-11-28):
+`cargo test --release --workspace` reports **451 passed** (nrt 98 + nrt scheduler_spike 5 +
+unvm lib 312 + un bin 28 + playground 8). JIT differential: 102 files, 0 differences. `.unbc` round-trip:
 Positive 51/51, Negative 42 identical (9 compile-rejected skips), Compile
 cross-check 42/0, exe equality 78/0, edge-fuzz 7 cases / 0 differences,
 JIT strict canary 5/5. The opt-in `scripts\gowait-parallel.ps1` go/wait
@@ -667,21 +670,22 @@ a = go slow(5)
 io.write(wait a)    # 10
 ```
 
-`flow.spawn(n)` creates a pool handle. By default Un is a cooperative single-thread
-runtime: `pool.map` produces one result per argument, and `pool.submit` hands back a
-`Future`; no OS threads are created on that path. For shared state that must not race,
+`flow.spawn(n)` creates a pool handle. On the interpreter path (`un run` / `un native`)
+Un is a cooperative single-thread runtime: `pool.map` produces one result per argument,
+and `pool.submit` hands back a `Future`; no OS threads are created on that path.
+For shared state that must not race,
 use `atomic.int`/`atomic.bool`
 (e.g. `counter.inc()`) — inside a single cooperative thread they hold a small
 `RefCell`-backed state, so they're correct for any interleaving Un can produce, and
 `atomic.add`/`inc`/`dec` wrap i64 the same way Un's Int arithmetic does (they will not
 panic in debug builds). Compare-and-swap is a flat compare-then-write on that cell.
 
-On the default path this is a single-thread cooperative model, not preemptive
-multithreading — `pool.map` runs inline with the caller, and on that path no background
-worker does parallel work. The exception is an opt-in plain `un build --parallel` executable: it
-runs `go`/`wait` on real worker threads and promotes `flow`/`pool`/`atomic` handles to
-thread-backed variants (the generated driver sets `UN_PARALLEL=1`). `un run`, `un native`,
-`--embed` and plain builds without the flag keep the deferred cooperative behaviour.
+On the `un run` / `un native` path this is still a single-thread cooperative model, not
+preemptive multithreading — `pool.map` runs inline with the caller and no background worker
+does parallel work. **Plain `un build` executables are the default exception** (`e95c693`,
+D-101): `go`/`wait` run on real worker threads with no flag, and `flow`/`pool`/`atomic`
+handles become thread-backed under `--parallel` / `UN_PARALLEL=1`. `un obj` and
+`un build --embed` keep the deferred cooperative behaviour.
 
 ```un
 use atomic
@@ -738,7 +742,7 @@ work()    # start done
 
 | Module | Main API |
 |---|---|
-| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` create `atomic_int`/`atomic_bool`. Methods: `get`/`set`/`add` (int only)/`inc`/`dec` (int only)/`exchange`/`compare_and_swap`. Backed by `RefCell` on the default single-thread cooperative path; thread-backed under `un build --parallel` |
+| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` create `atomic_int`/`atomic_bool`. Methods: `get`/`set`/`add` (int only)/`inc`/`dec` (int only)/`exchange`/`compare_and_swap`. Backed by `RefCell` on the `un run`/`un native` cooperative path; plain builds switch to thread-backed under `--parallel`/`UN_PARALLEL=1` |
 | `io` | `write`, `read`, `open`, `clear` |
 | `fs` | `read`/`write`/`append`/`touch`, `exists`/`file`/`dir`, `list`/`files`/`dirs`/`walk`, `copy`/`move`/`rename`/`delete`, `mkdir`/`rmdir`, `size`/`created`/`modified`/`accessed`, `join`/`parent`/`name`/`stem`/`ext`, `absolute`/`relative`/`normalize`, `cwd`/`chdir`, `temp`/`home`/`exe`/`app` |
 | `re` | `test`/`match`/`search`, `find_all`/`groups`, `replace`/`replace_all`/`split`/`escape` |
@@ -750,7 +754,7 @@ work()    # start done
 | `os` | `env`/`setenv`/`unsetenv`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`/`cpuCount`/`is64bit`/`hostname`/`username`, `args`/`exit`/`exec`, `sep`/`pathsep`/`linesep`/`tickCount` |
 | `sys` | `env`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`, `getcalldepth`/`setcalldepth`/`getrecursionlimit`/`setrecursionlimit` |
 | `time` | `sleep` (int=ms, float=s)/`now`/`utc_now`/`epoch`/`epoch_ms`/`from_epoch`/`from_epoch_ms`/`monotonic`/`monotonic_ms`/`stopwatch` (with read-only `ms`/`ns` properties) |
-| `flow` | `spawn` (pool handle, cooperative single-thread by default: inline execution; thread-backed under `un build --parallel`) and `lock` |
+| `flow` | `spawn` (pool handle: inline on the `un run`/`un native` cooperative path; thread-backed in plain `un build` under `--parallel`/`UN_PARALLEL=1`) and `lock` |
 | `http`/`ws` | `http.connect().get`/`post`/`put`/`patch`/`delete`/`head`/`options`, `ws.connect().send`/`receive`/`close`/`is_open` |
 | `inspect` | `attr`/`global`/`getattr`/`hasattr`/`setattr`/`delattr`/`meta` |
 | `types` | `u8`/`u16`/`u32`/`u64`, `i8`/`i16`/`i32`/`i64`, `f32`/`f64` — fixed-width integer/float constructors. Range checks happen at conversion time only; out-of-range values raise the uncatchable error panic (printed as `error: <message>`). Afterwards they behave like ordinary `int`/`float` (and `u64` is capped at `i64::MAX` because Un ints are signed 64-bit). `use types` is required — in a module without the import, all fixed-width names (including `u32` etc.) are unknown type annotations |
@@ -938,9 +942,10 @@ Implemented:
 - Compile Mode (`un check`/`un native`) and standalone `un build`/`un obj` (libnrt.a, no VM)
 - Completed compiler-language work tracked in `docs/project/COMPILER_LANGUAGE_ROADMAP.md`:
   class/variant pattern AOT with named field/spread, `func(..)` return types, and the
-  CLI build cache (real `go`/`wait` parallelism is listed above under `un build --parallel`)
+  CLI build cache (now keyed by per-module fragment digests); plain `un build` runs real
+  `go`/`wait` parallelism by default — see above
 - LSP language server (`un lsp`) and the `un-language` VS Code extension
-- Opt-in bytecode-only DAP server (`un dap`): phase 1 verifies breakpoints against `.unbc` source maps over stdio; pause/step and native DWARF remain out of scope ([CLI.md, "un dap" section](docs/guides/CLI.md#un-dap))
+- Opt-in bytecode-only DAP server (`un dap`): phase 2 adds `pause`/`step`/`stackTrace`/`scopes`/`variables` over stdio on top of `.unbc` source-map breakpoints; native/DWARF symbols and expression evaluation remain out of scope (phase 3) ([CLI.md, "un dap" section](docs/guides/CLI.md#un-dap))
 - Fully typed `un build` (plain and `--embed`) by default, with `--allow-dynamic` as the escape hatch; `un run` stays dynamic
 - Expanded no-VM AOT coverage: `bytes` module and byte literals, `http`/`ws`, tuple/set, slice reads and assignment, FString/ternary, empty literals, `list.clear()`/`list.resize()`
 - Explicit relative imports (`use .foo` / `use ..pkg`) and LSP user-module member completion plus cross-file hover/definition
@@ -948,9 +953,14 @@ Implemented:
 - Runtime object model and type system
 - Standard library modules
 - Asynchronous execution and worker pools
-- Opt-in plain-build parallelism via `un build --parallel`: real `go`/`wait` execution and
-  thread-backed `flow`/`atomic` handles (`UN_PARALLEL=1`); default builds keep deferred
-  cooperative semantics
+- Real `go`/`wait` parallelism by default in plain `un build` (D-101); `un run`/`un native`
+  keep deferred cooperative semantics. `--parallel`/`UN_PARALLEL=1` remain for the
+  thread-backed `flow`/`atomic` handles
+- Const generic parameters `[N: const int]` with explicit or inferred integer arguments
+  (no-VM builds only; the VM path is unsupported)
+- Opt-in TIR cleanup pass via `UV_TIR_SSA=1` (unreachable/dead-store cleanup and constant
+  propagation; no `Op`/`.unbc` change, no performance claim)
+- Module-fragment digest build-cache key: edits to unused modules keep cache hits
 - Classes, multiple inheritance, `enum`, and classes with a field list (`class Point(x, y)`)
 - Class property accessors (`get`/`set`, `field`, `value`)
 - The range operator `a..b` and lazy iterator chaining
@@ -967,6 +977,8 @@ Planned:
 
 - Stronger static type checking
 - Package manager
+- DAP phase 3: native/DWARF symbols and expression evaluation
+- Incremental full module recompilation (blocked on the compiler/linker split)
 
 ## Contributing
 

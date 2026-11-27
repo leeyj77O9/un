@@ -1480,6 +1480,10 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   4. `Op`의 `MakeFuture=0x63` / `Await=0x64` 포함 모든 discriminant는 **불변**이다. `.unbc` 왕복 호환성을 유지한다.
   5. **새 C 심볼 3개(`unrt_go` / `unrt_wait` / `unrt_trace`)를 승인한다.** 기존 `unrt_*` / `nrt_*` 시그니처 변경은 금지한다.
   6. 안 A(기본 의미론을 진짜 병렬로 전환)는 **미승인·미채택 유지**다. byte-identical 게이트의 비교 강도를 낮추지 않는다.
+  > **(2026-11-28 각주 — append-only, Superseded by D-101)** 위 "안 A 미승인·미채택"은
+  > D-099 작성 시점의 historical 결정이다. 사용자가 안 A(기본 `go`/`wait` 병렬)를
+  > **명시 승인**했고 `e95c693`(ANNA-P1)이 구현했다. 본문은 지우지 않고 보존하며,
+  > 현재 기준은 EOF의 **D-101**을 따른다.
 - **영향 파일**: `rust/src/{main.rs,tir.rs,natcode.rs,unrt.rs}`, `rust/nrt/src/{scheduler.rs,abi.rs,native.rs,...}`, `rust/src/native/{flow.rs,atomic.rs}`, `scripts/gowait-parallel.ps1`, `test/parallel/manifest.txt`, `.github/workflows/build.yml`.
 - **검증**: `cargo test --release --workspace` 430, `scripts/test.ps1` 51 files / 1638 / 0 / 0, `differential` 102/0, `compile-check` 42/0, `exe-diff` 78/0. 기본 8게이트 무변경, opt-in 게이트는 별도 비교(`RESULT|` 집합 + exit + error 문구).
   > **(2026-11-27 각주 — 작성 시점 스냅샷, 현재 435)** 위 `cargo test` **430**은 D-099 작성
@@ -1520,3 +1524,37 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   "2026-11-27 — W-2026-11-27-BIG" 요약 참조.
 - **근거**: `docs/project/RFC_2026-11-27_DAP.md`, `docs/project/RFC_2026-11-27_INCREMENTAL.md`,
   `docs/project/DECISIONS.md` D-093/D-094/D-099(기존 결정 수정 없음).
+
+## D-101 | 안 A 승인: plain build 기본 `go`/`wait` 병렬 전환 + 후속 구현 반영 | Accepted
+
+- **배경**: 사용자가 D-099의 안 A(기본 의미론을 진짜 병렬로 전환)를 **명시 승인**했다.
+  D-099/D-100 본문은 append-only로 보존하고, 이 결정으로 현재 상태만 갱신한다.
+  D-012/D-054/D-063의 historical 문구도 수정하지 않는다.
+- **결정**:
+  1. **plain no-VM `un build`의 기본 `go`/`wait`를 실제 OS 스레드 병렬로 전환한다**
+     (`e95c693`, ANNA-P1). `TirProgram::lower_with_options`가 plain build 경로에서
+     `parallel = true`로 lowering하고 natcode는 `unrt_go`/`unrt_wait`를 emit한다.
+  2. **`un run`(VM), `un native`(Vm 모드), `un obj`, `un build --embed`, `un check`는
+     기존 deferred cooperative 경로를 유지한다.** VM-facing lowering은 이 변경의 영향을 받지 않는다.
+  3. `unrt_go`/`unrt_wait`/`unrt_trace` 3심볼과 CLI `--parallel`은 **유지한다**(새 C ABI 심볼
+     추가 없음). `--parallel`/`UN_PARALLEL=1`은 `go`/`wait`에는 **더 이상 필요하지 않지만**
+     `flow`/`pool`/`atomic`의 thread-backed shim 전환에는 여전히 쓰인다. `--embed`와의
+     상호배제(exit 2) 계약도 유지한다.
+  4. **const generic `[N: const int]`**를 승인한다(`482ddde`, CONSTGEN-P1): 명시적·추론
+     정수 인자와 인스턴스값 기반 mangling. **no-VM build만 지원하고 VM 경로는 미지원**이다.
+  5. **opt-in TIR 정리 pass**를 승인한다(`9c9591e`, IR-P1): `UV_TIR_SSA=1`일 때만
+     unreachable/dead-store 정리와 constant propagation을 수행한다. `Op`/`.unbc` wire format과
+     기본 동작은 불변이며 **성능 개선을 주장하지 않는다**.
+  6. **`un dap` 2단계**를 승인한다(`9ff043f`, DAP-P2): bytecode `pause`/`step`/`stackTrace`/
+     `scopes`/`variables`를 지원한다. **DWARF/네이티브 심볼과 expression 평가는 3단계로 보류**한다.
+  7. **모듈 캐시 fragment 키**를 승인한다(`a24d262`, INCR-P2): 전체 inline blob 1개 digest 대신
+     모듈별 `(identity, digest)` 그래프를 키에 포함해 무관 모듈 수정은 캐시 hit를 유지한다.
+     **증분 완전 모듈 재컴파일은 컴파일러/링커 분리 대기로 blocked**다.
+  8. `Op` discriminant, `.unbc`, `Ty`/`TirTy`/`CheckedProgram`, 기존 `unrt_*`/`nrt_*` 시그니처는
+     불변이다.
+- **검증 (2026-11-28 실측, HEAD `a24d262`)**: `cargo test --release --workspace`
+  **451 passed / 0 failed** (nrt 98 + nrt scheduler_spike 5 + unvm lib 312 + un bin 28 +
+  playground 8); build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
+  `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인. (이 문서 갱신 세션은 게이트를
+  재실행하지 않았고 수치는 상위 세션 실측치를 인용한다.)
+- **관계**: D-099의 "안 A 미승인·미채택" 조항을 supersede한다. D-100은 유지한다.

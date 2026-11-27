@@ -78,7 +78,7 @@ rustup run stable-x86_64-pc-windows-gnu cargo build --release --manifest-path ru
 # WASM 산출물 (un-playground용)
 rustup run stable-x86_64-pc-windows-gnu cargo build --release --target wasm32-unknown-unknown --manifest-path rust/Cargo.toml -p unvm-playground
 
-# Rust 테스트 (nrt 97 + nrt scheduler_spike 5 + unvm lib 301 + un bin 24 + playground 8 = 435 passed)
+# Rust 테스트 (nrt 98 + nrt scheduler_spike 5 + unvm lib 312 + un bin 28 + playground 8 = 451 passed)
 rustup run stable-x86_64-pc-windows-gnu cargo test --release --workspace --manifest-path rust/Cargo.toml
 
 # 전체 테스트 runner ( Positive + Negative + KnownFailures + KnownDivergent 집계 )
@@ -202,7 +202,12 @@ C:\dev\un
   `un build --parallel`은 plain 전용 opt-in이다: `go`/`wait`를 실제 스레드에서 실행하고
   `flow`/`pool`/`atomic`을 thread-backed 핸들로 전환한다(생성된 드라이버가 `UN_PARALLEL=1`
   설정). `--embed`와 함께 쓰면 exit 2(`--parallel requires a plain build; drop --embed`)로
-  거부된다. 플래그가 없으면 기본 deferred cooperative 경로가 그대로 유지된다.
+  거부된다. **(2026-11-28 현재, D-101/`e95c693`)** plain build는 플래그 없이도 기본적으로
+  실제 스레드 병렬 `go`/`wait`를 사용한다. `--parallel`/`UN_PARALLEL=1`은 `go`/`wait`에는
+  불필요해졌지만 `flow`/`pool`/`atomic`의 thread-backed 전환에는 여전히 쓰이며,
+  `unrt_go`/`unrt_wait`/`unrt_trace` 3심볼과 `--embed` 상호배제(exit 2)도 유지된다.
+  deferred cooperative는 `un run`·`un native`·`un obj`·`un build --embed`만 유지한다.
+  위 "플래그가 없으면 deferred" 서술은 D-099 작성 시점 historical 문구로 보존한다.
   기본값 인자, lambda(캡처 + closure 객체로 escape/리스트 저장 포함), 단순 사용자
   모듈 import도 no-VM exe에서 동작한다: 기본값은 TIR 호출부에 채워지고, lambda는
   NRT closure 객체(tag 8)로 생성돼 간접 호출되며, 사용자 모듈은 빌드 시 텍스트로
@@ -219,6 +224,13 @@ C:\dev\un
   dotted property path도 분기 한정 narrowing fact에 참여한다 — `0ae845d`. 좁힘은 해당 분기에만
   적용되는 fact며 클래스 필드의 선언 타입은 불변이고 런타임 의미론도 바뀌지 않는다.)
 - **제네릭 제약**: 타입 파라미터마다 제약을 하나 둘 수 있다(`fn add[T: int | float](a: T, b: T) -> T`). 사용 가능한 이름은 `int`, `float`, `int | float`, `bool`, `str`, `list`, `dict`와 클래스 이름이다. 산술 연산 `+ - * / // **`은 제약이 `int`, `float` 또는 `int | float`일 때만 허용되고, 제약 없는 `T + T`는 컴파일 오류다. `%`는 위 세 가지 제약에서, 비트연산은 `int` 제약에서 지원한다. 숫자 union(`int | float`) 산술은 결과도 union으로 추론되고, 고정 폭 타입(`i8` 등)은 상수 전파 기반 범위 검사를 수행한다. 제약은 호출부 인자에도 적용된다(예: `int | float`에 `str` 전달 시 거부).
+- **최신 기능(2026-11-28, D-101)**: const generic `[N: const int]`(`482ddde`)는 명시적·추론
+  정수 인자와 const값 기반 mangling을 지원하며 **no-VM build만 지원하고 VM 경로는 미지원**이다.
+  `UV_TIR_SSA=1`은 opt-in TIR 정리 pass(`9c9591e`)를 켜며 `Op`/`.unbc`와 기본 동작은
+  불변이다(성능 개선 주장 없음). `un dap` 2단계(`9ff043f`)는 bytecode `pause`/`step`/
+  `stackTrace`/`scopes`/`variables`를 지원하고 DWARF·네이티브 심볼은 3단계 보류다.
+  plain build 캐시는 모듈별 fragment digest 키를 쓴다(`a24d262`); 완전 증분 모듈
+  재컴파일은 컴파일러/링커 분리 대기로 blocked다.
 - `Runner.RunCore` 대응: 파싱 → desugar → optimize → compile → evaluate를 순서대로 수행한다.
   `Runner.Load`는 `Global.PATH` 기준으로 파일을 읽고 CRLF를 LF로 정규화한다.
 - `Scope`는 부모 체인을 갖는 슬롯 기반 심볼 테이블이다. `Scope`의 slot table에서
@@ -263,7 +275,8 @@ C:\dev\un
   stdout의 `N passed, M failed`를 집계한다. 정상 기준은 **Positive 51 files /
   1638 passed / 0 failed / 0 crashed**, Negative 51 checks 매칭 + 0 documented divergences,
   Known 0이다. runner는 `[FAIL]`이 증가하면 exit 1로 끝난다. (2026-11-23 재측정)
-  그 외 게이트(2026-11-27 실측): `cargo test --release --workspace` 435 passed, differential 102 파일 / 0 차이,
+  그 외 게이트(2026-11-27 실측; 2026-11-28 재측정 반영): `cargo test --release --workspace`
+  451 passed, differential 102 파일 / 0 차이,
   `.unbc` 왕복 Positive 51/51 + Negative 42 identical(9 skip), compile-check 42/0, exe-diff 78/0,
    edge-fuzz 7 케이스 / 0 차이, JIT strict canary 5/5, opt-in `scripts/gowait-parallel.ps1` 9/9.
 - `test/negative/manifest.txt`는 `path|expected exit|expected substring` 행으로

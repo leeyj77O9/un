@@ -147,8 +147,9 @@ Known failures: 0 still failing, 0 unexpectedly passing
 Overall exit code: 0
 ```
 
-`cargo test --release --workspace` covers the Rust side (435 tests as of 2026-11-27:
-nrt 97 + nrt scheduler_spike 5 + unvm lib 301 + un bin 24 + playground 8, including
+`cargo test --release --workspace` covers the Rust side (451 tests as of 2026-11-28;
+the 2026-11-27 value was 435:
+nrt 98 + nrt scheduler_spike 5 + unvm lib 312 + un bin 28 + playground 8, including
 the JIT entry-map isolation, repeated-native-call, sandbox path-confinement, and
 generic-type semantic-token regression guards). Additional runners compare
 execution shapes: `scripts/differential.ps1` runs every manifest file with
@@ -160,11 +161,13 @@ Compile Mode (42 passed, 0 failed); and `scripts/exe-diff.ps1` byte-compares
 plain no-VM and `--embed` executables against `un run` (78 passed, 0 failed).
 `scripts/edge-fuzz.ps1` runs cross-lane edge cases across VM/JIT/Compile/Python/Node
 (7 cases, 0 mismatches); `UV_JIT=2` strict canary covers five JIT fixtures (5/5).
-A separate opt-in-only gate, `scripts/gowait-parallel.ps1`, runs the `un build --parallel`
-plain-native executable against `test/parallel/manifest.txt` (9/9 as of 2026-11-27)
-and compares normalized `RESULT|` results, exit codes and error strings. It is opt-in
-only: `un run` (VM), `un native` (Vm mode), `un build --embed` and `un check` keep the
-default deferred `go`/`wait` behaviour (there is no VM parallel option), so the eight
+A separate opt-in-only gate, `scripts/gowait-parallel.ps1`, runs a plain-native
+executable against `test/parallel/manifest.txt` (9/9 as of 2026-11-27)
+and compares normalized `RESULT|` results, exit codes and error strings. It remains opt-in
+as a gate, but plain `un build` now runs `go`/`wait` in parallel by default (D-101,
+`e95c693`); the flag is only needed to switch `flow`/`pool`/`atomic` to thread-backed
+handles. `un run` (VM), `un native` (Vm mode), `un obj`, `un build --embed` and `un check`
+keep the deferred `go`/`wait` behaviour (there is no VM parallel option), so the eight
 default gates above are unchanged.
 
 All previously known failures are fixed: negative-step slicing, `upper_bound`,

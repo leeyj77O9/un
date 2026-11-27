@@ -70,7 +70,7 @@ plain `un build`도 임의의 annotated 클래스를 지원한다(클래스는 T
 
 2026-11-27 기준 재측정: compile-check 42 passed / 0 failed
 (`test/compile/*.un` 19 + untyped 1 + `test/compile/errors/*.un` 22),
-exe-diff 78 passed / 0 failed, `cargo test --release --workspace` 435 passed.
+exe-diff 78 passed / 0 failed, `cargo test --release --workspace` 451 passed.
 
 `scripts\exe-diff.ps1`은 **exe 검증**을 담당한다 — `test/compile/*.un`을 `un build --embed`로
 링크한 exe와, `test/compile/build/*.un`(plain native 빌드 가능 프로그램만 두는 디렉터리)을
@@ -93,6 +93,9 @@ plain exe 회귀를 잡을 수 있다.
   기본 lowering은 `parallel = false`로 deferred cooperative 경로를 유지하며,
   `flow`/`pool`/`atomic`의 병렬 진입점도 opt-in 전용이다. `un run`/`un native`에는
   병렬 옵션이 없다.
+  (각주 — D-101/`e95c693`로 **plain build는 플래그 없이 기본 병렬**로 전환됐다. 위 문구는
+  `--parallel` 도입 당시 historical 상태이며, deferred는 `un run`/`un native`/`un obj`/
+  `--embed`에만 남았다.)
 - `list[int]`/`list[float]`: 리터럴(`[1, 2, 3]`), 파라미터/렛/대입, `for v in xs` 또는
   `for v in [1, 2, 3]`(리터럴 직접 반복),
   호출 인자/반환(`-> list[int]`), `io.write(xs)` 네이티브 출력까지 지원한다.

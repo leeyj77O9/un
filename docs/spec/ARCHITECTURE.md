@@ -21,12 +21,14 @@ and `docs/project/REFACTOR_LOG.md` records what landed.
                                                         native::* (io, fs, re, math, ...)
 ```
 
-The default runtime is single-threaded and cooperative: `go`/`wait`, `pool` and
-`lock` all execute on the calling thread (see `docs/project/DECISIONS.md`
-D-012, D-054). The opt-in `un build --parallel` (plain build only) is the sole
-exception: TIR `MakeClosure`/`Await` with `parallel = true` calls `unrt_go`/
-`unrt_wait` on a thread pool, while the default path keeps deferred cooperative
-execution. `flow`/`pool`/`atomic` parallel entry points are opt-in only.
+On the interpreter path (`un run`, `un native`, also `un obj` and `un build --embed`)
+the runtime is single-threaded and cooperative: `go`/`wait`, `pool` and `lock` all
+execute on the calling thread (historical basis: `docs/project/DECISIONS.md`
+D-012, D-054). **As of D-101 (`e95c693`) the default plain no-VM `un build` is the
+exception**: its TIR `MakeClosure`/`Await` carries `parallel = true` and calls
+`unrt_go`/`unrt_wait` on a thread pool, with no flag required. `--parallel`/
+`UN_PARALLEL=1` are retained but now only gate the thread-backed `flow`/`pool`/
+`atomic` shims. VM-facing lowering keeps deferred cooperative execution.
 
 ## 2. Pipeline
 
@@ -242,7 +244,7 @@ them.
 | `scripts/edge-fuzz.ps1` | cross-lane fuzz (VM/JIT/Compile/exe/Python/Node) — 7 checks, 0 failures |
 | `UV_JIT=2` strict canaries | 5 fixtures across 3 CI steps (`test/jit/strict*.un`: Int, Float, collections, class, ops), all pass |
 | `scripts/bench.ps1` | warm-up + repetitions + statistics (min/median/mean/max/stddev/ops) |
-| `cargo test --release --workspace` | 435 tests (nrt 97 + nrt scheduler_spike 5 + lib 301 + un bin 24 + playground 8; lexer, parser, compiler, runtime, VM, native, net/redirects + JIT/sandbox regression guards) |
+| `cargo test --release --workspace` | 451 tests (nrt 98 + nrt scheduler_spike 5 + lib 312 + un bin 28 + playground 8; lexer, parser, compiler, runtime, VM, native, net/redirects + JIT/sandbox regression guards) |
 
 The build is release-only and requires the GNU toolchain:
 

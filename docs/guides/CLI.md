@@ -221,7 +221,8 @@ Same program translated to the register plan the VM actually executes
 | (unset) | default: the embedded Cranelift JIT is enabled for the eligible Int/Float subset |
 | `UV_JIT=0` | interpreter only (used by `scripts/differential.ps1` to compare JIT on/off byte-for-byte) |
 | `UV_JIT=2` | strict canary: the process exits with code 2 if any JIT-eligible proto falls back to the interpreter (used in CI to catch JIT regressions) |
-| `UN_PARALLEL=1` | set by the generated driver of a plain `un build --parallel` exe before `un_main`: enables real `go`/`wait` parallelism and thread-backed `flow`/`pool`/`atomic` handles. Unset on the default path (deferred cooperative) |
+| `UN_PARALLEL=1` | set by the generated driver of a plain `un build` exe before `un_main`: switches `flow`/`pool`/`atomic` to thread-backed handles. Plain builds now run `go`/`wait` in parallel by default (D-101), so the flag is no longer needed for `go`/`wait`; unset on the `un run`/`un native`/`un obj`/`--embed` paths (deferred cooperative) |
+| `UV_TIR_SSA=1` | opt-in TIR cleanup pass (`rust/src/ir_opt.rs`): unreachable/dead-store cleanup and constant propagation. Off by default; no `Op`/`.unbc` change and no performance claim |
 
 ## Experimental (in development, may change)
 
@@ -293,13 +294,15 @@ runtime statically). Embed mode works for **any** Un program — classes,
 collections, IO, string interpolation — and produces a single self-contained
 executable. See `docs/compile/OBJ_MILESTONES.md`.
 
-**`--parallel` (plain builds only).** With this flag the generated plain-exe
-driver sets `UN_PARALLEL=1` before `un_main`: `go`/`wait` run on real worker
-threads, and `flow`/`pool`/`atomic` handles use thread-backed variants instead of
-the default `RefCell` shim. `un run`, `un native`, `--embed` and plain builds
-without the flag are unaffected and keep deferred cooperative semantics. The
-flag is mutually exclusive with `--embed`: using both prints
-`un build: --parallel requires a plain build; drop --embed` and exits 2.
+**`--parallel` (plain builds only, retained but optional).** Plain `un build`
+executables run `go`/`wait` on real worker threads **by default** (`e95c693`, D-101).
+The flag still sets `UN_PARALLEL=1` in the generated driver and now only switches
+`flow`/`pool`/`atomic` handles to thread-backed variants instead of the `RefCell` shim;
+it is **not required for `go`/`wait` any more**. `un run`, `un native`, `un obj`
+and `--embed` keep deferred cooperative semantics. The flag remains mutually
+exclusive with `--embed`: using both prints
+`un build: --parallel requires a plain build; drop --embed` and exits 2. The
+earlier opt-in-only description is historical (D-099).
 
 **Build cache (TOOL1).** Successful builds are cached under
 `%TEMP%\un-build-cache-v1` (the OS temp directory; no build artifacts are
@@ -312,6 +315,12 @@ and replays the `skipped:` warnings and rustc diagnostics captured on the miss,
 so stdout, stderr and exit code are the same as a fresh build. Set
 `UV_BUILD_CACHE=0` (also `off` or `false`) to disable
 the cache and always rebuild. Removing the cache directory is safe.
+
+**(2026-11-28, `a24d262`)** The key now records one digest **per inlined user-module
+fragment** (identity + digest) instead of a single digest of the whole inlined blob,
+with the graph persisted beside the cached exe. Editing an unrelated module keeps
+cache hits; full incremental module recompilation remains blocked on the
+compiler/linker split.
 
 ### `un lsp`
 
@@ -387,15 +396,16 @@ Implemented requests:
 
 The adapter emits `terminated` and `exited` events when the child finishes.
 
-**Phase-1 limits (no silent success):** there are no VM pause/step hooks and
-no DWARF/native debug symbols yet. `stackTrace`, `scopes`, `variables`,
-`continue`, `next`, `stepIn`, `stepOut`, `pause`, `evaluate`, `setExpression`,
-`setExceptionBreakpoints`, `setFunctionBreakpoints`, `exceptionInfo`, `source`,
-`restart` and `attach` all answer with `success: false` and an explicit
-`unsupported in bytecode-only DAP phase 1` message. Breakpoints are a static
-mapping check only — they are never "hit", and no execution is stopped on
-them. Native/DWARF debugging and real pause/inspection are deferred to a later
-phase. Diagnostics from the adapter itself go to stderr.
+**Phase-2 support (no silent success):** `stackTrace`, `scopes` and `variables`
+read the current VM frame, scope slots and globals; `continue`, `next`, `stepIn`,
+`stepOut` and `pause` operate at bytecode-PC granularity (`9ff043f`, D-101).
+Breakpoints are verified against `.unbc` source maps and now actually stop execution.
+The phase-1 wording that listed all of these as unsupported is historical.
+**Phase-3 limits:** native/DWARF symbols and expression evaluation remain
+unsupported — `evaluate`, `setExpression`, `setExceptionBreakpoints`,
+`setFunctionBreakpoints`, `exceptionInfo`, `source`, `restart` and `attach` answer
+with `success: false` and an explicit `unsupported in bytecode-only DAP phase 2`
+message. Diagnostics from the adapter itself go to stderr.
 
 ## Implementation notes
 

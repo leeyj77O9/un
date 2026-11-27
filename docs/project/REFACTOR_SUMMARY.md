@@ -77,7 +77,7 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 | Gate | Result |
 | --- | --- |
 | `cargo build --release` | 0 errors, **0 warnings** |
-| `cargo test --release --workspace` | **435 passed / 0 failed** (nrt 97 + nrt scheduler_spike 5 + lib 301 + un bin 24 + playground 8; includes P05/P02B/P03/P04/P06/P07 unit tests + 5 NRT tests from TD-54/55/56) |
+| `cargo test --release --workspace` | **451 passed / 0 failed** (nrt 98 + nrt scheduler_spike 5 + lib 312 + un bin 28 + playground 8; includes P05/P02B/P03/P04/P06/P07 unit tests + 5 NRT tests from TD-54/55/56 + ANNA/CONSTGEN/IR/DAP2/INCR2 unit tests) |
 | `scripts/test.ps1` | Positive **51 files / 1638 passed** / 0 failed / 0 crashed; Negative **51 matched / 0 divergences**; Known **0**; exit **0** |
 | `scripts/differential.ps1` | **102 files, 0 differences** (JIT on vs off, byte-identical) |
 | `scripts/unbc-roundtrip.ps1 -IncludeNegative` | Positive **51/51**; Negative compilable **42/42** identical (+ 9 compile-rejected skip) |
@@ -90,6 +90,12 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 > BIG 구현 커밋(BIG-01 `4a4eb25`/`0ae845d`, BIG-02 `5399880`/`c1bb1ef`, BIG-03
 > `fe959eb`/`3c80a18`; HEAD `3c80a18`) 이후 이번 세션에서 재실행해 확인한 값이다.
 > 9게이트 green, JIT strict canary 5/5. 이전 스냅샷 수치는 historical 보존한다.
+>
+> **(2026-11-28 각주 — ANNA/CONSTGEN/IR/DAP2/INCR2 커밋 후 재실행 확인)** 위 2026-11-27
+> 각주의 **435 passed**는 historical 스냅샷으로 보존한다. 현재 HEAD `a24d262` 실측은
+> **451 passed / 0 failed**(nrt 98 + 5 + 312 + 28 + 8)이며 build 오류 0/경고 0, 9게이트
+> green, strict canary 5/5, DAP 스모크 3종 PASS, `UV_TIR_SSA=1` 동치,
+> const generic no-VM 3/7 확인. 이 문서 갱신 세션은 게이트를 재실행하지 않았다.
 
 ## Intentionally not done / known limits
 
@@ -125,7 +131,7 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 | `docs/project/PROJECT_AUDIT.md` | Audit findings (S1/S2/S3) with fix mapping |
 | `docs/project/REFACTOR_LOG.md` | Per-pass verification records |
 | `docs/project/TECHNICAL_DEBT.md` | Debt register (open items + closed summary) |
-| `docs/project/DECISIONS.md` | D-001 … D-100, append-only (D-099 = 기본 deferred 유지 + `un build --parallel` opt-in 병렬; D-100 = BIG-01/02/03 구현 반영) |
+| `docs/project/DECISIONS.md` | D-001 … D-101, append-only (D-099 = 기본 deferred 유지 + `un build --parallel` opt-in 병렬 — historical, D-101에서 안 A 승인; D-100 = BIG-01/02/03 구현 반영; D-101 = 안 A 기본 병렬 전환 + 후속 구현 반영) |
 | `docs/spec/BYTECODE.md` | `.unbc` format specification |
 | `docs/guides/TEST_GUIDE.md` | Test authoring and runner guide |
 | `docs/guides/BENCHMARK_GUIDE.md` | Benchmark methodology and caveats |

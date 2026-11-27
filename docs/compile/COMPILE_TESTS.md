@@ -11,7 +11,7 @@
 | `un check` / `un native` 기존 회귀 (`scripts/test.ps1`) | **green** — Positive 51 files / 1638 passed / 0 failed / 0 crashed, Negative 51 matched / 0 documented divergences, Known 0 |
 | `scripts/differential.ps1` (UV_JIT=0 vs JIT 바이트 비교) | **green** — 102 files, 0 differences |
 | `scripts/unbc-roundtrip.ps1 -IncludeNegative` | **green** — positive 51/51 identical, 0 mismatched (negative 42 identical + 9 skipped(compile-rejected)) |
-| `cargo test --release --workspace` | **green** — 435 passed (nrt 97 + nrt scheduler_spike 5 + lib 301 + un bin 24 + playground 8), 0 failed |
+| `cargo test --release --workspace` | **green** — 451 passed (nrt 97 + nrt scheduler_spike 5 + lib 312 + un bin 28 + playground 8), 0 failed |
 | `scripts/compile-check.ps1` (compile-mode cross-validation) | **green** — 42 passed, 0 failed |
 | `scripts/exe-diff.ps1` (exe ↔ `un run` 바이트 비교) | **green** — 78 passed, 0 failed |
 | `un native` 바이너리 정확성 (native 실행 vs interpreter 실행) | **검증됨** — typed_pass.un, loop/recursion/collatz 벤치필, div-zero·재귀 bail 경로 포함 |

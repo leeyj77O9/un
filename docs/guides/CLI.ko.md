@@ -220,7 +220,8 @@ fold 하므로 단순한 프로그램은 영향이 없습니다.)
 | (없음) | 기본값: 적격 Int/Float 부분집합에 임베디드 Cranelift JIT 활성화 |
 | `UV_JIT=0` | 인터프리터만 사용 (`scripts/differential.ps1`이 JIT on/off를 바이트 단위로 비교할 때 사용) |
 | `UV_JIT=2` | strict canary: JIT 적격 proto가 하나라도 인터프리터로 fallback 되면 프로세스가 종료 코드 2로 죽는다 (CI의 JIT 회귀 감지용) |
-| `UN_PARALLEL=1` | plain `un build --parallel` 실행형이 생성 드라이버에서 `un_main` 호출 전에 설정한다. 실제 `go`/`wait` 병렬과 thread-backed `flow`/`pool`/`atomic` 핸들을 활성화한다. 기본 경로에서는 설정되지 않으며 deferred cooperative로 동작 |
+| `UN_PARALLEL=1` | plain `un build` 실행형이 생성 드라이버에서 `un_main` 호출 전에 설정한다. `flow`/`pool`/`atomic` 핸들을 thread-backed로 전환한다. plain build는 D-101부터 `go`/`wait`를 기본 병렬로 실행하므로 이 플래그는 `go`/`wait`에 불필요하다. `un run`/`un native`/`un obj`/`--embed` 경로에서는 설정되지 않으며 deferred cooperative로 동작 |
+| `UV_TIR_SSA=1` | opt-in TIR 정리 pass(`rust/src/ir_opt.rs`): 도달 불가·dead-store 정리와 상수 전파. 기본 off이며 `Op`/`.unbc` 변경·성능 주장 없음 |
 
 ## 실험적 (개발 중, 변경될 수 있음)
 
@@ -277,13 +278,14 @@ traceback을 네이티브로 실행합니다. 동적 `Any`/Union, 시간 기반 
 동작하며, 단일 자체 완결 실행형을 만듭니다. 자세한 것은
 `docs/compile/OBJ_MILESTONES.md`를 참고하세요.
 
-**`--parallel` (plain build 전용).** 이 플래그를 쓰면 생성된 드라이버가 `un_main`
-호출 전에 `UN_PARALLEL=1`을 설정합니다. `go`/`wait`가 실제 워커 스레드에서 실행되고
-`flow`/`pool`/`atomic` 핸들이 기본 `RefCell` shim 대신 thread-backed 형태를 씁니다.
-`un run`, `un native`, `--embed` 및 플래그 없는 plain build는 영향 없이 deferred
-cooperative 의미론을 유지합니다. `--embed`와 상호배제이며, 함께 쓰면
+**`--parallel` (plain build 전용, 유지되지만 선택 사항).** plain `un build` 실행형은
+`e95c693`(D-101)부터 `go`/`wait`를 **기본적으로** 실제 워커 스레드에서 실행합니다.
+플래그는 여전히 생성 드라이버에서 `UN_PARALLEL=1`을 설정하지만 이제 `flow`/`pool`/`atomic`
+핸들을 `RefCell` shim 대신 thread-backed로 전환하는 데만 쓰이며 **`go`/`wait`에는
+필요하지 않습니다**. `un run`, `un native`, `un obj`, `--embed`는 deferred cooperative
+의미론을 유지합니다. `--embed`와의 상호배제는 유지되어 함께 쓰면
 `un build: --parallel requires a plain build; drop --embed` 메시지를 출력하고 exit 2로
-끝납니다.
+끝납니다. 기존 opt-in 전용 서술은 D-099 historical 문구입니다.
 
 **빌드 캐시.** 성공한 빌드는 `%TEMP%\un-build-cache-v1`(OS temp 디렉터리; 저장소에는
 산출물을 추가하지 않음)에 캐시됩니다. 캐시 키에는 소스 바이트(인라인된 사용자 모듈 포함),
@@ -293,6 +295,11 @@ target triple, rustc·링커·`un.exe`·정적 런타임 라이브러리(`libnrt
 `skipped:` 경고와 rustc 진단을 재생하므로 stdout/stderr/exit code가 새 빌드와 같습니다.
 `UV_BUILD_CACHE=0`(또는 `off`, `false`)로 끄고 항상 재빌드할 수 있으며, 캐시 디렉터리를
 지워도 안전합니다.
+
+**(2026-11-28, `a24d262`)** 캐시 키가 inline blob 전체의 단일 digest 대신 **사용자 모듈
+조각별 digest**(identity + digest)를 기록하며 그래프를 캐시된 exe 옆에 보관합니다.
+무관한 모듈을 수정해도 캐시 hit가 유지되고, 완전 증분 모듈 재컴파일은 컴파일러/링커
+분리 대기로 blocked입니다.
 
 ### `un lsp`
 
@@ -362,14 +369,15 @@ Compile Mode 진단은 옵트인입니다. 컴파일 모드는 모든 함수에 
 
 자식 프로세스가 끝나면 `terminated`와 `exited` 이벤트를 보냅니다.
 
-**1단계 한계 (거짓 성공 없음):** 아직 VM 일시정지/스텝 훅과 DWARF/네이티브 디버그
-심볼이 없습니다. `stackTrace`, `scopes`, `variables`, `continue`, `next`,
-`stepIn`, `stepOut`, `pause`, `evaluate`, `setExpression`,
-`setExceptionBreakpoints`, `setFunctionBreakpoints`, `exceptionInfo`, `source`,
-`restart`, `attach`는 모두 `success: false`와 명시적인
-`unsupported in bytecode-only DAP phase 1` 메시지로 응답합니다. 중단점은 정적
-매핑 검사일 뿐이며 실제로 "적중"하거나 실행을 멈추지 않습니다. 네이티브/DWARF
-디버깅과 실제 일시정지·검사는 다음 단계로 보류됩니다. 어댑터 자체 진단은
+**2단계 지원 (거짓 성공 없음):** `stackTrace`, `scopes`, `variables`는 현재 VM 프레임·
+스코프 슬롯·전역을 읽고, `continue`/`next`/`stepIn`/`stepOut`/`pause`는 bytecode PC
+단위로 동작합니다(`9ff043f`, D-101). 중단점은 `.unbc` source map으로 검증되며 이제
+실제로 "적중"해 실행을 멈춥니다. 이들을 모두 unsupported로 적었던 1단계 서술은
+historical입니다.
+**3단계 한계:** 네이티브/DWARF 심볼과 표현식 평가는 여전히 미지원이며 `evaluate`,
+`setExpression`, `setExceptionBreakpoints`, `setFunctionBreakpoints`, `exceptionInfo`,
+`source`, `restart`, `attach`는 `success: false`와 명시적인
+`unsupported in bytecode-only DAP phase 2` 메시지로 응답합니다. 어댑터 자체 진단은
 stderr로 나갑니다.
 
 ## 구현 참고
