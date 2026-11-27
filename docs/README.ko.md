@@ -215,7 +215,12 @@ io.write(x.value)       # 42
 - enum 이름·variant·페이로드가 모두 같으면 `==`가 참이며 dict 키로도 쓸 수 있다.
 - `match x { Test.a(v) -> v, Test.b(v) -> v, _ -> 0 }`로 페이로드를 분해할 수 있다.
 - 필드 타입은 `un check`에서 정적으로 검사하고, `un run`에서는 타입을 지운다.
-- 데이터 variant가 있는 enum은 Compile Mode의 VM 경로로 실행된다(no-VM `un build`는 미지원).
+- 데이터 variant가 있는 enum은 no-VM `un build`에서도 동작한다. `Enum.variant(v)`는
+  `__un_variant`/`value` 필드를 가진 합성 클래스로 낮아져 일반 네이티브 클래스
+  메타데이터로 등록되고, 기존 `unrt_*` ABI로 `match` 분해가 수행된다
+  (`test/compile/build/variant_pattern.un`이 plain-build 회귀 테스트다).
+  과정 기록: 2026-11-23 문서 통합 당시에는 VM 경로만 지원된다고 적었으나,
+  plain-build 지원은 2026-11-25에 완료됐다(`3d1e707`, `bbde8b9`, `2f61e1d`).
 
 범위 연산자 `..`는 반개구간이고 값을 즉시 만들지 않는다. 우선순위는 덧셈과 비교
 사이에 있어 `1 + 2..10`은 `(1 + 2)..10`이다. 경계는 정수 또는 정수값을 가진

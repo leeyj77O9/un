@@ -220,8 +220,13 @@ io.write(x.value)       # 42
   work as dictionary keys.
 - `match x { Test.a(v) -> v, Test.b(v) -> v, _ -> 0 }` destructures the payload.
 - Field types are checked statically by `un check` and erased by `un run`.
-- Enums with data variants execute through the Compile Mode VM path; the
-  no-VM `un build` path does not support them.
+- Data-carrying variants work on the no-VM `un build` path too: `Enum.variant(v)`
+  lowers to a synthetic class with `__un_variant` and `value` fields, registered
+  through the normal native class metadata and matched with the existing `unrt_*`
+  ABI (`test/compile/build/variant_pattern.un` is a plain-build regression).
+  Historical note: the 2026-11-23 docs consolidation recorded these enums as
+  VM-only; plain-build support was completed on 2026-11-25 (`3d1e707`, `bbde8b9`,
+  `2f61e1d`).
 
 The `..` operator builds a half-open range and does not materialize the values
 eagerly. Its precedence sits between addition and comparison, so `1 + 2..10`
