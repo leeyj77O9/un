@@ -84,7 +84,7 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 | `test/test_suite.un` | **109 passed / 0 failed** |
 | `scripts/compile-check.ps1` | **42 passed / 0 failed** |
 | `scripts/exe-diff.ps1` | **78 passed / 0 failed** |
-| `scripts/bench.ps1 -Group all -Report` | 6 lanes (unvm/unjit/python/node/unnative/unbuild) self-validate; `BENCHMARK.md` regenerated per run (생성 시점 커밋 명시); Un JIT/Python geomean **3.688x** (`BENCHMARK.md`, 재생성 **2026-11-25 18:57:42 +09:00**, 커밋 **088973b** 기준; 과거 표기 18:51/`180d3db`는 당시 스냅샷) |
+| `scripts/bench.ps1 -Group all -Report` | 6 lanes (unvm/unjit/python/node/unnative/unbuild) self-validate; `BENCHMARK.md` regenerated per run (생성 시점 커밋 명시); Un JIT/Python geomean **3.552x** (`BENCHMARK.md`, 재생성 **2026-11-27 05:30:10 +09:00**, 커밋 **9526cbb** 기준; 2026-11-25 18:57:42/`088973b`/3.688x 및 18:51/`180d3db`는 당시 스냅샷) |
 
 ## Intentionally not done / known limits
 

@@ -328,8 +328,9 @@ Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일�
   빈 컬렉션 리터럴, `list.clear()`/`list.resize()`까지 네이티브로 지원한다.
   제네릭 컬렉션 타입(`list[str]`, `list[bool]`, `dict[int, str]`,
   `dict[str, ClassName]` 등)은 elem kind를 TIR에 명시해 plain build에서도 네이티브로
-  컴파일된다. 중첩 리스트의 element는 불투명 핸들로 취급되어 내부 인덱싱·연산은
-  lowering하지 않는다.
+  컴파일된다. 중첩 리스트도 element kind를 `ObjElem::List { depth, leaf }`로
+  유지해 `xs[0][1]` read/write까지 plain exe에서 lowering된다
+  (`docs/compile/OBJ_MILESTONES.md`).
 - `un build --parallel <file.un> [-o out.exe]`는 plain build 전용 opt-in이다:
    `go`/`wait`를 실제 워커 스레드에서 실행하고 `flow`/`pool`/`atomic` 핸들을
    thread-backed로 승격한다(생성된 드라이버가 `UN_PARALLEL=1` 설정). 플래그가 없으면
@@ -428,9 +429,11 @@ exe 동치 검증 78/0, edge-fuzz 7 케이스 / 0 차이, JIT strict canary 5/5�
 입력·알고리즘·측정 절차로 반복 측정하고, 결과를
 `bench/results/<timestamp>/results.csv`, `results.json`, `results.md`에 저장한다.
 `scripts\bench-report.ps1`은 결과를 `bench/report.html`로 변환하고 `-Gate`로 회귀를 검사한다.
-2026-11-25 18:57:42 +09:00(커밋 `088973b`)에 생성된 보고서의 Un JIT/Python 기하평균은
-**3.688x**이며, 새 워크로드 `dict_str5000`(문자열 키 dict 삽입·조회), `bytes_ops`(bytes 모듈 왕복),
-`slice_ops`(리스트 슬라이스 읽기·할당)이 포함되어 있다.
+2026-11-27 05:30:10 +09:00(커밋 `9526cbb`)에 생성된 보고서의 Un JIT/Python 기하평균은
+**3.552x**, Un JIT/Node.js는 **0.051x**이며, 워크로드 `dict_str5000`(문자열 키 dict
+삽입·조회), `bytes_ops`(bytes 모듈 왕복), `slice_ops`(리스트 슬라이스 읽기·할당)이
+포함되어 있다. (당시 스냅샷: 2026-11-25 18:57:42 +09:00, `088973b` 보고서는
+CPython 대비 3.688x, Node.js 대비 0.054x였다.)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench.ps1 -Group all

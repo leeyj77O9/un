@@ -101,6 +101,11 @@ plain exe 회귀를 잡을 수 있다.
   거부되던 타입도 NRT의 핸들 기반 컬렉션에 그대로 담긴다. 중첩 리스트
   (`list[list[int]]`)도 element kind를 유지해 `xs[0][1]` read/write가 lowering된다
   (`ObjElem::List { depth, leaf }`).
+  > 각주 (2026-11-27): 위 중첩 리스트 문장은 현재 구현 상태다. 근거는
+  > `rust/src/tir.rs`의 `ObjElem::List { depth, leaf }`·`list_elem`·`tir_of_elem`과
+  > `expr_ty(ListGet)`/`validate_stmt(ListSet)`, `rust/src/natcode.rs`의 `ListGen`
+  > unbox 경로다. `docs/compile/COMPILE_PROGRESS.md`의 "다음 작업 (v3 후보)" 1번은
+  > 과거 스냅샷이며 현재 상태와 다르다.
   **인덱싱**: `xs[i]` read, `xs[i] = v` write(음수 인덱스 wrap), 범위 밖이면
   Obj 경로는 user trap `user2`로 프로세스를 종료한다(`un run`은 exit 1 + traceback).
 - `list[class]`: `list[int]`/`list[float]`와 같은 모든 위치(리터럴, 파라미터/렛/대입,
@@ -268,6 +273,12 @@ plain exe 회귀를 잡을 수 있다.
 - VM이 필요한 나머지 기능(`--allow-dynamic`으로 허용된 동적 타입, 모듈 전역 효과
   등)은 plain build가 `un build --embed` 안내와 함께 거부한다. 거부된 프로그램이
   조용히 VM을 링크하는 일은 없다.
+  > 각주 (2026-11-27): 위 문장은 초기 제한 목록의 당시 상태다. 현재 `un build`(plain·`--embed`)는
+  > 기본 fully typed mode라 명시적 `any`/Union은 진단으로 거부하고, `--allow-dynamic`을
+  > 붙이면 plain build도 동적 값을 `TirTy::Obj` 핸들로 NRT dynamic dispatch를 통해 실행한다
+  > (`rust/src/tir.rs:829-852`, `rust/src/main.rs:1456`, `docs/guides/COMPILED_LANGUAGE.md`).
+  > 여전히 `--embed`가 필요한 것은 시간 시드 `random`과 단순 대입을 넘어서는 모듈 최상위
+  > 부수 효과 등이다.
 - 드라이버 ABI 주의: `unrt_len`은 raw i64가 아닌 **Obj 핸들**을 반환하고,
   `io.write`는 값 사이에 `" "`를 넣고 마지막에 `"\n"`을 붙인다.
   `unrt_take_error()`는 pending error가 없으면 `0`을 반환한다.

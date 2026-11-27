@@ -269,9 +269,14 @@ by the emitted object, including Str/list/dict, classes (with inheritance),
 exceptions, closures, native modules (`io`, `math`, `iter`, `os`, `sys`, `fs`,
 `codes`, `re`, `time`, `types`), simple user-module imports/globals, and
 byte-identical tracebacks. Default arguments and lambdas (including captured
-and stored-in-list closures) are supported. Programs needing dynamic
-`Any`/union types, time-seeded `random`, or module-level side effects beyond
-simple assignments are rejected with an `un build --embed` hint.
+and stored-in-list closures) are supported. Both plain and `--embed` builds are
+fully typed by default: explicit `Any`/union annotations (and untyped lambda
+parameters) produce a type diagnostic, not an `--embed` hint. Pass
+`--allow-dynamic` to restore dynamic typing — with that flag a plain build also
+runs dynamic `Any`/union values as tagged `TirTy::Obj` handles dispatched by the
+standalone runtime (`rust/src/tir.rs:829-852`, `rust/src/main.rs:1456`).
+Time-seeded `random` and module-level side effects beyond simple assignments
+still require `un build --embed`.
 
 **Entry semantics.** A plain native executable runs **only** the Un `main`
 function (the entry proto, exported as `un_main`): the module's top-level

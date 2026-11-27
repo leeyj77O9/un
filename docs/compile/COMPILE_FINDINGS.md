@@ -84,6 +84,7 @@
 - 사실: Union의 구체 분해·`is` narrowing·match 패턴의 도달 가능 분석이 모두 필요하다. v1에서 잘못 구현하면 거짓 양성으로 정상 프로그램을 거부해 검증 가치를 해친다.
 - 결정(당시): v1은 match arm 타입을 "union 후보 → 그 타입으로 좁혀지는" 정도의 좁히기만 하고(실제: arm body는 scrutinee 타입 그대로 + 패턴 바인딩은 해당 후보 타입), exhaustiveness는 검사하지 않고 v2 항목으로 명문화했다. (`COMPILE_DESIGN.md` §4.6)
 - **해결 (2026-11-19, `dee5ab6`)**: bool은 `true`/`false` arm(또는 wildcard), none은 `none` arm(또는 wildcard), 스칼라/튜플/list/class tag는 `_` wildcard arm을 필수로 하는 match exhaustiveness 분석을 구현했다. 진단의 span은 scrutinee에 붙는다. 픽스처: `test/compile/matches.un`. (Union 구체 분해·`is` narrowing 기반 정밀 분석은 여전히 미구현 — 현재 규칙은 거짓 양성 없이 위 arm 조합만 요구한다.)
+- **현재 상태 각주 (2026-11-27)**: 위 괄호의 "미구현"은 당시 스냅샷이다. `rust/src/typeck.rs:3457-3482`가 union member별 미커버 타입을 진단하고, `is`/`is not` narrowing facts(2954-2994)와 `intersect_ty`/`subtract_ty`(3798-3846)가 분기별 타입을 좁힌다. 위 해결 기록과 진단 문구는 그대로 보존한다.
 
 ## F-015. `/`/`pow` 결과 타입과 인터프리터의 err 객체
 

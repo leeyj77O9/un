@@ -338,9 +338,9 @@ runs in the interpreter with identical semantics.
   assignment, FString and ternary expressions, empty collection literals, and
   `list.clear()` / `list.resize()`. Generic collection types (`list[str]`,
   `list[bool]`, `dict[int, str]`, `dict[str, ClassName]`, ...) also compile
-  natively in a plain build by recording the element kind in TIR; elements of
-  nested lists are opaque handles, so indexing/operations on them are not
-  lowered.
+  natively in a plain build by recording the element kind in TIR. Nested lists
+  keep their element kind as `ObjElem::List { depth, leaf }`, so `xs[0][1]`
+  read/write is lowered for plain exes as well (`docs/compile/OBJ_MILESTONES.md`).
 - `un build --parallel <file.un> [-o out.exe]` is a plain-build-only opt-in: it
    runs `go`/`wait` on real worker threads and promotes `flow`/`pool`/`atomic`
    handles to thread-backed variants (`UN_PARALLEL=1` in the generated driver).
@@ -445,10 +445,12 @@ Benchmarks measure 6 lanes (Un VM, Un JIT, Compile Mode, standalone exe, CPython
 Node.js) with warmup and repeated runs; results go to
 `bench/results/<timestamp>/results.csv`, `results.json`, and `results.md`.
 `scripts\bench-report.ps1` renders `bench/report.html` and checks regressions with
-`-Gate`. The report generated 2026-11-25 18:57:42 +09:00 (commit `088973b`)
-puts Un JIT at a **3.688x geomean over CPython** and includes three new workloads —
-`dict_str5000` (string-key dict inserts/lookups), `bytes_ops` (bytes module round-trips),
-and `slice_ops` (list slice read/assign).
+`-Gate`. The report generated 2026-11-27 05:30:10 +09:00 (commit `9526cbb`)
+puts Un JIT at a **3.552x geomean over CPython** and **0.051x over Node.js**;
+it includes `dict_str5000` (string-key dict inserts/lookups), `bytes_ops`
+(bytes module round-trips), and `slice_ops` (list slice read/assign).
+(Historical snapshot: the 2026-11-25 18:57:42 +09:00 report at `088973b`
+measured 3.688x over CPython and 0.054x over Node.js.)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench.ps1 -Group all

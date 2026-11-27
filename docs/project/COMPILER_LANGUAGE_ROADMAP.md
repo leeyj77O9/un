@@ -17,7 +17,7 @@
 | Compile Mode cross-check | **42/0** |
 | exe-diff (no-VM 동치) | **78/0** |
 | strict canary (`UV_JIT=2`) | **5/5** (Int / Float / collections / class / ops) |
-| Un JIT / Python geomean | **3.688x** (2026-11-25 18:57:42 +09:00, `088973b` 기준) |
+| Un JIT / Python geomean | **3.552x** (2026-11-27 05:30:10 +09:00, `9526cbb` 기준; 3.688x/`088973b`는 당시 스냅샷) |
 
 - **(각주 — 작성 시점 스냅샷 보존)** 2026-11-24/`5d7804c` 기준 이 표는 `cargo test` **315**, compile-check **40/0**, exe-diff **71/0**, geomean **4.428x**(2026-11-24 20:47, `ca47f3f`)였다.당시 "총계 314는 `5d7804c` 커밋 메시지와 일치한다"는 문구도 그 시점 기준이다. crate별 세부는 문서 간 차이가 있었다:
   `docs/README.ko.md`는 nrt 16 + lib 267 + LSP 24 + playground 8,

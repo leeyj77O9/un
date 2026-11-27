@@ -125,8 +125,10 @@
 - `test/test_suite.un`: 109 passed, 0 failed.
 - `scripts/bench.ps1 -Group all`: 6 lanes (Un VM / Un JIT / Compile Mode / standalone
   exe / Python / Node); `scripts/bench-report.ps1`이 `bench/report.html` 생성.
-  전체 결과는 루트 `BENCHMARK.md`(2026-11-25 18:57:42 +09:00, 088973b 재생성;
-  Un JIT/Python geomean 3.688x) 참조. `scripts/compile-bench.ps1`은 상세 비교용.
+  전체 결과는 루트 `BENCHMARK.md`(2026-11-27 05:30:10 +09:00, 9526cbb 재생성;
+  Un JIT/Python geomean 3.552x, Un JIT/Node.js 0.051x) 참조.
+  (당시 스냅샷: 2026-11-25 18:57:42 +09:00, 088973b / 3.688x / 0.054x.)
+  `scripts/compile-bench.ps1`은 상세 비교용.
 
 ## 진행 로그
 
@@ -142,12 +144,23 @@
 2. TIR 인트린직 — class intrinsic (`unrt_*` NRT 런타임 함수; 과거 VM 브릿지는 plain 경로에서 제거), Float math intrinsics, `int(x)`/`float(x)` 언어 cast 인라인.
 3. 실패 테스트 프레임워크 — `test/compile/errors/` + manifest (19 fixtures), `compile-check.ps1`가 `un check`/`un native` 양쪽 exit 1 + 부분문자열 검사.
 4. 벤치마크 compile-mode 열 — `scripts/bench.ps1 -Group native` (fib(24) 정수;
-   현재 기준 un native ≈ 171 ms, un run(VM) ≈ 191 ms, un jit ≈ 1.9 ms,
+   당시 스냅샷: un native ≈ 171 ms, un run(VM) ≈ 191 ms, un jit ≈ 1.9 ms,
    standalone exe ≈ 6 ms). 이전 "unjit ≈ 230 ms" 수치는 JIT 퇴화기
    (AUDIT-001)의 것으로 현재는 유효하지 않다.
+   최신 6레인 `BENCHMARK.md`(2026-11-27 05:30:10 +09:00, 9526cbb)의
+   `native_fib24` 행은 VM 142.02 ms / JIT 133.11 ms / Native 138.46 ms /
+   Exe 0.13 ms다. 하네스·타이밍 방식이 달라 위 compile-bench 수치와 직접
+   비교하지 않는다.
 5. exhaustiveness 검사 — bool/none 은 해당 arm(또는 wildcard) 필수, 그 외 타입은 `_` arm 필수 (F-014 해결). 픽스처 `test/compile/matches.un`.
 
 ## 다음 작업 (v3 후보)
+
+> 각주 (2026-11-27 실측): 아래 1·2번은 당시 v3 후보 기록이며 현재는 모두 구현되어 있다.
+> 1번은 `ObjElem::List { depth, leaf }`(`rust/src/tir.rs`의 `list_elem`/`tir_of_elem`,
+> `expr_ty(ListGet)`/`validate_stmt(ListSet)`)로 중첩 리스트 read/write가 lowering된다
+> (`docs/compile/OBJ_MILESTONES.md` "No-VM plain executable" 섹션).
+> 2번은 `rust/src/typeck.rs:3457-3482`의 union 후보별 미커버 진단과 `is` narrowing
+> (2954-2994, `intersect_ty`/`subtract_ty`)으로 정밀화되었다. 아래 본문은 과거 상태 보존용이다.
 
 1. `list[list[T]]` 중첩 컬렉션의 element 재인덱싱 — element가 불투명 핸들
    (`ObjElem::Obj`)로 취급되어 아직 lowering하지 않는다 (`OBJ_MILESTONES.md`).
