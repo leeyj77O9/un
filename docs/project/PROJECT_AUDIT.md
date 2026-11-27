@@ -204,3 +204,11 @@ mirror. The numbers below are kept as the historical record of the audit run.)
   13 native-layer defects were fixed, the native-layer remaining issues are
   recorded in `docs/project/TECHNICAL_DEBT.md`, and the build/docs tree findings are
   recorded as S2-build and in the decision log (D-067 through D-070).
+
+## 현재 상태 각주 (2026-11-27, historical 본문 보존)
+
+아래 각주는 위 감사 스냅샷(2026-11-16/17)의 본문을 고치지 않고 현재 상태만 덧붙인다.
+
+- **S2-9 / line 110 (per-test timeout)**: 당시 "per-test timeout still open"은 과거 상태다. 현재 `scripts/test.ps1:20-22`에 `-TimeoutSec`(기본 120초)이 있고 `scripts/test.ps1:78-84`가 `WaitForExit` 초과 시 프로세스를 죽이고 합성 exit code 124(`*** TIMEOUT after ...s ***`)를 반환한다.
+- **S2-11 / line 112 (license 누락)**: 당시 "license texts themselves are still missing"은 과거 상태다. 현재 `vendor/cranelift-jit/LICENSE`, `vendor/icache-coherence/LICENSE`, `vendor/region/LICENSE` 3개가 실재하며 `docs/project/TECHNICAL_DEBT.md` TD-31도 Resolved다.
+- **§6 / lines 200-201 ("Nothing in the audit remains open")**: 당시 감사 패스 기준 서술이다. 현재 `docs/project/TECHNICAL_DEBT.md`의 Status 열에는 TD-03(contract-bounded 잔여 누수), TD-08(mitigated `to_vec` 잔여), TD-10(evidence-refresh, 미재구조화), TD-47(won't-fix)처럼 닫혔거나 완화된 계약이 여전히 남아 있고, 잔여 항목 메모(§89-99)도 TD-10/20/21/47을 잔여로 기록한다. 감사 항목 자체의 처리 상태와 별개로 열린 계약이 존재한다.

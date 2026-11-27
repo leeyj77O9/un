@@ -1393,6 +1393,10 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
 - **반환 타입은 계속 거부**: `fn maker() -> func(int) -> int`는 plain build가 거부한다.
   VM이 `-> twice`를 int로 반환하는 기존 버그(`any` 반환에서도 동일)가 있어, native/exe만
   func을 반환하면 byte-identical 계약이 깨진다. `update` 시점에 VM 수정이 선행돼야 한다.
+
+### D-095 후속 각주 (2026-11-27, 반환 타입 구현 완료)
+
+- 위 "반환 타입은 계속 거부"는 2026-11-24 시점 서술이다. `bbde8b9`에서 `fn maker() -> func(int) -> int` 반환이 plain build에서 구현됐다(`TirTy::Lambda(u32::MAX)` 반환, JIT 센티넬 유출은 proto bail로 차단). 회귀 fixture `test/compile/build/func_return.un`, 현행 기능 표 `docs/guides/COMPILED_LANGUAGE.md:220`. historical 결정 본문은 그대로 보존한다.
 ## D-096 | tuple/list 구조분해는 plain build에서 지원, class/variant는 보류 | Accepted
 
 - **배경**: match AOT는 literal/bind/wildcard → guard → or-pattern까지 구현했으나 중첩
@@ -1409,6 +1413,10 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
      named field/spread도 보류.
 - **검증**: `un run` / `un native` / plain `un build` byte-identical. 신규 fixture
   `test/compile/tuple_pattern.un`, `test/compile/build/tuple_pattern.un`.
+
+### D-096 후속 각주 (2026-11-27, class/variant AOT 구현 완료)
+
+- 위 "class/variant pattern은 VM fallback 유지"는 2026-11-24 시점 서술이다. `bbde8b9`에서 `TirPattern::{Class,Variant,Fields}`가 TIR과 `natcode.rs`에 구현되어, 회귀 fixture `test/compile/build/class_pattern.un`(class 타입명 패턴)과 `test/compile/build/variant_pattern.un`(`Enum.variant(v)` payload 패턴)이 plain build에서 동작한다. 현행 기능 표 `docs/guides/COMPILED_LANGUAGE.md:222`. historical 결정 본문은 그대로 보존한다.
 
 ### D-094 후속 (2026-11-24, W-2026-11-24-UNLOADCLEAN)
 - opt-in unload가 `jit_cache::clear_program` 외에 `vm::clear_plan_cache(program_id)`로
