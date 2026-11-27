@@ -1727,6 +1727,11 @@ struct Env {
     /// sides. A variable whose current value is not a known integer constant is
     /// removed here so no false-positive overflow is reported.
     const_ints: HashMap<String, i128>,
+    /// Narrowed types for dotted property paths (`b.v`, `a.b.c`) established
+    /// by an `is` / `is not` test. Keyed by the canonical dotted spelling so a
+    /// field's declared (class-level) type is never mutated: the fact lives in
+    /// the branch's environment only and is discarded by `merge_arms`.
+    path_types: HashMap<String, Ty>,
 }
 
 impl Env {
@@ -1739,6 +1744,7 @@ impl Env {
             terminated: false,
             fixed_width: HashMap::new(),
             const_ints: HashMap::new(),
+            path_types: HashMap::new(),
         }
     }
 
@@ -1751,6 +1757,7 @@ impl Env {
             terminated: self.terminated,
             fixed_width: self.fixed_width.clone(),
             const_ints: self.const_ints.clone(),
+            path_types: self.path_types.clone(),
         }
     }
 
@@ -2999,10 +3006,14 @@ impl<'a> Checker<'a> {
         }
         let lhs = &cond.children[0];
         let rhs = &cond.children[1];
-        let Some(name) = self.narrowing_target(lhs, env) else {
+        let Some(target) = self.narrowing_target(lhs, env) else {
             return;
         };
-        let Some(current) = env.lookup(&name).cloned() else {
+        let current = match &target {
+            NarrowTarget::Name(name) => env.lookup(name).cloned(),
+            NarrowTarget::Path(parts) => self.path_current_ty(env, parts),
+        };
+        let Some(current) = current else {
             return;
         };
         let Some(test) = is_type_rhs(self, rhs) else {
@@ -3026,40 +3037,116 @@ impl<'a> Checker<'a> {
         } else {
             (when_false, when_true)
         };
+        let (name, path) = match target {
+            NarrowTarget::Name(name) => (name, false),
+            NarrowTarget::Path(parts) => (parts.join("."), true),
+        };
         out.push(NarrowFact {
             name,
             when_true,
             when_false,
+            path,
         });
     }
 
     /// Binding narrowed by an `is` / `is not` test. A bare identifier is the
     /// original case. `type(x) is T` narrows `x` too: the runtime `is` operator
     /// accepts the type object returned by `type()`. A locally shadowed
-    /// `type` is not the builtin and is deliberately left alone.
-    fn narrowing_target(&self, lhs: &Node, env: &Env) -> Option<String> {
+    /// `type` is not the builtin and is deliberately left alone. A dotted
+    /// property path rooted at an identifier (`b.v`, `a.b.c`) narrows that
+    /// path when every segment resolves to an annotated class field; the
+    /// declared field type on the class is never mutated.
+    fn narrowing_target(&self, lhs: &Node, env: &Env) -> Option<NarrowTarget> {
         if lhs.kind == NodeKind::Identifier {
-            return Some(self.text_of(lhs));
+            return Some(NarrowTarget::Name(self.text_of(lhs)));
         }
-        if lhs.kind != NodeKind::Call
-            || lhs.children.len() != 2
-            || env.lookup("type").is_some()
+        if lhs.kind == NodeKind::Call
+            && lhs.children.len() == 2
+            && env.lookup("type").is_none()
         {
+            let callee = &lhs.children[0];
+            let args = &lhs.children[1];
+            if callee.kind == NodeKind::Identifier
+                && self.text_of(callee) == "type"
+                && args.kind == NodeKind::Tuple
+                && args.children.len() == 1
+                && args.children[0].kind == NodeKind::Identifier
+            {
+                return Some(NarrowTarget::Name(self.text_of(&args.children[0])));
+            }
             return None;
         }
-        let callee = &lhs.children[0];
-        if callee.kind != NodeKind::Identifier || self.text_of(callee) != "type" {
+        let parts = self.path_parts(lhs)?;
+        if parts.len() < 2 || self.path_current_ty(env, &parts).is_none() {
             return None;
         }
-        let args = &lhs.children[1];
-        if args.kind != NodeKind::Tuple || args.children.len() != 1 {
+        Some(NarrowTarget::Path(parts))
+    }
+
+    /// Split a property access rooted at a bare identifier into its canonical
+    /// dotted spelling (`b`, `b.v`, `a.b.c`). The dotted spelling doubles as
+    /// the lookup key in `Env::path_types`. Anything else — calls, indexing,
+    /// optional chaining, non-identifier members — is deliberately ignored so
+    /// no false fact is ever recorded.
+    fn path_parts(&self, node: &Node) -> Option<Vec<String>> {
+        if node.op == Some(TokenType::QuestionDot) {
             return None;
         }
-        let arg = &args.children[0];
-        if arg.kind != NodeKind::Identifier {
+        if node.kind == NodeKind::Identifier {
+            return Some(vec![self.text_of(node)]);
+        }
+        if node.kind != NodeKind::Property || node.children.len() != 2 {
             return None;
         }
-        Some(self.text_of(arg))
+        let member = &node.children[1];
+        if member.kind != NodeKind::Identifier {
+            return None;
+        }
+        let mut parts = self.path_parts(&node.children[0])?;
+        parts.push(self.text_of(member));
+        Some(parts)
+    }
+
+    /// Static type of a dotted path, resolved through annotated class fields.
+    /// A previously narrowed type in `env` wins; otherwise the receiver must
+    /// be a class instance and every field segment must carry a concrete
+    /// annotation. An unannotated (`Unknown`) field is left alone.
+    fn path_current_ty(&self, env: &Env, parts: &[String]) -> Option<Ty> {
+        if let Some(ty) = env.path_types.get(&parts.join(".")) {
+            return Some(ty.clone());
+        }
+        let mut ty = env.lookup(&parts[0])?.clone();
+        for seg in &parts[1..] {
+            let Ty::Class(class) = &ty else {
+                return None;
+            };
+            let field = self.raw_class_field(class, seg)?;
+            if matches!(field, Ty::Unknown) {
+                return None;
+            }
+            ty = field;
+        }
+        Some(ty)
+    }
+
+    /// Class-field lookup that preserves `Ty::Unknown` (unannotated field)
+    /// instead of collapsing it to `Any` like `class_field` does. Used only
+    /// to decide whether a path is safe to narrow.
+    fn raw_class_field(&self, class_name: &str, name: &str) -> Option<Ty> {
+        let mut current = Some(class_name.to_string());
+        let mut seen = Vec::new();
+        while let Some(class) = current {
+            if seen.iter().any(|c| c == &class) {
+                return None;
+            }
+            seen.push(class.clone());
+            let info = self.classes.get(&class)?;
+            if let Some(field) = info.fields.get(name) {
+                return Some(field.clone());
+            }
+            current = info.bases.first().cloned();
+        }
+        None
     }
 
     fn check_if(&mut self, node: &'a Node, env: &mut Env) {
@@ -3921,19 +4008,34 @@ fn ty_covers(covered: &Ty, scrut: &Ty) -> bool {
     covered == scrut
 }
 
+/// What an `is` / `is not` test narrows: a variable name or a dotted
+/// property path rooted at a variable name.
+#[derive(Clone)]
+enum NarrowTarget {
+    Name(String),
+    Path(Vec<String>),
+}
+
 /// One fact recovered from a condition: `name` is `when_true` when the
-/// condition holds and `when_false` when it does not.
+/// condition holds and `when_false` when it does not. `path` selects the
+/// dotted-path slot in `Env` instead of a variable scope slot.
 #[derive(Clone)]
 struct NarrowFact {
     name: String,
     when_true: Ty,
     when_false: Ty,
+    path: bool,
 }
 
 fn apply_narrow(env: &mut Env, facts: &[NarrowFact], positive: bool) {
     for fact in facts {
         let ty = if positive { &fact.when_true } else { &fact.when_false };
-        env.set_existing(&fact.name, ty.clone());
+        if fact.path {
+            // Never mutate the class-level field type: facts are per-branch.
+            env.path_types.insert(fact.name.clone(), ty.clone());
+        } else {
+            env.set_existing(&fact.name, ty.clone());
+        }
     }
 }
 
@@ -4407,7 +4509,7 @@ impl<'a> Checker<'a> {
                 };
             }
         }
-        let ty = match &rty {
+        let mut ty = match &rty {
             Ty::Class(class) => {
                 let class_name = class.to_string();
                 let subst = self.receiver_subst(&class_name, receiver);
@@ -4438,6 +4540,14 @@ impl<'a> Checker<'a> {
             }
             _ => Ty::Any,
         };
+        // A branch that tested `b.v is T` sees the narrowed type here. The
+        // class-level field type above stays untouched, so the fact does not
+        // leak to other instances, other branches, or after the branch merges.
+        if let Some(parts) = self.path_parts(node) {
+            if let Some(narrowed) = env.path_types.get(&parts.join(".")) {
+                ty = narrowed.clone();
+            }
+        }
         if optional {
             Ty::union(vec![ty, Ty::None_])
         } else {
