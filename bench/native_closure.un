@@ -1,27 +1,21 @@
 use io
+use iter
 use time
 
-# closure20000의 plain build 대응: 원본과 동일하게 k를 캡처하는 adder 10개를 함수
-# 리스트에 담고 i % 10번째 것을 간접 호출한다(합 5400@100, 20000회).
-# plain build 제약: lambda 리터럴은 fn(any) -> any로 추론되어 `list[func(int) -> int]`
-# 어노테이션/타입 팩토리 리턴이 거부되고, 반복문 지역을 캡처하면 VM은 슬롯을 재사용해
-# 모든 adder가 마지막 k를 본다. 따라서 각 adder를 별도 바인딩으로 만들어 의미를 맞춘다.
-# 7회 실행 후 회당 ms 출력.
+# closure20000의 plain build 대응: 원본 bench/closure.un과 동일하게 make_adder(i)
+# 팩토리를 반복문에서 호출해 adder 10개를 func 리스트에 담고 i % 10번째를 간접
+# 호출한다(합 5400@100, 20000회). lambda의 fn(int) -> int 추론과 반복문 by-value
+# 캡처로 add0..add9 개별 바인딩 우회를 제거했다. 7회 실행 후 회당 ms 출력.
+
+fn make_adder(k: int) -> func(int) -> int
+    -> fn(x: int) -> x + k
 
 fn closure_work(n: int) -> int
-    add0 = fn(x: int) -> x + 0
-    add1 = fn(x: int) -> x + 1
-    add2 = fn(x: int) -> x + 2
-    add3 = fn(x: int) -> x + 3
-    add4 = fn(x: int) -> x + 4
-    add5 = fn(x: int) -> x + 5
-    add6 = fn(x: int) -> x + 6
-    add7 = fn(x: int) -> x + 7
-    add8 = fn(x: int) -> x + 8
-    add9 = fn(x: int) -> x + 9
-    adders = [add0, add1, add2, add3, add4, add5, add6, add7, add8, add9]
+    adders: list[func(int) -> int] = []
+    for i in iter.range(0, 10)
+        adders.add(make_adder(i))
     total = 0
-    for i in 0..n
+    for i in iter.range(0, n)
         total += adders[i % 10](i)
     -> total
 

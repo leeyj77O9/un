@@ -3,9 +3,8 @@ use iter
 use time
 
 # inherit1000의 plain build 대응: 원본 bench/inheritance.un의 클래스 상속과
-# 메서드 오버라이드, `d{i}` f-string 정수 보간을 그대로 복원한다.
-# Dog의 __init__가 self.name을 쓰므로 필드를 한 번 더 선언한다(plain core는
-# 상속된 필드에 대한 파생 클래스의 직접 쓰기를 거부한다).
+# 메서드 오버라이드, `d{i}` f-string 정수 보간을 그대로 복원한다. Dog의
+# __init__가 상속받은 annotated 필드 name에 직접 쓴다(REMCORE2로 지원).
 # 7회 실행 후 회당 ms 출력.
 
 class Animal
@@ -16,7 +15,6 @@ class Animal
         -> 1
 
 class Dog(Animal)
-    name: str
     fn speak() -> int
         -> 2
     fn __init__(name: str)
