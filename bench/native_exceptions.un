@@ -1,0 +1,24 @@
+use io
+use time
+
+# except10000의 compile-mode 대응: bench.harness/assert 없이
+# for 0..n + 정수 나머지/조건만 사용 (plain un build 가능).
+# 7회 실행 후 회당 ms 출력.
+
+fn exception_work(n: int) -> int
+    total = 0
+    for i in 0..n
+        if i % 5 != 0
+            total += i % 7
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        exception_work(10000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

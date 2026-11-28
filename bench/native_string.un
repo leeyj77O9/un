@@ -1,0 +1,87 @@
+use io
+use time
+
+# rle1994의 plain build 대응: build(500)으로 만든 1994자 입력을 그대로 사용하고
+# 인코딩/디코딩 후 길이를 측정한다. bench.harness/assert와 int(str)은 core 밖이라
+# digit()로 10진 숫자를 직접 해석한다. 7회 실행 후 회당 ms 출력.
+
+fn digit(c: str) -> int
+    if c == "0"
+        -> 0
+    if c == "1"
+        -> 1
+    if c == "2"
+        -> 2
+    if c == "3"
+        -> 3
+    if c == "4"
+        -> 4
+    if c == "5"
+        -> 5
+    if c == "6"
+        -> 6
+    if c == "7"
+        -> 7
+    if c == "8"
+        -> 8
+    if c == "9"
+        -> 9
+    -> -1
+
+fn build(n: int) -> str
+    s = ""
+    for i in 0..n
+        c = "abcde"[i % 5]
+        r = i % 7 + 1
+        for k in 0..r
+            s += c
+    -> s
+
+fn rle_encode(text: str) -> str
+    out = ""
+    i = 0
+    n = len(text)
+    while i < n
+        c = text[i]
+        run = 1
+        while i + run < n
+            if text[i + run] != c
+                break
+            run += 1
+        out += c + str(run)
+        i += run
+    -> out
+
+fn rle_decode(text: str) -> str
+    out = ""
+    i = 0
+    n = len(text)
+    while i < n
+        c = text[i]
+        count = 0
+        j = i + 1
+        while j < n
+            d = digit(text[j])
+            if d < 0
+                break
+            count = count * 10 + d
+            j += 1
+        for k in 0..count
+            out += c
+        i = j
+    -> out
+
+fn rle_work() -> int
+    src = build(500)
+    -> len(rle_decode(rle_encode(src)))
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        rle_work()
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

@@ -1,0 +1,29 @@
+use io
+use time
+
+# dict_str5000의 plain-build 대응: 문자열 키 dict 삽입/조회를
+# dict[str, int]로 고정한다. core가 list[str].add를 거부하고 5000개 문자열
+# 리터럴은 네이티브 런타임에서 크래시하므로, `key:{i}` 문자열은 측정 루프 안에서
+# 만들고 5000개 삽입 + 5000개 조회 횟수는 원본과 동일하게 유지한다.
+# 7회 실행 후 회당 ms 출력.
+
+fn str_key_dict_work(n: int) -> int
+    d: dict[str, int] = {}
+    for i in 0..n
+        k: str = `key:{str(i)}`
+        d[k] = len(k)
+    total = 0
+    for i in 0..n
+        total += d[`key:{str(i)}`]
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        str_key_dict_work(5000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

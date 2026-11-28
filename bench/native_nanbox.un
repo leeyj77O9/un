@@ -1,0 +1,23 @@
+use io
+use time
+
+# nanbox20000의 plain-build 대응: f64 누산 + float 연산만 사용한다.
+# 7회 실행 후 회당 ms 출력.
+
+fn nanbox_work(n: int) -> float
+    total: float = 0.0
+    for i in 1..n + 1
+        x: float = i / 3.0
+        total += x * 2.0 - float(i // 3)
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        nanbox_work(20000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

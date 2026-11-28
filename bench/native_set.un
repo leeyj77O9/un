@@ -1,0 +1,28 @@
+use io
+use time
+
+# set5000의 compile-mode 대응: core에는 set.add/contains가 없고 set 리터럴만
+# 지원하므로, 중복 제거는 dict[int, int] 쓰기로, 멤버십은 keys() 리스트의
+# contains로 대체한다. 입력 크기(5000), 키 범위(0..1000), 반복(7)은 원본과 동일하다.
+
+fn set_work(n: int) -> int
+    d: dict[int, int] = {}
+    for i in 0..n
+        d[i % 1000] = i
+    s = d.keys()
+    total = 0
+    for i in 0..1000
+        if s.contains(i)
+            total += i
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        set_work(5000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

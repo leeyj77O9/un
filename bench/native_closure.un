@@ -1,0 +1,37 @@
+use io
+use time
+
+# closure20000의 compile-mode 대응: 캡처하는 closure를 Adder 객체로 대체한다.
+# core가 함수 리턴형의 lambda 리터럴을 거부하기 때문에(`fn(any) -> any`),
+# k 필드를 생성자에서 캡처하고 call(x) 메서드로 간접 호출한다.
+# adders 수(10), 순환(mod 10), 입력 크기(20000), 반복(7)은 원본과 동일하다.
+
+class Adder
+    k: int
+    fn __init__(k: int)
+        self.k = k
+    fn call(x: int) -> int
+        -> x + self.k
+
+fn make_adder(k: int) -> Adder
+    -> Adder(k)
+
+fn closure_work(n: int) -> int
+    adders: list[Adder] = []
+    for i in 0..10
+        adders.add(make_adder(i))
+    total = 0
+    for i in 0..n
+        total += adders[i % 10].call(i)
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        closure_work(20000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

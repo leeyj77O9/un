@@ -1,0 +1,67 @@
+use io
+use time
+
+# regex6000의 plain build 대응: 입력 텍스트는 원본과 동일(LCG 6000토큰, 53813자).
+# re.find_all은 typeck/TIR core에 반환 타입이 없어 plain build에서 쓸 수 없으므로
+# [0-9]+ 매치 개수를 문자 스캔으로 직접 센다. 7회 실행 후 회당 ms 출력.
+
+fn digit(c: str) -> int
+    if c == "0"
+        -> 0
+    if c == "1"
+        -> 1
+    if c == "2"
+        -> 2
+    if c == "3"
+        -> 3
+    if c == "4"
+        -> 4
+    if c == "5"
+        -> 5
+    if c == "6"
+        -> 6
+    if c == "7"
+        -> 7
+    if c == "8"
+        -> 8
+    if c == "9"
+        -> 9
+    -> -1
+
+fn build_text(tokens: int) -> str
+    words: list[str] = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+    st = 98765
+    s = ""
+    for i in 0..tokens
+        st = (st * 1103515245 + 12345) % 100000
+        w = words[st % 6]
+        v = st % 1000
+        s += w + str(v) + " "
+    -> s
+
+fn number_runs(text: str) -> int
+    n = len(text)
+    i = 0
+    count = 0
+    while i < n
+        if digit(text[i]) < 0
+            i += 1
+        else
+            count += 1
+            while i < n
+                if digit(text[i]) < 0
+                    break
+                i += 1
+    -> count
+
+fn main() -> int
+    src = build_text(6000)
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        number_runs(src)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

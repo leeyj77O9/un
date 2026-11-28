@@ -1,0 +1,70 @@
+use io
+use time
+
+# matrix48의 plain build 대응: 48x48 정수 행렬을 평면 list[int]로 펼쳐
+# 48^3 = 110592번 곱셈/덧셈과 2304개 원소 쓰기를 그대로 수행한다.
+# (중첩 리스트 인덱싱 대신 i*n+j 오프셋만 사용.)
+
+fn build_a(n: int) -> list[int]
+    xs: list[int] = [0]
+    for i in 0..n
+        for j in 0..n
+            v = (i * 31 + j * 17 + 7) % 13
+            if i == 0
+                if j == 0
+                    xs[0] = v
+                else
+                    xs.add(v)
+            else
+                xs.add(v)
+    -> xs
+
+fn build_b(n: int) -> list[int]
+    xs: list[int] = [0]
+    for i in 0..n
+        for j in 0..n
+            v = (i * 11 + j * 5 + 3) % 11
+            if i == 0
+                if j == 0
+                    xs[0] = v
+                else
+                    xs.add(v)
+            else
+                xs.add(v)
+    -> xs
+
+fn mat_mul(a: list[int], b: list[int], n: int) -> list[int]
+    out: list[int] = [0]
+    for i in 0..n
+        for j in 0..n
+            s = 0
+            for k in 0..n
+                s += a[i * n + k] * b[k * n + j]
+            if i == 0
+                if j == 0
+                    out[0] = s
+                else
+                    out.add(s)
+            else
+                out.add(s)
+    -> out
+
+fn checksum(m: list[int]) -> int
+    t = 0
+    for v in m
+        t += v
+    -> t
+
+fn main() -> int
+    n = 48
+    a = build_a(n)
+    b = build_b(n)
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        checksum(mat_mul(a, b, n))
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

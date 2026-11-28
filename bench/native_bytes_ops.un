@@ -1,0 +1,29 @@
+use io
+use time
+use bytes
+
+# bytes_ops의 plain-build 대응: bytes 모듈 5연산을 그대로 측정한다.
+# 7회 실행 후 회당 ms 출력.
+
+fn bytes_work(n: int) -> int
+    hex: str = "48656c6c6f2c20556e2100ff"
+    total = 0
+    for i in 0..n
+        b = bytes.from_hex(hex)
+        h = bytes.to_hex(b)
+        c = bytes.concat(b, b)
+        s = bytes.slice(c, 1, bytes.len(c) - 1)
+        v = bytes.get(s, i % bytes.len(s))
+        total += v
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        bytes_work(2000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

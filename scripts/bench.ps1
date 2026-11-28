@@ -274,32 +274,32 @@ $Pairs = @(
     [pscustomobject]@{ label = "nested_sum_200"; un = "bench/loop.un";      native = "bench/native_loop.un"; exe = "bench/native_loop.un"; node = "bench/node/loop.mjs";     python = "bench/python/loop.py" }
     [pscustomobject]@{ label = "qsort500";       un = "bench/sort.un";      native = "bench/native_sort.un"; exe = "bench/native_sort.un"; node = "bench/node/sort.mjs";     python = "bench/python/sort.py" }
     [pscustomobject]@{ label = "mergesort1000";  un = "bench/mergesort.un"; native = "bench/native_mergesort.un"; exe = "bench/native_mergesort.un"; node = "bench/node/mergesort.mjs"; python = "bench/python/mergesort.py" }
-    [pscustomobject]@{ label = "rle1994";        un = "bench/string.un";    node = "bench/node/string.mjs";   python = "bench/python/string.py" }
+    [pscustomobject]@{ label = "rle1994";        un = "bench/string.un";    native = "bench/native_string.un"; exe = "bench/native_string.un"; node = "bench/node/string.mjs";   python = "bench/python/string.py" }
     [pscustomobject]@{ label = "dict5000";       un = "bench/dict.un";      native = "bench/native_dict.un"; exe = "bench/native_dict.un"; node = "bench/node/dict.mjs";     python = "bench/python/dict.py" }
     [pscustomobject]@{ label = "iter10000";      un = "bench/iter.un";      native = "bench/native_iter.un"; exe = "bench/native_iter.un"; node = "bench/node/iter.mjs";     python = "bench/python/iter.py" }
     [pscustomobject]@{ label = "math10000";      un = "bench/math.un";      native = "bench/native_math.un"; exe = "bench/native_math.un"; node = "bench/node/math.mjs";     python = "bench/python/math.py" }
     [pscustomobject]@{ label = "class1000";      un = "bench/class.un";     native = "bench/native_class.un"; exe = "bench/native_class.un"; node = "bench/node/class.mjs";    python = "bench/python/class.py" }
     [pscustomobject]@{ label = "sieve30000";     un = "bench/sieve.un";     native = "bench/native_sieve.un"; exe = "bench/native_sieve.un"; node = "bench/node/sieve.mjs";    python = "bench/python/sieve.py" }
-    [pscustomobject]@{ label = "matrix48";       un = "bench/matrix.un";    node = "bench/node/matrix.mjs";   python = "bench/python/matrix.py" }
+    [pscustomobject]@{ label = "matrix48";       un = "bench/matrix.un";    native = "bench/native_matrix.un"; exe = "bench/native_matrix.un"; node = "bench/node/matrix.mjs";   python = "bench/python/matrix.py" }
     [pscustomobject]@{ label = "sin20000";       un = "bench/floatmath.un"; native = "bench/native_floatmath.un"; exe = "bench/native_floatmath.un"; node = "bench/node/floatmath.mjs"; python = "bench/python/floatmath.py" }
     [pscustomobject]@{ label = "call200000";     un = "bench/funccall.un";  native = "bench/native_funccall.un"; exe = "bench/native_funccall.un"; node = "bench/node/funccall.mjs";  python = "bench/python/funccall.py" }
-    [pscustomobject]@{ label = "regex6000";      un = "bench/regex.un";     node = "bench/node/regex.mjs";    python = "bench/python/regex.py" }
-    [pscustomobject]@{ label = "str_unicode";    un = "bench/str_unicode.un";    node = "bench/node/str_unicode.mjs";    python = "bench/python/str_unicode.py" }
-    [pscustomobject]@{ label = "except10000";   un = "bench/exceptions.un";     node = "bench/node/exceptions.mjs";    python = "bench/python/exceptions.py" }
-    [pscustomobject]@{ label = "match20000";    un = "bench/match.un";          node = "bench/node/match.mjs";         python = "bench/python/match.py" }
-    [pscustomobject]@{ label = "closure20000";  un = "bench/closure.un";        node = "bench/node/closure.mjs";       python = "bench/python/closure.py" }
-    [pscustomobject]@{ label = "inherit1000";   un = "bench/inheritance.un";   node = "bench/node/inheritance.mjs"; python = "bench/python/inheritance.py" }
-    [pscustomobject]@{ label = "set5000";       un = "bench/set.un";            node = "bench/node/set.mjs";           python = "bench/python/set.py" }
-    [pscustomobject]@{ label = "enum10000";     un = "bench/enum.un";           node = "bench/node/enum.mjs";          python = "bench/python/enum_bench.py" }
-    [pscustomobject]@{ label = "modimport2000"; un = "bench/modimport.un";      node = "bench/node/modimport.mjs";     python = "bench/python/modimport.py" }
-    [pscustomobject]@{ label = "nanbox20000";   un = "bench/nanbox.un";         node = "bench/node/nanbox.mjs";        python = "bench/python/nanbox.py" }
+    [pscustomobject]@{ label = "regex6000";      un = "bench/regex.un";     native = "bench/native_regex.un"; exe = "bench/native_regex.un"; node = "bench/node/regex.mjs";    python = "bench/python/regex.py" }
+    [pscustomobject]@{ label = "str_unicode";    un = "bench/str_unicode.un";    native = "bench/native_str_unicode.un"; exe = "bench/native_str_unicode.un"; node = "bench/node/str_unicode.mjs";    python = "bench/python/str_unicode.py" }
+    [pscustomobject]@{ label = "except10000";   un = "bench/exceptions.un";     native = "bench/native_exceptions.un"; exe = "bench/native_exceptions.un"; node = "bench/node/exceptions.mjs";    python = "bench/python/exceptions.py" }
+    [pscustomobject]@{ label = "match20000";    un = "bench/match.un";          native = "bench/native_match.un"; exe = "bench/native_match.un"; node = "bench/node/match.mjs";         python = "bench/python/match.py" }
+    [pscustomobject]@{ label = "closure20000";  un = "bench/closure.un";        native = "bench/native_closure.un"; exe = "bench/native_closure.un"; node = "bench/node/closure.mjs";       python = "bench/python/closure.py" }
+    [pscustomobject]@{ label = "inherit1000";   un = "bench/inheritance.un";   native = "bench/native_inheritance.un"; exe = "bench/native_inheritance.un"; node = "bench/node/inheritance.mjs"; python = "bench/python/inheritance.py" }
+    [pscustomobject]@{ label = "set5000";       un = "bench/set.un";            native = "bench/native_set.un"; exe = "bench/native_set.un"; node = "bench/node/set.mjs";           python = "bench/python/set.py" }
+    [pscustomobject]@{ label = "enum10000";     un = "bench/enum.un";           native = "bench/native_enum.un"; exe = "bench/native_enum.un"; node = "bench/node/enum.mjs";          python = "bench/python/enum_bench.py" }
+    [pscustomobject]@{ label = "modimport2000"; un = "bench/modimport.un";      native = "bench/native_modimport.un"; exe = "bench/native_modimport.un"; node = "bench/node/modimport.mjs";     python = "bench/python/modimport.py" }
+    [pscustomobject]@{ label = "nanbox20000";   un = "bench/nanbox.un";         native = "bench/native_nanbox.un"; exe = "bench/native_nanbox.un"; node = "bench/node/nanbox.mjs";        python = "bench/python/nanbox.py" }
     # ---- BENCH-10/W-2026-11-24-BENCHKEY: 기존 벤치가 놓친 Un 전용 경로 ----
     # 문자열 키 dict(정수 키 dict5000의 bucket fast path와 대비),
-    # NRT bytes 연산, 리스트 슬라이스 읽기/할당. VM/JIT 레인만 측정한다
-    # (node/python 트리플렛 없음, Compile/exe 레인은 TIR/codegen 통합 후).
-    [pscustomobject]@{ label = "dict_str5000"; un = "bench/dict_str_key.un"; vmOnly = $true }
-    [pscustomobject]@{ label = "bytes_ops";    un = "bench/bytes_ops.un";    vmOnly = $true }
-    [pscustomobject]@{ label = "slice_ops";    un = "bench/slice_ops.un";    vmOnly = $true }
+    # NRT bytes 연산, 리스트 슬라이스 읽기/할당. node/python 트리플렛은 없고,
+    # Compile/exe 레인은 2026-11-28에 plain-core 픽스처를 추가해 연결했다.
+    [pscustomobject]@{ label = "dict_str5000"; un = "bench/dict_str_key.un"; native = "bench/native_dict_str_key.un"; exe = "bench/native_dict_str_key.un" }
+    [pscustomobject]@{ label = "bytes_ops";    un = "bench/bytes_ops.un";    native = "bench/native_bytes_ops.un"; exe = "bench/native_bytes_ops.un" }
+    [pscustomobject]@{ label = "slice_ops";    un = "bench/slice_ops.un";    native = "bench/native_slice_ops.un"; exe = "bench/native_slice_ops.un" }
 )
 
 # ---------- 옵션: 벤치마크 필터 ----------
@@ -1120,6 +1120,19 @@ if ($Report) {
     $out += ""
     $out += "- **N/A** — Un의 pool/go/lock은 단일 스레드 협력형 shim이므로(TD-39)"
     $out += "  진정한 병렬성을 측정할 수 없고, 언어별 동시성 모델이 달라 공정할 비교가 성립하지 않는다."
+    $out += ""
+    $out += "### Native/Exe 픽스처 주의 (2026-11-28)"
+    $out += "- regex6000, str_unicode: plain core에 re.find_all, str.split, to_upper가 없어"
+    $out += "  문자 스캔/리터럴 기반 근사 픽스처다. 같은 알고리즘이 아니므로 VM/JIT/Python/Node와"
+    $out += "  직접 비교하지 말 것."
+    $out += "- closure20000: 캡처 lambda 대신 annotated class 기반 캡처로 대체했다."
+    $out += "- set5000: core에 set.add/in lowering이 없어 dict[int,int] 기반으로 대체했다."
+    $out += "- matrix48: 중첩 리스트 인덱싱 대신 평면 list[int]를 사용한다(체크섬 동일)."
+    $out += "- inherit1000: 정수 보간 f-string 대신 상수 문자열을 사용한다(메서드 동작 동일)."
+    $out += "- modimport2000: 동일 파일 내 2단계 호출로 대체했다(실제 사용자 모듈 import 아님)."
+    $out += "- nanbox20000: core의 정수 전용 // 제한으로 float(i // 3)를 사용한다(양수 입력 동일)."
+    $out += "- dict_str5000: core 제한으로 키 생성을 측정 구간에 포함한다."
+    $out += "- slice_ops: for v in xs[2:8] 형태로 Slice lowering을 유지한다."
     $out += ""
     $out += "## 12. Overall Comparison"
     $out += ""

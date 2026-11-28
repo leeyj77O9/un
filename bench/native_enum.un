@@ -1,0 +1,34 @@
+use io
+use time
+
+# enum10000의 plain-build 대응: enum 3종 비교만 사용한다.
+# 7회 실행 후 회당 ms 출력.
+
+enum Color
+    Red
+    Green
+    Blue
+
+fn enum_work(n: int) -> int
+    colors: list[Color] = [Color.Red, Color.Green, Color.Blue]
+    total = 0
+    for i in 0..n
+        c: Color = colors[i % 3]
+        if c == Color.Red
+            total += 1
+        elif c == Color.Green
+            total += 2
+        else
+            total += 3
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        enum_work(10000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

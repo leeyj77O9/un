@@ -1,6 +1,11 @@
 use io
 use time
 
+# inherit1000의 compile-mode 대응: annotated class + 상속 + 메서드 오버라이드.
+# 원본의 `` `d{i}` `` f-string은 core가 지원하지 않아 상수 str로 대체한다
+# (이름은 speak() 결과에 영향을 주지 않음).
+# 7회 실행 후 회당 ms 출력.
+
 class Animal
     name: str
     fn __init__(name: str)
@@ -15,7 +20,7 @@ class Dog(Animal)
 fn inherit_work(n: int) -> int
     total = 0
     for i in 0..n
-        d = Dog(`d{i}`)
+        d = Dog("d")
         total += d.speak()
     -> total
 
