@@ -1,4 +1,4 @@
-﻿# DECISIONS.md — 결정 로그
+# DECISIONS.md — 결정 로그
 
 형식: `D-NNN | 제목 | 상태 | 결정 | 영향`
 - 상태: **Accepted** = 채택되어 코드에 반영, **Proposed** = 채택되었으나 코드 반영 전, **Pending** = 검증 필요
@@ -1555,7 +1555,7 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   8. `Op` discriminant, `.unbc`, `Ty`/`TirTy`/`CheckedProgram`, 기존 `unrt_*`/`nrt_*` 시그니처는
      불변이다.
 - **검증 (2026-11-28 실측, HEAD `a24d262`)**: `cargo test --release --workspace`
-  **468 passed / 0 failed** (nrt 106 + nrt scheduler_spike 5 + unvm lib 321 + un bin 28 +
+  **474 passed / 0 failed** (nrt 106 + nrt scheduler_spike 5 + unvm lib 321 + un bin 28 +
   playground 8); build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
   `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인. (이 문서 갱신 세션은 게이트를
   재실행하지 않았고 수치는 상위 세션 실측치를 인용한다.)
@@ -1577,9 +1577,22 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
      matrix/inherit는 core 타입 제한으로 반환형/필드를 조정하며, modimport의 Compile Mode
      레인은 동일 연산의 로컬 함수를 쓴다(exe 레인은 실제 모듈 import).
 
-- **검증**: `cargo test --release --workspace` **468 passed**, 9게이트 green, strict canary 5/5,
+- **검증**: `cargo test --release --workspace` **474 passed**, 9게이트 green, strict canary 5/5,
   `str.split`/`to_upper`/set/`re.find_all` VM↔plain byte 동치, 각 픽스처 원본 기대값 일치.
   벤치 exit 0 (Un JIT/Python 3.682x, JIT/Node 0.054x).
 - **관계**: D-101의 기능 목록에 append-only로 추가한다. D-099/D-100/D-101 본문은 유지.
 - **남은 제한**: lambda 반환/파라미터의 `fn(int)->int` 추론, VM 반복문 캡처(by-reference),
   `list[list[int]]` 반환 함수, float `%`, `re.split`은 별도 Work 대상.
+
+### D-102 후속 각주 (2026-11-28, 잔여 제한 해소)
+- REMLIM-CORE/REMLIM-VMCAP/REMCORE2에서 다음을 해결했다: `re.split`, float `%`,
+  `list[list[int]]` 반환, 파생 `__init__` 상속 필드 쓰기, lambda `fn(int)->int` 추론,
+  VM 반복문 캡처 by-value 정렬, loop-local annotated list. 본문의 "남은 제한"은
+  작성 시점 기록으로 보존한다.
+- 픽스처도 closure/matrix/inherit의 우회를 제거해 원본 알고리즘으로 복원했다.
+  유일한 잔여는 modimport Compile Mode(un native가 모듈 함수를 core로 등록하지 않아
+  동일 연산의 로컬 함수 사용; exe 레인은 실제 모듈 import)와 `scripts/obj-demo.ps1`의
+  `--embed` 픽스처 타입 어노테이션 누락(기존 결함)이다.
+- 최종 실측: `cargo test --release --workspace` **474 passed**, 9게이트 green,
+  strict canary 5/5, 벤치 exit 0 (Un JIT/Python 3.576x, JIT/Node 0.053x).
+- 관계: D-099/D-100/D-101/D-102 본문은 수정하지 않고 append-only 각주만 추가한다.

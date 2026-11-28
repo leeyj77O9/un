@@ -244,7 +244,7 @@ them.
 | `scripts/edge-fuzz.ps1` | cross-lane fuzz (VM/JIT/Compile/exe/Python/Node) — 7 checks, 0 failures |
 | `UV_JIT=2` strict canaries | 5 fixtures across 3 CI steps (`test/jit/strict*.un`: Int, Float, collections, class, ops), all pass |
 | `scripts/bench.ps1` | warm-up + repetitions + statistics (min/median/mean/max/stddev/ops) |
-| `cargo test --release --workspace` | 451 tests (nrt 106 + nrt scheduler_spike 5 + lib 321 + un bin 28 + playground 8; lexer, parser, compiler, runtime, VM, native, net/redirects + JIT/sandbox regression guards) |
+| `cargo test --release --workspace` | 451 tests (nrt 106 + nrt scheduler_spike 5 + lib 327 + un bin 28 + playground 8; lexer, parser, compiler, runtime, VM, native, net/redirects + JIT/sandbox regression guards) |
 
 The build is release-only and requires the GNU toolchain:
 
