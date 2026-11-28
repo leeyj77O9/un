@@ -865,6 +865,27 @@ impl VM {
         owner
     }
 
+    /// Context stored in a newly created function object.
+    ///
+    /// Module-level functions keep the shared context (so globals declared
+    /// later still resolve). Functions created inside a call capture a copy of
+    /// the function scopes, giving lambdas in loops a per-iteration value for
+    /// their captured locals instead of a shared, mutated slot.
+    fn capture_context(&self) -> Context {
+        let current = context::scope(&self.ctx);
+        let captured = scope::snapshot_capture(&current);
+        if Rc::ptr_eq(&current, &captured) {
+            return self.ctx.clone();
+        }
+        let (source, frames, trace) = {
+            let c = self.ctx.borrow();
+            (c.source.clone(), c.frames.clone(), c.trace.clone())
+        };
+        let ctx = context::new(captured, source, frames);
+        ctx.borrow_mut().trace = trace;
+        ctx
+    }
+
     fn proto(&self) -> &Proto {
         &self.program.protos[self.proto_idx]
     }
@@ -1782,7 +1803,7 @@ impl VM {
                     Types::single(types::ANY),
                     module_index,
                     self.program.clone(),
-                    self.ctx.clone(),
+                    self.capture_context(),
                 );
                 if ins.flags & FLAG_FUNC_BIND != 0 {
                     let scope = context::scope(&self.ctx);

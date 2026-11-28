@@ -302,5 +302,72 @@ pub fn snapshot(scope: &Scope) -> Scope {
         owns_slots: scope.borrow().owns_slots,
     }))
 }
+
+/// Snapshot the function-call portion of a scope chain for closure capture.
+///
+/// `snapshot()` deep-clones the *whole* chain, including the module-level
+/// scope. A function declared at module level must keep seeing globals that
+/// are declared later (for example mutual recursion), so this variant copies
+/// scopes from the current one up to and including the nearest function scope
+/// and reuses the remaining parent chain unchanged. When the chain has no
+/// function scope at all it returns the original scope, leaving module-level
+/// function creation byte-for-byte identical to the previous behaviour.
+///
+/// Copied scopes keep their slot values at capture time, which gives a lambda
+/// created inside a loop its own per-iteration copy of the loop variable
+/// (by-value capture, matching the plain no-VM runtime). The `slot_scope`
+/// pointers of copied scopes are rewired to the copied owner when applicable.
+pub fn snapshot_capture(scope: &Scope) -> Scope {
+    fn has_function_scope(scope: &Scope) -> bool {
+        let d = scope.borrow();
+        if d.is_function_scope {
+            return true;
+        }
+        d.parent
+            .as_ref()
+            .is_some_and(|p| has_function_scope(p))
+    }
+
+    type Copied = HashMap<*const RefCell<ScopeData>, Scope>;
+
+    fn copy_until_function(scope: &Scope, copied: &mut Copied) -> Scope {
+        let d = scope.borrow();
+        let parent = d.parent.clone();
+        let is_function_scope = d.is_function_scope;
+        let clone = Rc::new(RefCell::new(ScopeData {
+            is_function_scope,
+            parent: None,
+            symbols: d.symbols.clone(),
+            order: d.order.shared(),
+            slots: d.slots.clone(),
+            slot_scope: d.slot_scope.clone(),
+            owns_slots: d.owns_slots,
+        }));
+        copied.insert(Rc::as_ptr(scope), clone.clone());
+        drop(d);
+        let new_parent = if is_function_scope {
+            parent
+        } else {
+            parent.map(|p| copy_until_function(&p, copied))
+        };
+        clone.borrow_mut().parent = new_parent;
+        clone
+    }
+
+    if !has_function_scope(scope) {
+        return scope.clone();
+    }
+    let mut copied = Copied::new();
+    let result = copy_until_function(scope, &mut copied);
+    for clone in copied.values() {
+        let owner = clone.borrow().slot_scope.clone();
+        if let Some(owner) = owner {
+            if let Some(copied_owner) = copied.get(&Rc::as_ptr(&owner)) {
+                clone.borrow_mut().slot_scope = Some(copied_owner.clone());
+            }
+        }
+    }
+    result
+}
 #[cfg(test)]
 mod tests;
