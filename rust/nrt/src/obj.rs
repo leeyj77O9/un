@@ -152,6 +152,43 @@ pub(crate) fn set_new(items: Vec<u64>) -> u64 {
     seq_new(TAG_SET, unique)
 }
 
+/// W-2026-11-28-NRT-06: in-place `set.add`, reached from the existing
+/// `("set", "add")` `unrt_call_native` dispatch (no new C ABI symbol).
+///
+/// Reuses the same `set_key_eq` as `set_new`/`set_get` (VM `KeyMap::try_insert`
+/// semantics: first occurrence wins) and returns `true` only when a key was
+/// actually inserted, matching `collections::dict_add_item` in the VM's
+/// `set_add`. The mirrored length in `NObj.b` is kept in sync so `set.len`
+/// and `unrt_len` stay correct after an add.
+pub(crate) fn set_add_item(set: u64, key: u64) -> bool {
+    if unsafe { obj(set).tag } != TAG_SET {
+        return false;
+    }
+    with_seq_items(set, |items| {
+        if items.iter().any(|p| set_key_eq(*p, key)) {
+            false
+        } else {
+            items.push(key);
+            // Same nesting as `unrt_list_push`: the length mirror is updated
+            // while the element cell is still locked, so concurrent adds to
+            // the same handle cannot leave a stale `b` behind.
+            let len = items.len() as i64;
+            with_obj_mut(set, |o| o.b = len);
+            true
+        }
+    })
+}
+
+/// W-2026-11-28-NRT-06: `set.contains`, reached from the existing
+/// `("set", "contains")` `unrt_call_native` dispatch. Uses the same key
+/// equality as `set.add`, matching the VM's `map_contains`.
+pub(crate) fn set_contains_item(set: u64, key: u64) -> bool {
+    if unsafe { obj(set).tag } != TAG_SET {
+        return false;
+    }
+    with_seq_items(set, |items| items.iter().any(|p| set_key_eq(*p, key)))
+}
+
 pub(crate) fn int_of(p: u64) -> i64 {
     unsafe { if obj(p).tag == 0 { obj(p).a } else { 0 } }
 }
@@ -643,8 +680,8 @@ pub(crate) fn collections_dispatch(module: &str, member: &str, args: &[u64]) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        display, fmt_double, obj, set_new, tuple_new, unrt_obj_float, unrt_obj_int, TAG_SET,
-        TAG_TUP,
+        display, fmt_double, obj, set_add_item, set_contains_item, set_new, tuple_new,
+        unrt_obj_float, unrt_obj_int, TAG_SET, TAG_TUP,
     };
 
     fn case(v: f64, expected: &str) {
@@ -742,6 +779,54 @@ mod tests {
             [set, unrt_obj_int(2)].as_ptr(), 2,
         );
         assert_eq!(display(got), "2");
+    }
+
+    /// W-2026-11-28-NRT-06: the incremental set API uses only the existing
+    /// `unrt_call_native` bridge — no new `unrt_*` symbol. `new` with no
+    /// argument creates an empty set (the literal path still passes a list),
+    /// `add` mutates in place and reports whether the key was new, and
+    /// `contains` mirrors the VM's `map_contains`.
+    #[test]
+    fn set_add_contains_via_existing_abi() {
+        let empty = crate::native::unrt_call_native(
+            b"set\0".as_ptr(), 3, b"new\0".as_ptr(), 3,
+            std::ptr::null(), 0,
+        );
+        assert_eq!(unsafe { obj(empty).tag }, TAG_SET);
+        assert_eq!(display(empty), "{}");
+
+        let call = |member: &[u8], args: &[u64]| {
+            crate::native::unrt_call_native(
+                b"set\0".as_ptr(), 3, member.as_ptr(), member.len(),
+                args.as_ptr(), args.len(),
+            )
+        };
+        assert_eq!(display(call(b"add", &[empty, unrt_obj_int(1)])), "true");
+        assert_eq!(display(call(b"add", &[empty, unrt_obj_int(2)])), "true");
+        // Duplicate add reports false and does not grow the set.
+        assert_eq!(display(call(b"add", &[empty, unrt_obj_int(1)])), "false");
+        assert_eq!(display(call(b"len", &[empty])), "2");
+
+        assert_eq!(display(call(b"contains", &[empty, unrt_obj_int(1)])), "true");
+        assert_eq!(display(call(b"contains", &[empty, unrt_obj_int(9)])), "false");
+        assert_eq!(display(empty), "{1, 2}");
+
+        // Key equality matches `set_new`: int/float numeric comparison and
+        // Str-by-content both work for the incremental API too.
+        assert_eq!(display(call(b"add", &[empty, unrt_obj_float(3.0)])), "true");
+        assert_eq!(display(call(b"contains", &[empty, unrt_obj_int(3)])), "true");
+        let s = crate::strings::str_new("k".into());
+        assert_eq!(display(call(b"add", &[empty, s])), "true");
+        assert_eq!(
+            display(call(b"contains", &[empty, crate::strings::str_new("k".into())])),
+            "true"
+        );
+
+        // Direct helpers (used by the dispatch arms) agree with the bridge.
+        assert!(set_add_item(empty, unrt_obj_int(4)));
+        assert!(!set_add_item(empty, unrt_obj_int(4)));
+        assert!(set_contains_item(empty, unrt_obj_int(4)));
+        assert!(!set_contains_item(empty, unrt_obj_int(40)));
     }
 }
 

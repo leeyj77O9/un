@@ -1310,6 +1310,33 @@ fn dispatch(m: &str, name: &str, args: &[u64]) -> u64 {
         // walk and both error messages live in `strings::str_get`.
         ("str", "get") => crate::strings::str_get(args),
 
+        // W-2026-11-28-NRT-06: member-shaped `str` calls from plain core. Each
+        // pair is added to the existing `unrt_call_native` dispatch only — no
+        // new `unrt_*`/`nrt_*` C symbol and no `#[no_mangle]` signature change.
+        // The UTF-16-safe implementations live in `crate::strings`.
+        ("str", "split") => crate::strings::str_split(args),
+        ("str", "to_upper") => crate::strings::str_to_upper(args),
+
+        // Incremental `set` API for plain core: `set.new` with *no* argument
+        // builds an empty set (the literal path above already passes a list to
+        // `collections_dispatch` and is untouched). `add`/`contains` take the
+        // receiver handle first, matching the VM's member-call argument order.
+        ("set", "new") if args.is_empty() => crate::obj::set_new(Vec::new()),
+        ("set", "add") | ("set", "contains") => {
+            let Some(set) = args.first().copied() else {
+                return err("expected 'set' object");
+            };
+            if unsafe { obj(set).tag } != crate::obj::TAG_SET {
+                return err("expected 'set' object");
+            }
+            let key = args.get(1).copied().unwrap_or_else(none);
+            if name == "add" {
+                boolean(crate::obj::set_add_item(set, key))
+            } else {
+                boolean(crate::obj::set_contains_item(set, key))
+            }
+        }
+
         _ => err(&format!("native module '{m}.{name}' is not supported in a no-VM executable")),
     }
 }
@@ -1888,5 +1915,43 @@ mod tests {
         assert_eq!(crate::obj::unrt_obj_type_name(int(1), b"func".as_ptr(), 4), 0);
         assert!(super::flow_future_wait(int(1)).is_none());
         assert_ne!(ordinary, 0);
+    }
+
+    // ---- W-2026-11-28-NRT-06: new member pairs over the exported ABI -------
+    // These call the exact `unrt_call_native` symbol the plain build links,
+    // not just the internal `dispatch` helper (no new C ABI symbol).
+
+    fn abi(module: &str, member: &str, args: &[u64]) -> u64 {
+        super::unrt_call_native(
+            module.as_ptr(), module.len(),
+            member.as_ptr(), member.len(),
+            args.as_ptr(), args.len(),
+        )
+    }
+
+    #[test]
+    fn unrt_call_native_abi_reaches_str_split_and_upper() {
+        assert_eq!(display(abi("str", "split", &[string("a,b,c"), string(",")])), "['a', 'b', 'c']");
+        assert_eq!(display(abi("str", "to_upper", &[string("héllo")])), "HÉLLO");
+        // D-020: a supplementary scalar stays one element (no lone surrogate).
+        assert_eq!(display(abi("str", "split", &[string("a😀b"), string("")])), "['a', '😀', 'b']");
+    }
+
+    #[test]
+    fn unrt_call_native_abi_reaches_set_add_contains() {
+        let set = abi("set", "new", &[]);
+        assert_eq!(display(set), "{}");
+        assert_eq!(display(abi("set", "add", &[set, int(1)])), "true");
+        assert_eq!(display(abi("set", "add", &[set, int(1)])), "false");
+        assert_eq!(display(abi("set", "contains", &[set, int(1)])), "true");
+        assert_eq!(display(abi("set", "contains", &[set, int(2)])), "false");
+        assert_eq!(display(set), "{1}");
+    }
+
+    #[test]
+    fn unrt_call_native_abi_reaches_re_find_all() {
+        // `("re", "find_all")` is already implemented (native.rs:1162); pin the
+        // call path only, no implementation change.
+        assert_eq!(display(abi("re", "find_all", &[string("\\d+"), string("a1b22")])), "['1', '22']");
     }
 }
