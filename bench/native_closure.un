@@ -1,28 +1,28 @@
 use io
 use time
 
-# closure20000의 compile-mode 대응: 캡처하는 closure를 Adder 객체로 대체한다.
-# core가 함수 리턴형의 lambda 리터럴을 거부하기 때문에(`fn(any) -> any`),
-# k 필드를 생성자에서 캡처하고 call(x) 메서드로 간접 호출한다.
-# adders 수(10), 순환(mod 10), 입력 크기(20000), 반복(7)은 원본과 동일하다.
-
-class Adder
-    k: int
-    fn __init__(k: int)
-        self.k = k
-    fn call(x: int) -> int
-        -> x + self.k
-
-fn make_adder(k: int) -> Adder
-    -> Adder(k)
+# closure20000의 plain build 대응: 원본과 동일하게 k를 캡처하는 adder 10개를 함수
+# 리스트에 담고 i % 10번째 것을 간접 호출한다(합 5400@100, 20000회).
+# plain build 제약: lambda 리터럴은 fn(any) -> any로 추론되어 `list[func(int) -> int]`
+# 어노테이션/타입 팩토리 리턴이 거부되고, 반복문 지역을 캡처하면 VM은 슬롯을 재사용해
+# 모든 adder가 마지막 k를 본다. 따라서 각 adder를 별도 바인딩으로 만들어 의미를 맞춘다.
+# 7회 실행 후 회당 ms 출력.
 
 fn closure_work(n: int) -> int
-    adders: list[Adder] = []
-    for i in 0..10
-        adders.add(make_adder(i))
+    add0 = fn(x: int) -> x + 0
+    add1 = fn(x: int) -> x + 1
+    add2 = fn(x: int) -> x + 2
+    add3 = fn(x: int) -> x + 3
+    add4 = fn(x: int) -> x + 4
+    add5 = fn(x: int) -> x + 5
+    add6 = fn(x: int) -> x + 6
+    add7 = fn(x: int) -> x + 7
+    add8 = fn(x: int) -> x + 8
+    add9 = fn(x: int) -> x + 9
+    adders = [add0, add1, add2, add3, add4, add5, add6, add7, add8, add9]
     total = 0
     for i in 0..n
-        total += adders[i % 10].call(i)
+        total += adders[i % 10](i)
     -> total
 
 fn main() -> int

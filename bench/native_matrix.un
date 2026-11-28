@@ -1,68 +1,53 @@
 use io
+use iter
 use time
 
-# matrix48의 plain build 대응: 48x48 정수 행렬을 평면 list[int]로 펼쳐
-# 48^3 = 110592번 곱셈/덧셈과 2304개 원소 쓰기를 그대로 수행한다.
-# (중첩 리스트 인덱싱 대신 i*n+j 오프셋만 사용.)
+# matrix48의 plain build 대응: 원본 bench/matrix.un의 중첩 list[list[int]]
+# 48x48 행렬 곱과 checksum 3319440을 그대로 복원한다.
+# plain core는 중첩 리스트를 반환하는 함수를 거부하므로 입력은 main에서 만들고,
+# 곱셈 결과 행렬은 지역 변수에 담아 checksum을 함께 반환한다.
+# 또 최상위 add는 elem 타입 불일치로 거부하므로 48개 행을 [0]으로 시드한 뒤
+# a[i][j] = v / a[i].add(v)로 채운다. 7회 실행 후 회당 ms 출력.
 
-fn build_a(n: int) -> list[int]
-    xs: list[int] = [0]
-    for i in 0..n
-        for j in 0..n
-            v = (i * 31 + j * 17 + 7) % 13
-            if i == 0
-                if j == 0
-                    xs[0] = v
-                else
-                    xs.add(v)
-            else
-                xs.add(v)
-    -> xs
-
-fn build_b(n: int) -> list[int]
-    xs: list[int] = [0]
-    for i in 0..n
-        for j in 0..n
-            v = (i * 11 + j * 5 + 3) % 11
-            if i == 0
-                if j == 0
-                    xs[0] = v
-                else
-                    xs.add(v)
-            else
-                xs.add(v)
-    -> xs
-
-fn mat_mul(a: list[int], b: list[int], n: int) -> list[int]
-    out: list[int] = [0]
-    for i in 0..n
-        for j in 0..n
-            s = 0
-            for k in 0..n
-                s += a[i * n + k] * b[k * n + j]
-            if i == 0
-                if j == 0
-                    out[0] = s
-                else
-                    out.add(s)
-            else
-                out.add(s)
-    -> out
-
-fn checksum(m: list[int]) -> int
+fn checksum(m: list[list[int]]) -> int
     t = 0
-    for v in m
-        t += v
+    for row in m
+        for v in row
+            t += v
     -> t
+
+fn mat_mul_sum(a: list[list[int]], b: list[list[int]]) -> int
+    n = len(a)
+    out: list[list[int]] = [[0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0]]
+    for i in iter.range(0, n)
+        for j in iter.range(0, n)
+            s = 0
+            for k in iter.range(0, n)
+                s += a[i][k] * b[k][j]
+            if j == 0
+                out[i][0] = s
+            else
+                out[i].add(s)
+    -> checksum(out)
 
 fn main() -> int
     n = 48
-    a = build_a(n)
-    b = build_b(n)
+    a: list[list[int]] = [[0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0]]
+    b: list[list[int]] = [[0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0], [0]]
+    for i in iter.range(0, n)
+        for j in iter.range(0, n)
+            ra = (i * 31 + j * 17 + 7) % 13
+            rb = (i * 11 + j * 5 + 3) % 11
+            if j == 0
+                a[i][0] = ra
+                b[i][0] = rb
+            else
+                a[i].add(ra)
+                b[i].add(rb)
     start = time.monotonic()
     r = 0
     while r < 7
-        checksum(mat_mul(a, b, n))
+        mat_mul_sum(a, b)
         r += 1
     io.write((time.monotonic() - start) * 1000.0 / 7.0)
     -> 0

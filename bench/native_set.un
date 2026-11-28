@@ -1,18 +1,16 @@
 use io
 use time
 
-# set5000의 compile-mode 대응: core에는 set.add/contains가 없고 set 리터럴만
-# 지원하므로, 중복 제거는 dict[int, int] 쓰기로, 멤버십은 keys() 리스트의
-# contains로 대체한다. 입력 크기(5000), 키 범위(0..1000), 반복(7)은 원본과 동일하다.
+# set5000의 plain build 대응: set() 생성자 + add/`in`으로 5000개 삽입(0..1000 키) 후
+# 원본과 동일한 멤버십 합 499500을 계산한다. 7회 실행 후 회당 ms 출력.
 
 fn set_work(n: int) -> int
-    d: dict[int, int] = {}
+    s: set[int] = set()
     for i in 0..n
-        d[i % 1000] = i
-    s = d.keys()
+        s.add(i % 1000)
     total = 0
     for i in 0..1000
-        if s.contains(i)
+        if i in s
             total += i
     -> total
 

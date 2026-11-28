@@ -1,27 +1,33 @@
 use io
 use time
 
-# dict_str5000의 plain-build 대응: 문자열 키 dict 삽입/조회를
-# dict[str, int]로 고정한다. core가 list[str].add를 거부하고 5000개 문자열
-# 리터럴은 네이티브 런타임에서 크래시하므로, `key:{i}` 문자열은 측정 루프 안에서
-# 만들고 5000개 삽입 + 5000개 조회 횟수는 원본과 동일하게 유지한다.
-# 7회 실행 후 회당 ms 출력.
+# dict_str5000의 plain-build 대응: 원본 bench/dict_str_key.un과 동일하게
+# 5000개 문자열 키를 측정 구간 밖에서 한 번만 만들고, 측정 구간은
+# 5000삽입 + 5000조회만 포함한다. core가 list[str].add와 f-string의 int
+# 보간(types.str lowering)을 지원하므로 키 리스트를 미리 만들 수 있다.
+# core gate가 list[str] 반환 함수를 거부하므로 main() 안에서 시작 타이머
+# 전에 만든다. 7회 실행 후 회당 ms 출력.
 
-fn str_key_dict_work(n: int) -> int
+fn str_key_dict_work(n: int, keys: list[str]) -> int
     d: dict[str, int] = {}
     for i in 0..n
-        k: str = `key:{str(i)}`
+        k: str = keys[i]
         d[k] = len(k)
     total = 0
     for i in 0..n
-        total += d[`key:{str(i)}`]
+        total += d[keys[i]]
     -> total
 
 fn main() -> int
+    # 키 생성은 측정 구간(start) 밖에 있다. core gate가 list[str] 반환 함수를
+    # 거부하므로 여기서 직접 만든다 (같은 접두사로 해시/비교 비용을 유지).
+    keys: list[str] = []
+    for i in 0..5000
+        keys.add(`key:{i}`)
     start = time.monotonic()
     r = 0
     while r < 7
-        str_key_dict_work(5000)
+        str_key_dict_work(5000, keys)
         r += 1
     io.write((time.monotonic() - start) * 1000.0 / 7.0)
     -> 0

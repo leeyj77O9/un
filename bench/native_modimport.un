@@ -1,18 +1,13 @@
 use io
 use time
+use _modimport_dep as dep
 
-# modimport2000의 plain-build 대응: 모듈 경유 호출과 동일한 호출 경로를
-# 타입 어노테이션된 함수 2개로 고정한다(추가 모듈 파일 없이 인라인).
-# 7회 실행 후 회당 ms 출력.
-
-fn work_inside_module(n: int) -> int
-    total = 0
-    for i in 0..n
-        total += i % 13
-    -> total
+# modimport2000의 plain build 대응: 원본 bench/modimport.un의
+# work_inside_module을 실제 사용자 모듈 파일(_modimport_dep.un)로 옮기고
+# 텍스트 인라인 경유로 호출한다. 7회 실행 후 회당 ms 출력.
 
 fn modimport_work(n: int) -> int
-    -> work_inside_module(n)
+    -> dep.work_inside_module(n)
 
 fn main() -> int
     start = time.monotonic()

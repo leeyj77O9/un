@@ -1,0 +1,10 @@
+# modimport2000 벤치마크의 실제 사용자 모듈 의존 파일.
+# native_modimport.un의 `use _modimport_dep as dep`가 빌드 시 텍스트로 인라인된다.
+
+use iter
+
+fn work_inside_module(n: int) -> int
+    total = 0
+    for i in iter.range(0, n)
+        total += i % 13
+    -> total

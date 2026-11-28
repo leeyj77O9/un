@@ -291,7 +291,7 @@ $Pairs = @(
     [pscustomobject]@{ label = "inherit1000";   un = "bench/inheritance.un";   native = "bench/native_inheritance.un"; exe = "bench/native_inheritance.un"; node = "bench/node/inheritance.mjs"; python = "bench/python/inheritance.py" }
     [pscustomobject]@{ label = "set5000";       un = "bench/set.un";            native = "bench/native_set.un"; exe = "bench/native_set.un"; node = "bench/node/set.mjs";           python = "bench/python/set.py" }
     [pscustomobject]@{ label = "enum10000";     un = "bench/enum.un";           native = "bench/native_enum.un"; exe = "bench/native_enum.un"; node = "bench/node/enum.mjs";          python = "bench/python/enum_bench.py" }
-    [pscustomobject]@{ label = "modimport2000"; un = "bench/modimport.un";      native = "bench/native_modimport.un"; exe = "bench/native_modimport.un"; node = "bench/node/modimport.mjs";     python = "bench/python/modimport.py" }
+    [pscustomobject]@{ label = "modimport2000"; un = "bench/modimport.un";      native = "bench/native_modimport_native.un"; exe = "bench/native_modimport.un"; node = "bench/node/modimport.mjs";     python = "bench/python/modimport.py" }
     [pscustomobject]@{ label = "nanbox20000";   un = "bench/nanbox.un";         native = "bench/native_nanbox.un"; exe = "bench/native_nanbox.un"; node = "bench/node/nanbox.mjs";        python = "bench/python/nanbox.py" }
     # ---- BENCH-10/W-2026-11-24-BENCHKEY: 기존 벤치가 놓친 Un 전용 경로 ----
     # 문자열 키 dict(정수 키 dict5000의 bucket fast path와 대비),
@@ -1121,18 +1121,18 @@ if ($Report) {
     $out += "- **N/A** — Un의 pool/go/lock은 단일 스레드 협력형 shim이므로(TD-39)"
     $out += "  진정한 병렬성을 측정할 수 없고, 언어별 동시성 모델이 달라 공정할 비교가 성립하지 않는다."
     $out += ""
-    $out += "### Native/Exe 픽스처 주의 (2026-11-28)"
-    $out += "- regex6000, str_unicode: plain core에 re.find_all, str.split, to_upper가 없어"
-    $out += "  문자 스캔/리터럴 기반 근사 픽스처다. 같은 알고리즘이 아니므로 VM/JIT/Python/Node와"
-    $out += "  직접 비교하지 말 것."
-    $out += "- closure20000: 캡처 lambda 대신 annotated class 기반 캡처로 대체했다."
-    $out += "- set5000: core에 set.add/in lowering이 없어 dict[int,int] 기반으로 대체했다."
-    $out += "- matrix48: 중첩 리스트 인덱싱 대신 평면 list[int]를 사용한다(체크섬 동일)."
-    $out += "- inherit1000: 정수 보간 f-string 대신 상수 문자열을 사용한다(메서드 동작 동일)."
-    $out += "- modimport2000: 동일 파일 내 2단계 호출로 대체했다(실제 사용자 모듈 import 아님)."
-    $out += "- nanbox20000: core의 정수 전용 // 제한으로 float(i // 3)를 사용한다(양수 입력 동일)."
-    $out += "- dict_str5000: core 제한으로 키 생성을 측정 구간에 포함한다."
-    $out += "- slice_ops: for v in xs[2:8] 형태로 Slice lowering을 유지한다."
+    $out += "### Native/Exe 픽스처 상태 (2026-11-28)"
+    $out += "- re.find_all, str.split/to_upper, set.add/contains/in, 중첩 리스트 인덱싱,"
+    $out += "  f-string 정수 보간, float //, list[str].add, Slice 대입은 plain core에서 구현되어"
+    $out += "  각 픽스처가 원본 알고리즘을 사용한다(기대값 VM/plain 동일 확인)."
+    $out += "- closure20000: 캡처 lambda 의미는 유지하되, 반복문 지역 캡처가 VM(by-reference)과"
+    $out += "  plain(by-value)에서 달라 adder 10개를 명시 바인딩했다. 연산 결과는 동일(5400)."
+    $out += "- matrix48: list[list[int]] 반환이 core 제한이라 checksum만 int로 반환한다."
+    $out += "  시간 측정 범위와 연산 횟수는 원본과 동일하다."
+    $out += "- inherit1000: 파생 클래스 __init__가 상속 필드를 직접 쓰지 못해 name: str을"
+    $out += "  재선언했다. 메서드 동작과 결과는 동일하다."
+    $out += "- modimport2000: exe 레인은 실제 사용자 모듈 import를 사용한다. Compile Mode"
+    $out += "  (un native)는 모듈 함수를 core로 등록하지 않아 동일 연산의 로컬 함수를 사용한다."
     $out += ""
     $out += "## 12. Overall Comparison"
     $out += ""

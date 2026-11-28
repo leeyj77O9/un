@@ -1,0 +1,25 @@
+use io
+use time
+use iter
+
+# modimport2000 Compile Mode (un native) 대응.
+# un native는 사용자 모듈 함수를 core로 등록하지 않아 'call to non-core function'이
+# 발생한다. 워크로드/연산은 bench/_modimport_dep.un과 동일하게 로컬 함수로 둔다.
+# exe 레인(native_modimport.un)은 실제 사용자 모듈 import를 사용한다.
+
+fn work_inside_module(n: int) -> int
+    total = 0
+    for i in iter.range(0, n)
+        total += i % 13
+    -> total
+
+fn main() -> int
+    start = time.monotonic()
+    r = 0
+    while r < 7
+        work_inside_module(2000)
+        r += 1
+    io.write((time.monotonic() - start) * 1000.0 / 7.0)
+    -> 0
+
+main()

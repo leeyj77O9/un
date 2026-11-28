@@ -1,24 +1,19 @@
 use io
 use time
 
-# slice_ops의 plain-build 대응: 리스트 슬라이스 읽기 + 할당을 그대로 측정한다.
-# typeck이 xs[a:b]를 원소 타입(int)으로 추론하므로 슬라이스 결과를 직접
-# 인덱싱하지 않고 for-in으로 순회해 첫/마지막 원소를 얻는다.
+# slice_ops의 plain-build 대응: 원본 bench/slice_ops.un과 동일하게
+# part: list[int] = xs[2:8] 결과를 직접 인덱싱하고 슬라이스 대입도 그대로
+# 유지한다. core가 슬라이스 결과 타입을 list[int]로 추론하므로 가능하다.
 # 7회 실행 후 회당 ms 출력.
 
 fn slice_work(n: int) -> int
     xs: list[int] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     total = 0
     for i in 0..n
-        first = 0
-        last = 0
-        for v in xs[2:8]
-            if first == 0
-                first = v
-            last = v
-        total += first + last
+        part: list[int] = xs[2:8]
+        total += part[0] + part[len(part) - 1]   # 2 + 7 = 9
         xs[3:6] = [i, i + 1, i + 2]
-        total += xs[3] + xs[5]
+        total += xs[3] + xs[5]                   # i + (i + 2) = 2i + 2
     -> total
 
 fn main() -> int

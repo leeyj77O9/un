@@ -1,35 +1,20 @@
 use io
 use time
 
-# str_unicode의 plain build 대응: 유니코드 문자열 2000개를 만들고
-# 길이/중간 원소 계산까지 원본과 같은 값(6003)을 산출한다.
-# str.split()/str.to_upper()는 NRT core 밖이라 "ABC"를 리터럴에 미리 반영하고,
-# split 대신 '-' 사이 구간을 직접 센다. list[str].add도 TIR에서 거부되므로
-# 2000개 문자열 생성은 유지하되 중간 원소만 변수에 보관한다. 7회 실행 후 회당 ms 출력.
+# str_unicode의 plain build 대응: 원본과 동일하게 `한글-🎉-abc-{i}` 문자열 2000개를
+# 만들고 각 문자열에 to_upper()를 적용한 뒤 split("-")[2]의 길이까지 더한다(6003).
+# 7회 실행 후 회당 ms 출력.
 
 fn ascii_len(s: str) -> int
-    n = len(s)
-    parts = 0
-    count = 0
-    i = 0
-    while i < n
-        if s[i] == "-"
-            parts += 1
-            if parts == 3
-                break
-        else
-            if parts == 2
-                count += 1
-        i += 1
-    -> count
+    parts: list[str] = s.split("-")
+    -> len(parts[2])
 
 fn unicode_work(n: int) -> int
-    middle = ""
+    parts: list[str] = []
     for i in 0..n
-        s = `한글-🎉-ABC-{str(i)}`
-        if i == n // 2
-            middle = s
-    -> n * 3 + ascii_len(middle)
+        s = `한글-🎉-abc-{i}`
+        parts.add(s.to_upper())
+    -> len(parts) * 3 + ascii_len(parts[n // 2])
 
 fn main() -> int
     start = time.monotonic()
