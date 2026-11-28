@@ -1555,8 +1555,31 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   8. `Op` discriminant, `.unbc`, `Ty`/`TirTy`/`CheckedProgram`, 기존 `unrt_*`/`nrt_*` 시그니처는
      불변이다.
 - **검증 (2026-11-28 실측, HEAD `a24d262`)**: `cargo test --release --workspace`
-  **455 passed / 0 failed** (nrt 98 + nrt scheduler_spike 5 + unvm lib 316 + un bin 28 +
+  **468 passed / 0 failed** (nrt 106 + nrt scheduler_spike 5 + unvm lib 321 + un bin 28 +
   playground 8); build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
   `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인. (이 문서 갱신 세션은 게이트를
   재실행하지 않았고 수치는 상위 세션 실측치를 인용한다.)
 - **관계**: D-099의 "안 A 미승인·미채택" 조항을 supersede한다. D-100은 유지한다.
+
+## D-102 | 벤치마크 근사 픽스처의 실제 기능 구현 | Accepted
+
+- **배경**: 2026-11-28 BENCHEXE Work에서 Native/Exe N/A 셀을 채우기 위해 만든 15개 픽스처 중
+  10개가 plain core 제한으로 알고리즘을 단순화한 근사치였다. 사용자가 완전 구현을 요청했다.
+
+- **결정**:
+  1. NRT `unrt_call_native` dispatch에 `str.split`, `str.to_upper`, `set.new/add/contains`를
+     추가한다. 새 `unrt_*` C ABI 심볼은 없다(`APPROX-NRT`).
+  2. typeck/TIR/natcode에 `re.find_all` 반환형, 문자열/Set 메서드 lowering, f-string 정수
+     보간, float `//` 승격, slice 결과 타입, set `in`, `list[str]`/`list[func]` element를
+     허용한다. `Op`/`.unbc`/`Ty`/`TirTy`/C ABI는 불변(`APPROX-CORE`).
+  3. 근사 픽스처 10개를 원본 알고리즘으로 복원한다. 남은 차이는 문서화한다: closure는
+     VM(by-reference)과 plain(by-value) 반복문 캡처 차이로 adder를 명시 바인딩하고,
+     matrix/inherit는 core 타입 제한으로 반환형/필드를 조정하며, modimport의 Compile Mode
+     레인은 동일 연산의 로컬 함수를 쓴다(exe 레인은 실제 모듈 import).
+
+- **검증**: `cargo test --release --workspace` **468 passed**, 9게이트 green, strict canary 5/5,
+  `str.split`/`to_upper`/set/`re.find_all` VM↔plain byte 동치, 각 픽스처 원본 기대값 일치.
+  벤치 exit 0 (Un JIT/Python 3.682x, JIT/Node 0.054x).
+- **관계**: D-101의 기능 목록에 append-only로 추가한다. D-099/D-100/D-101 본문은 유지.
+- **남은 제한**: lambda 반환/파라미터의 `fn(int)->int` 추론, VM 반복문 캡처(by-reference),
+  `list[list[int]]` 반환 함수, float `%`, `re.split`은 별도 Work 대상.

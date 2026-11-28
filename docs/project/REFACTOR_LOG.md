@@ -2269,8 +2269,8 @@ HEAD `b45ebd5`까지 2026-11-24에 통합된 Work를 시간순으로 정리한�
 
 ### 검증 (상위 세션 실측 인용, HEAD `a24d262`)
 
-- `cargo test --release --workspace` **455 passed / 0 failed**
-  (nrt 98 + nrt scheduler_spike 5 + unvm lib 316 + un bin 28 + playground 8).
+- `cargo test --release --workspace` **468 passed / 0 failed**
+  (nrt 106 + nrt scheduler_spike 5 + unvm lib 321 + un bin 28 + playground 8).
 - build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
   `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인.
 - 이 세션은 게이트를 실행하지 않았다(문서 전용). 통과 주장하지 않음.

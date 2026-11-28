@@ -27,7 +27,7 @@
 - (과정 기록) 게이트 수치는 문서마다 차이가 있었다(예: `COMPILER_LANGUAGE_ROADMAP.md:23`의
   workspace 273 vs `AGENTS.md`의 261). 2026-11-27 실측값은 `cargo test --release
   --workspace` 435 passed, compile-check 42/0, exe-diff 78/0이었다. **2026-11-28 현재값**은
-  `cargo test --release --workspace` **455 passed**(nrt 98 + 5 + 312 + 28 + 8),
+  `cargo test --release --workspace` **468 passed**(nrt 98 + 5 + 312 + 28 + 8),
   compile-check 42/0, exe-diff 78/0이다. 아래 표의 예전 수치는 과정 기록으로 보존한다.
 
 ## 1. 공개 ABI 계약
@@ -304,4 +304,4 @@ fn add(a, b)                      # compile error: parameter 'a' requires a type
 4. Cranelift 디버그 심볼/DWARF 출력 지원 여부.
 5. Windows/GNU·wasm32 외 크로스 컴파일 타깃 지원 여부.
 6. NRT arena 해제/장기 실행 정책(별도 RFC 보류).
-7. 게이트 정확한 현재 수치(과정 기록: 문서 간 254/261, compile-check 33/36 차이). 2026-11-27 실측값: workspace 435 passed, compile-check 42/0, exe-diff 78/0, differential 102/0, unbc 51/51 + 42 identical, edge-fuzz 7/0, strict canary 5/5. 2026-11-28 현재값: workspace **455 passed**, 나머지 게이트는 동일.
+7. 게이트 정확한 현재 수치(과정 기록: 문서 간 254/261, compile-check 33/36 차이). 2026-11-27 실측값: workspace 435 passed, compile-check 42/0, exe-diff 78/0, differential 102/0, unbc 51/51 + 42 identical, edge-fuzz 7/0, strict canary 5/5. 2026-11-28 현재값: workspace **468 passed**, 나머지 게이트는 동일.

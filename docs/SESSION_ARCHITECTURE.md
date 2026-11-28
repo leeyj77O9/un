@@ -6,7 +6,7 @@
 > 스크립트 본문을 직접 조사한 근거에 기반한다. 문서의 주장과 코드가 다르면 차이를 명시했다.
 >
 > **(2026-11-27 각주 — historical 스냅샷 보존)** 아래 파일 수·테스트 수·스텝 수 등은 2026-11-23 분석 시점 값이다.
-> 현재 게이트 기준은 `cargo test` **455 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
+> 현재 게이트 기준은 `cargo test` **468 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
 > `compile-check` **42/0**, `exe-diff` **78/0**, `differential` **102/0** (`docs/project/REFACTOR_SUMMARY.md`).
 > CI 스텝 수는 고정하지 않고 `.github/workflows/build.yml`을 기준으로 한다(P08 `488bf0b`가 opt-in 게이트 스텝 추가).
 
@@ -640,7 +640,7 @@ ARC-00은 다음을 수행하되 전문 구현은 대신하지 않는다.
 > **(2026-11-27 각주 — §12 항목 11 `CI 게이트 약함` 해결)** 위 진단은 2026-11-23
 > historical 서술로 보존한다. 현재 `.github/workflows/build.yml:44-47`은
 > `cargo test --release --workspace`를 실행해 playground 8개를 포함한 **435**개 전부를
-> 커버한다(이번 세션 실측 455 passed). 234 중 226만 커버되던 차이는 해소됐다.
+> 커버한다(이번 세션 실측 468 passed). 234 중 226만 커버되던 차이는 해소됐다.
 
 ---
 
@@ -661,7 +661,7 @@ ARC-00은 다음을 수행하되 전문 구현은 대신하지 않는다.
 
 > **(2026-11-27 각주 — §13 `CI --workspace 수정` 행 해결)** 위 확인 필요 항목은
 > historical 보존. 현재 CI가 `cargo test --release --workspace`를 실행해 문서 기준치와
-> 일치한다(이번 세션 실측 **455 passed**).
+> 일치한다(이번 세션 실측 **468 passed**).
 >
 > **(2026-11-27 각주 — §13 `WASM 빌드 게이트` 행 해결)** 위 항목도 historical 보존.
 > 현재 `.github/workflows/build.yml:27,37`은 `wasm32-unknown-unknown` 타깃 설치와

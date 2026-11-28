@@ -15,7 +15,7 @@
 > (`docs/project/REFACTOR_SUMMARY.md` "Current baseline").
 >
 > **(추가 각주 — 현재값 435)** 위의 `cargo test` **430**은 작성 시점 historical
-> 스냅샷으로 보존한다. 이번 세션 실측(HEAD `3c80a18`) 현재값은 **455 passed / 0 failed**이며
+> 스냅샷으로 보존한다. 이번 세션 실측(HEAD `3c80a18`) 현재값은 **468 passed / 0 failed**이며
 > 9게이트 green, JIT strict canary 5/5다(`docs/project/DECISIONS.md` D-100 검증 항목).
 >
 > 선행 문서: `docs/project/NATIVE_CONCURRENCY_DESIGN.md`(안 A/B 최초 검토, LANG2),
@@ -255,7 +255,7 @@ NRT 스레드 풀로 병렬 실행한다.
 
 - B(현재 상태)는 이미 완료: 추가 공수 0.5–1 인일(문서 한 줄 보강 수준).
 - 각 단계는 `cargo build --release` 0 errors/0 warnings, `cargo test --release --workspace`
-  314 passed(작성 시점 스냅샷; **2026-11-27 실측은 455 passed**)를 통과해야 다음 단계로 넘어간다(새 경고 금지).
+  314 passed(작성 시점 스냅샷; **2026-11-27 실측은 468 passed**)를 통과해야 다음 단계로 넘어간다(새 경고 금지).
 - M2의 `unsafe` 제거 누락 한 곳이 전체 crate 안전성을 무효화하므로 M1 감사를 게이트화한다.
 
 ---

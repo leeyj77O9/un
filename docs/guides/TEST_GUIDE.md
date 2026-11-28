@@ -149,7 +149,7 @@ Overall exit code: 0
 
 `cargo test --release --workspace` covers the Rust side (451 tests as of 2026-11-28;
 the 2026-11-27 value was 435:
-nrt 98 + nrt scheduler_spike 5 + unvm lib 316 + un bin 28 + playground 8, including
+nrt 106 + nrt scheduler_spike 5 + unvm lib 321 + un bin 28 + playground 8, including
 the JIT entry-map isolation, repeated-native-call, sandbox path-confinement, and
 generic-type semantic-token regression guards). Additional runners compare
 execution shapes: `scripts/differential.ps1` runs every manifest file with
