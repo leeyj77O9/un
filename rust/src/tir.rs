@@ -2258,6 +2258,7 @@ fn body_is_core(node: &Node, source: &Source, checked: &CheckedProgram, fcheck: 
                         | TokenType::GreaterOrEqual
                         | TokenType::And
                         | TokenType::Or
+                        | TokenType::In
                         | TokenType::DotDot
                 );
                 if !ok {
@@ -2310,7 +2311,7 @@ fn body_is_core(node: &Node, source: &Source, checked: &CheckedProgram, fcheck: 
                 if let Some(first) = node.children.first() {
                     if first.kind == NodeKind::Identifier {
                         let name = source.span(first.start, first.length).to_string();
-                        if (name == "len" || name == "throw"
+                        if (name == "len" || name == "throw" || name == "set"
                             || name == "type" || name == "repr" || name == "str")
                             && !checked.sigs.contains_key(name.as_str())
                         {
@@ -5682,14 +5683,25 @@ fn lower_expr(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
         NodeKind::FString => {
             // The VM emits `ToStr` for each interpolation, then `FString` joins
             // the pieces. TIR already lowers Str `+` to `unrt_str_concat`, so a
-            // left fold over the pieces produces the same string. Interpolations
-            // must be statically Str; other types have no ToStr ABI in NRT.
+            // left fold over the pieces produces the same string. Scalar
+            // interpolations reuse the existing `types.str` native dispatch —
+            // the same rendering `str(i)` uses on the plain path — so no new
+            // C ABI symbol is needed.
             let mut pieces = Vec::with_capacity(node.children.len());
             for child in &node.children {
                 let (piece, ty) = lower_expr(child, ctx)?;
-                if ty != CoreTy::Str {
-                    return Err("f-string interpolation requires a str expression in the core".to_string());
-                }
+                let piece = if ty == CoreTy::Str {
+                    piece
+                } else if matches!(ty, CoreTy::Int | CoreTy::Float | CoreTy::Bool) {
+                    TirExpr::NativeCallExpr {
+                        module: "types".into(),
+                        member: "str".into(),
+                        args: vec![piece],
+                        ret: TirTy::Str,
+                    }
+                } else {
+                    return Err("f-string interpolation requires a str or scalar expression in the core".to_string());
+                };
                 pieces.push(piece);
             }
             if pieces.is_empty() {
@@ -5933,6 +5945,32 @@ fn lower_expr_expected(
     ctx: &mut LowerCtx,
     expected: Option<TirTy>,
 ) -> Result<(TirExpr, CoreTy), String> {
+    // `s: set[int] = set()` is an empty set constructor, not an empty literal.
+    // Use the annotation's element kind so later `s.add(x)` checks stay precise.
+    let is_empty_set_call = node.kind == NodeKind::Call
+        && node.children.first().is_some_and(|c| {
+            c.kind == NodeKind::Identifier && ctx.source.span(c.start, c.length) == "set"
+        })
+        && node
+            .children
+            .get(1)
+            .is_some_and(|a| a.kind == NodeKind::Tuple && a.children.is_empty());
+    if is_empty_set_call {
+        let elem = match expected {
+            Some(TirTy::SetGen(e)) => e,
+            _ => ObjElem::Obj,
+        };
+        let ret = TirTy::SetGen(elem);
+        return Ok((
+            TirExpr::NativeCallExpr {
+                module: "set".into(),
+                member: "new".into(),
+                args: vec![TirExpr::EmptyCollection { ty: TirTy::ListGen(elem) }],
+                ret,
+            },
+            CoreTy::from(ret),
+        ));
+    }
     let is_empty_list = node.kind == NodeKind::List && node.children.is_empty();
     let is_empty_dict = node.kind == NodeKind::Dict && node.children.is_empty();
     let is_empty_tuple = node.kind == NodeKind::Tuple && node.children.is_empty();
@@ -6172,11 +6210,26 @@ fn lower_binary_op(
             ))
         }
         TokenType::DoubleSlash => {
-            if a_ty != CoreTy::Int || b_ty != CoreTy::Int {
-                return Err("'//' requires int operands in the core".to_string());
+            if !numeric(a_ty) || !numeric(b_ty) {
+                return Err("'//' requires numeric operands in the core".to_string());
             }
+            if a_ty == CoreTy::Int && b_ty == CoreTy::Int {
+                return Ok((
+                    TirExpr::Bin(TirBinOp::IDiv, Box::new(a), Box::new(b)),
+                    CoreTy::Int,
+                ));
+            }
+            // VM semantics: a float operand yields `int(cast_long(a / b))`.
+            // Reuse the existing Float `Div` + `CastInt` pair so no new opcode
+            // or `unrt_*` symbol is needed; `typeck` already types `//` as Int.
+            let a = promote_int_to_float(a, a_ty);
+            let b = promote_int_to_float(b, b_ty);
             Ok((
-                TirExpr::Bin(TirBinOp::IDiv, Box::new(a), Box::new(b)),
+                TirExpr::CastInt(Box::new(TirExpr::Bin(
+                    TirBinOp::Div,
+                    Box::new(a),
+                    Box::new(b),
+                ))),
                 CoreTy::Int,
             ))
         }
@@ -6249,6 +6302,28 @@ fn lower_binary_op(
             };
             Ok((TirExpr::Bin(bin, Box::new(a), Box::new(b)), CoreTy::Bool))
         }
+        TokenType::In => {
+            // Set membership reuses the existing `unrt_call_native("set",
+            // "contains")` bridge; list membership keeps the dedicated
+            // `ListContains` path. Both are already core-supported values.
+            match b_ty {
+                CoreTy::SetGen(_) => Ok((
+                    TirExpr::NativeCallExpr {
+                        module: "set".into(),
+                        member: "contains".into(),
+                        args: vec![b, a],
+                        ret: TirTy::Bool,
+                    },
+                    CoreTy::Bool,
+                )),
+                CoreTy::ListInt | CoreTy::ListFloat | CoreTy::ListClass(_)
+                | CoreTy::ListLambda | CoreTy::ListGen(_) => Ok((
+                    TirExpr::ListContains(Box::new(b), Box::new(a)),
+                    CoreTy::Bool,
+                )),
+                _ => Err("'in' requires a list or set collection in the core".to_string()),
+            }
+        }
         _ => Err("operator is not supported in the core".to_string()),
     }
 }
@@ -6299,6 +6374,119 @@ fn lower_ternary(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), S
         ));
     }
     Err("ternary branches must have the same type".to_string())
+}
+
+/// Lower `str.to_upper()` / `str.split(sep)` through the existing
+/// `unrt_call_native("str", ...)` bridge. NRT owns the implementations; this
+/// side only declares the call shape and the precise return kind.
+fn lower_str_method_expr(
+    member: &str,
+    receiver: TirExpr,
+    args_tuple: &Node,
+    ctx: &mut LowerCtx,
+) -> Result<Option<(TirExpr, CoreTy)>, String> {
+    if args_tuple.kind != NodeKind::Tuple {
+        return Err("call arguments must be positional in the core".to_string());
+    }
+    let mut args = vec![receiver];
+    let ret = match member {
+        "to_upper" | "to_lower" => {
+            if !args_tuple.children.is_empty() {
+                return Err(format!("'{member}' takes no arguments"));
+            }
+            TirTy::Str
+        }
+        "split" => {
+            if args_tuple.children.len() != 1 {
+                return Err("'split' expects exactly one separator".to_string());
+            }
+            let (sep, sep_ty) = lower_expr(&args_tuple.children[0], ctx)?;
+            if sep_ty != CoreTy::Str {
+                return Err("'split' separator must be a str".to_string());
+            }
+            args.push(sep);
+            TirTy::ListGen(ObjElem::Str)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((
+        TirExpr::NativeCallExpr {
+            module: "str".into(),
+            member: member.into(),
+            args,
+            ret,
+        },
+        CoreTy::from(ret),
+    )))
+}
+
+/// Lower `s.add(x)` / `s.contains(x)` for a typed set through the same
+/// `unrt_call_native("set", ...)` bridge used by set literals.
+fn lower_set_method_expr(
+    member: &str,
+    receiver: TirExpr,
+    args_tuple: &Node,
+    ctx: &mut LowerCtx,
+    elem: ObjElem,
+) -> Result<Option<(TirExpr, CoreTy)>, String> {
+    let ret = match member {
+        "add" => TirTy::Obj,
+        "contains" => TirTy::Bool,
+        _ => return Ok(None),
+    };
+    if args_tuple.kind != NodeKind::Tuple || args_tuple.children.len() != 1 {
+        return Err(format!("'{member}' expects exactly one argument"));
+    }
+    let (arg, arg_cty) = lower_expr(&args_tuple.children[0], ctx)?;
+    let expected = CoreTy::from(tir_of_elem(elem));
+    if expected != CoreTy::Obj && arg_cty != expected {
+        return Err(format!("'{member}' argument does not match the set element type"));
+    }
+    Ok(Some((
+        TirExpr::NativeCallExpr {
+            module: "set".into(),
+            member: member.into(),
+            args: vec![receiver, arg],
+            ret,
+        },
+        CoreTy::from(ret),
+    )))
+}
+
+/// `set(...)` with zero or more values lowers to `("set", "new")`, reusing the
+/// same bridge as a set literal (no new C ABI symbol).
+fn lower_set_ctor(args_tuple: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), String> {
+    if args_tuple.kind != NodeKind::Tuple {
+        return Err("set() arguments must be positional".to_string());
+    }
+    let mut values = Vec::with_capacity(args_tuple.children.len());
+    let mut elem: Option<ObjElem> = None;
+    for child in &args_tuple.children {
+        let (value, cty) = lower_expr(child, ctx)?;
+        let next = elem_of_core(cty);
+        elem = Some(match elem {
+            None => next,
+            Some(prev) if prev == next => prev,
+            _ => ObjElem::Obj,
+        });
+        values.push(value);
+    }
+    let elem = elem.unwrap_or(ObjElem::Obj);
+    let inner = if values.is_empty() {
+        TirExpr::EmptyCollection { ty: TirTy::ListGen(elem) }
+    } else {
+        TirExpr::List(values)
+    };
+    let ret = TirTy::SetGen(elem);
+    Ok((
+        TirExpr::NativeCallExpr {
+            module: "set".into(),
+            member: "new".into(),
+            args: vec![inner],
+            ret,
+        },
+        CoreTy::from(ret),
+    ))
 }
 
 fn lower_list_method_expr(
@@ -6433,7 +6621,12 @@ fn lower_list_method_stmt(node: &Node, ctx: &mut LowerCtx) -> Result<Option<TirS
     }
     let head = callee.children.first().ok_or_else(|| "call without a receiver".to_string())?;
     let (receiver, rty) = lower_expr(head, ctx)?;
-    if !matches!(rty, CoreTy::ListInt | CoreTy::ListFloat | CoreTy::ListClass(_) | CoreTy::ListGen(_)) {
+    // `set.add` is not a list mutation: let `lower_call` route it through the
+    // existing `unrt_call_native("set", "add")` bridge instead.
+    if matches!(rty, CoreTy::SetGen(_)) {
+        return Ok(None);
+    }
+    if !matches!(rty, CoreTy::ListInt | CoreTy::ListFloat | CoreTy::ListClass(_) | CoreTy::ListLambda | CoreTy::ListGen(_)) {
         return Err(format!("method '{}' requires a list receiver in the core", member));
     }
     let args_node = node.children.get(1).ok_or_else(|| "call without arguments".to_string())?;
@@ -6761,6 +6954,9 @@ fn lower_call(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
             if module == "math" {
                 return lower_math_call(&member, args_tuple, ctx);
             }
+            if module == "set" && !ctx.checked.sigs.contains_key(module.as_str()) {
+                return lower_set_ctor(args_tuple, ctx);
+            }
             if module == "iter" && member == "array" {
                 return lower_iter_array(&args_tuple, ctx);
             }
@@ -6776,6 +6972,13 @@ fn lower_call(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
                         tir_ret,
                         TirTy::Int | TirTy::Float | TirTy::Bool | TirTy::Str
                             | TirTy::Bytes | TirTy::Class(_)
+                            // Collections returned by `unrt_call_native`
+                            // (e.g. `re.find_all` -> list[str]) keep their
+                            // tagged handle and precise element kind.
+                            | TirTy::ListInt | TirTy::ListFloat | TirTy::ListLambda
+                            | TirTy::ListClass(_) | TirTy::ListGen(_)
+                            | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt
+                            | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_)
                     ) {
                         let args = lower_arg_list(args_tuple, ctx)?;
                         return Ok((
@@ -6826,6 +7029,18 @@ fn lower_call(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
                     CoreTy::from(ret),
                 ));
             }
+        }
+        if rty == CoreTy::Str {
+            if let Some(str_method) = lower_str_method_expr(&member, recv, args_tuple, ctx)? {
+                return Ok(str_method);
+            }
+            return Err(format!("method '{member}' on a str is not supported in the core"));
+        }
+        if let CoreTy::SetGen(elem) = rty {
+            if let Some(set_method) = lower_set_method_expr(&member, recv, args_tuple, ctx, elem)? {
+                return Ok(set_method);
+            }
+            return Err(format!("method '{member}' on a set is not supported in the core"));
         }
         if matches!(rty, CoreTy::ListInt | CoreTy::ListFloat | CoreTy::ListClass(_) | CoreTy::ListGen(_)) {
             if let Some(list_method) = lower_list_method_expr(&member, recv, rty, args_tuple, ctx)? {
@@ -6947,6 +7162,15 @@ fn lower_call(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
         }, CoreTy::Obj));
     }
     let name = ctx.source.span(callee.start, callee.length);
+    // `set(...)` is a builtin constructor with 0..N arguments; the generic
+    // function path below cannot express that arity.
+    if name == "set" && !ctx.checked.sigs.contains_key("set") {
+        let args_node = node
+            .children
+            .get(1)
+            .ok_or_else(|| "call without arguments".to_string())?;
+        return lower_set_ctor(args_node, ctx);
+    }
     if let Some(slot) = slot_of(ctx, &name) {
         let local_ty = ctx.locals.get(slot as usize).copied();
         let lambda_info = ctx.lambda_vars.get(&slot).cloned();
@@ -8067,9 +8291,11 @@ fn validate_stmt(
                     TirTy::ListInt => TirTy::Int,
                     TirTy::ListFloat => TirTy::Float,
                     TirTy::ListClass(id) => TirTy::Class(id),
-                    _ => return Err("list.add requires a list[int], list[float] or list[class]".to_string()),
+                    TirTy::ListLambda => TirTy::Lambda(u32::MAX),
+                    TirTy::ListGen(e) => tir_of_elem(e),
+                    _ => return Err("list.add requires a list in the core".to_string()),
                 };
-                if expr_ty(arg, f, program, locals)? != elem {
+                if !same_ty(expr_ty(arg, f, program, locals)?, elem) {
                     return Err("list.add argument must match the list element type".to_string());
                 }
             }
@@ -8204,7 +8430,7 @@ fn validate_stmt(
                     TirExpr::Located { inner, .. } => inner.as_ref(),
                     other => other,
                 };
-                if !matches!(inner, TirExpr::Call(..) | TirExpr::MethodCall { .. } | TirExpr::CallObj { .. } | TirExpr::Await { .. }) {
+                if !matches!(inner, TirExpr::Call(..) | TirExpr::MethodCall { .. } | TirExpr::CallObj { .. } | TirExpr::Await { .. } | TirExpr::NativeCallExpr { .. }) {
                     return Err("expression statement must be a call".to_string());
                 }
                 let _ = expr_ty(expr, f, program, locals)?;
@@ -8561,6 +8787,66 @@ mod lower_call_tests {
         };
         assert!(expr_is_bytes(&native, &ctx));
         assert!(!expr_is_bytes(&TirExpr::Int(1), &ctx));
+    }
+}
+
+#[cfg(test)]
+mod core_approx_tests {
+    use super::*;
+
+    #[test]
+    fn float_floor_division_lowers_to_cast_int_of_div() {
+        let (expr, cty) = lower_binary_op(
+            TokenType::DoubleSlash,
+            TirExpr::Float(7.5),
+            CoreTy::Float,
+            TirExpr::Float(2.0),
+            CoreTy::Float,
+        )
+        .expect("float // float must lower in the core");
+        assert!(cty == CoreTy::Int);
+        match expr {
+            TirExpr::CastInt(inner) => {
+                assert!(matches!(*inner, TirExpr::Bin(TirBinOp::Div, ..)));
+            }
+            other => panic!("expected CastInt(Div(..)), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn int_floor_division_still_lowers_to_idiv() {
+        let (expr, cty) = lower_binary_op(
+            TokenType::DoubleSlash,
+            TirExpr::Int(7),
+            CoreTy::Int,
+            TirExpr::Int(2),
+            CoreTy::Int,
+        )
+        .expect("int // int must lower in the core");
+        assert!(cty == CoreTy::Int);
+        assert!(matches!(expr, TirExpr::Bin(TirBinOp::IDiv, ..)));
+    }
+
+    #[test]
+    fn set_membership_lowers_to_native_contains() {
+        let (expr, cty) = lower_binary_op(
+            TokenType::In,
+            TirExpr::Int(1),
+            CoreTy::Int,
+            TirExpr::Local(0),
+            CoreTy::SetGen(ObjElem::Int),
+        )
+        .expect("set membership must lower in the core");
+        assert!(cty == CoreTy::Bool);
+        match expr {
+            TirExpr::NativeCallExpr { module, member, ret, args } => {
+                assert_eq!(module.as_ref(), "set");
+                assert_eq!(member.as_ref(), "contains");
+                assert_eq!(ret, TirTy::Bool);
+                assert_eq!(args.len(), 2);
+            }
+            other => panic!("expected NativeCallExpr(set, contains), got {other:?}"),
+        }
     }
 }
 

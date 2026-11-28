@@ -4418,7 +4418,7 @@ impl<'a> Checker<'a> {
         if let Some(index) = node.children.get(1) {
             let _ = self.check_expr(index, env);
         }
-        match obj_ty {
+        let elem = match obj_ty {
             Ty::List(elem) | Ty::Set(elem) => refine_unknown((*elem).clone()),
             Ty::Dict(_, value) => (*value).clone(),
             Ty::Tuple(items) => {
@@ -4427,12 +4427,19 @@ impl<'a> Checker<'a> {
                         if let Some(Const::Int(i)) = index_node.value {
                             let index = i as usize;
                             if let Some(elem) = items.get(index) {
-                                return elem.clone();
+                                elem.clone()
+                            } else {
+                                refine_unknown(Ty::union(items.iter().cloned().collect()))
                             }
+                        } else {
+                            refine_unknown(Ty::union(items.iter().cloned().collect()))
                         }
+                    } else {
+                        refine_unknown(Ty::union(items.iter().cloned().collect()))
                     }
+                } else {
+                    refine_unknown(Ty::union(items.iter().cloned().collect()))
                 }
-                refine_unknown(Ty::union(items.iter().cloned().collect()))
             }
             Ty::Str => Ty::Str,
             // D-098: a byte string indexes to an `int` byte value (0..=255),
@@ -4444,6 +4451,14 @@ impl<'a> Checker<'a> {
                 self.error(node, format!("value of type '{}' does not support indexing", other));
                 Ty::Unknown
             }
+        };
+        // `xs[a:b]` is a list of the indexed collection's element type; only
+        // a plain index yields the element itself. This was inferred as the
+        // element type, which made `part: list[int] = xs[2:8]` fail.
+        if node.kind == NodeKind::Slice {
+            Ty::list(elem)
+        } else {
+            elem
         }
     }
 
@@ -4816,6 +4831,22 @@ impl<'a> Checker<'a> {
                     self.check_call_args_any(node.children.get(1), env);
                     return Ty::Any;
                 }
+                // `set(...)` accepts zero or more values; the generic builtin
+                // signature only models one argument. Infer the element type
+                // from the arguments (or `any` for an empty set) so that
+                // `s: set[int] = set()` and `set(1, 2, 3)` both type-check.
+                if name == "set" {
+                    let mut elem = Ty::Any;
+                    if let Some(args) = node.children.get(1).filter(|a| a.kind == NodeKind::Tuple) {
+                        for (i, arg) in args.children.iter().enumerate() {
+                            let ty = self.check_expr(arg, env);
+                            if i == 0 {
+                                elem = ty;
+                            }
+                        }
+                    }
+                    return Ty::Set(Rc::new(elem));
+                }
                 if let Some(ty) = builtin_ty(&name) {
                     if let Ty::Func { params, names, ret, required } = ty {
                         return self.apply_sig(
@@ -4969,6 +5000,8 @@ impl<'a> Checker<'a> {
                         let member_sig = match &other {
                             Ty::List(elem) => list_member_sig(elem, &member),
                             Ty::Dict(key, value) => dict_member_sig(key, value, &member),
+                            Ty::Str => str_member_sig(&member),
+                            Ty::Set(elem) => set_member_sig(elem, &member),
                             _ => None,
                         };
                         if let Some((params, param_names, required, ret)) = member_sig {
@@ -5726,6 +5759,27 @@ fn list_member_sig(elem: &Ty, name: &str) -> Option<(Vec<Ty>, Vec<String>, usize
     }
 }
 
+/// Str methods served by the existing `unrt_call_native("str", ...)`
+/// dispatch. NRT owns the implementations; typeck only needs the signature.
+fn str_member_sig(name: &str) -> Option<(Vec<Ty>, Vec<String>, usize, Ty)> {
+    match name {
+        "to_upper" | "to_lower" => Some((vec![], vec![], 0, Ty::Str)),
+        "split" => Some((vec![Ty::Str], vec!["sep".into()], 1, Ty::list(Ty::Str))),
+        _ => None,
+    }
+}
+
+/// Set methods served by the existing `unrt_call_native("set", ...)`
+/// dispatch. NRT owns the implementations; typeck only needs the signature.
+fn set_member_sig(elem: &Ty, name: &str) -> Option<(Vec<Ty>, Vec<String>, usize, Ty)> {
+    let e = elem.clone();
+    match name {
+        "add" => Some((vec![e], vec!["value".into()], 1, Ty::None_)),
+        "contains" => Some((vec![e], vec!["value".into()], 1, Ty::Bool)),
+        _ => None,
+    }
+}
+
 fn dict_member_sig(key: &Ty, value: &Ty, name: &str) -> Option<(Vec<Ty>, Vec<String>, usize, Ty)> {
     let list_k = Ty::list(key.clone());
     let list_v = Ty::list(Ty::Any);
@@ -5968,6 +6022,9 @@ pub(crate) fn native_module_ret_type(module: &str, member: &str) -> Option<Ty> {
         ("random", "uuid") => Some(string.clone()),
         ("re", "test") => Some(boolean.clone()),
         ("re", "escape") => Some(string.clone()),
+        // `re.find_all` returns a list of matched strings. NRT already serves
+        // this through the existing `unrt_call_native("re", "find_all")` bridge.
+        ("re", "find_all") => Some(Ty::list(string.clone())),
         // NAT-07 binary I/O results (fs.read_bytes / bytes.* constructors and
         // transformations). `bytes.len`/`bytes.get` stay int and the writers
         // stay none, matching the runtime signatures.
@@ -6721,5 +6778,31 @@ mod tests {
         assert!(argument
             .iter()
             .any(|e| e.message.contains("const argument for 'N' must be an integer literal")));
+    }
+
+    #[test]
+    fn re_find_all_ret_type_is_a_list_of_strings() {
+        assert_eq!(
+            native_module_ret_type("re", "find_all"),
+            Some(Ty::list(Ty::Str))
+        );
+        // Regression guards for neighbouring `re` entries.
+        assert_eq!(native_module_ret_type("re", "test"), Some(Ty::Bool));
+        assert_eq!(native_module_ret_type("re", "escape"), Some(Ty::Str));
+    }
+
+    #[test]
+    fn str_and_set_core_member_signatures_are_declared() {
+        let (params, _, required, ret) = str_member_sig("split").expect("str.split");
+        assert_eq!(params, vec![Ty::Str]);
+        assert_eq!(required, 1);
+        assert_eq!(ret, Ty::list(Ty::Str));
+        assert_eq!(str_member_sig("to_upper").map(|sig| sig.3), Some(Ty::Str));
+        let (params, _, required, ret) =
+            set_member_sig(&Ty::Int, "contains").expect("set.contains");
+        assert_eq!(params, vec![Ty::Int]);
+        assert_eq!(required, 1);
+        assert_eq!(ret, Ty::Bool);
+        assert_eq!(set_member_sig(&Ty::Int, "add").map(|sig| sig.3), Some(Ty::None_));
     }
 }

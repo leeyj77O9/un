@@ -4483,7 +4483,12 @@ fn emit_expr<M: Module>(
                 TirTy::Obj | TirTy::Class(_) => (raw, TirTy::Obj),
                 // Tuple/set constructor and accessor dispatches return tagged
                 // handles; keep their precise static type for later indexing.
-                TirTy::SetGen(_) | TirTy::TupleGen(_) => (raw, *ret),
+                // The same applies to collections returned by native module
+                // calls such as `re.find_all` -> list[str].
+                TirTy::ListInt | TirTy::ListFloat | TirTy::ListLambda
+                | TirTy::ListClass(_) | TirTy::ListGen(_)
+                | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt
+                | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_) => (raw, *ret),
                 _ => unreachable!("unsupported bridged native call result"),
             }
         }
