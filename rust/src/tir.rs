@@ -1323,6 +1323,21 @@ const MAX_CORE_ARITY: usize = 8;
 
 
 
+/// A generic list whose element kind is a scalar denotes the same NRT handle
+/// as that scalar's dedicated `ListX` variant. Nested collection elements
+/// (`list[list[int]]`) produce `ListGen(Int)` where a `list[int]` literal
+/// produces `ListInt`; both are lists of ints in the runtime.
+fn list_gen_matches(elem: ObjElem, list: TirTy) -> bool {
+    match list {
+        TirTy::ListInt => elem == ObjElem::Int,
+        TirTy::ListFloat => elem == ObjElem::Float,
+        TirTy::ListLambda => elem == ObjElem::Lambda,
+        TirTy::ListClass(_) => matches!(elem, ObjElem::Class(_)),
+        TirTy::ListGen(other) => elem == other,
+        _ => false,
+    }
+}
+
 fn same_ty(a: TirTy, b: TirTy) -> bool {
     match (a, b) {
         (TirTy::Class(_), TirTy::Class(_)) => true,
@@ -1333,6 +1348,9 @@ fn same_ty(a: TirTy, b: TirTy) -> bool {
         // selects the native entry point, it is not part of the value's ABI.
         (TirTy::Lambda(_), TirTy::Lambda(_)) => true,
         (TirTy::Obj, _) | (_, TirTy::Obj) if tir_is_ref(a) && tir_is_ref(b) => true,
+        (TirTy::ListGen(elem), other) | (other, TirTy::ListGen(elem)) => {
+            list_gen_matches(elem, other)
+        }
         _ => a == b,
     }
 }
@@ -1837,7 +1855,11 @@ pub fn core_rejection_reason(fcheck: &FnCheck) -> Option<String> {
         // Bytes values are opaque NObj handles in NRT (nrt/src/bytes_native.rs).
         Ty::Bytes => {}
         Ty::List(elem) => {
-            if !matches!(elem.as_ref(), Ty::Int | Ty::Float | Ty::Class(_)) {
+            // Nested collections are first-class core values: `ObjElem::List`
+            // encodes their depth and leaf kind flat, and the NRT list ABI
+            // accepts them as tagged handles. Use the same recursive element
+            // check as params/locals instead of a flat scalar allowlist.
+            if !is_core_elem(elem) {
                 return Some(format!("'{}' returns non-core 'list[{}]'", sig.name, elem.display()));
             }
         }
@@ -5924,6 +5946,30 @@ fn lower_expr(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
             }
             Err(format!("unknown variable '{name}'"))
         }
+        NodeKind::Lambda => {
+            // A lambda used as a value (returned with `-> fn(...)`, stored in a
+            // typed collection literal, etc.) is lowered to the same NRT
+            // closure handle as an assignment-bound lambda. No new ABI.
+            let idx = ctx.lambdas.len() as u32;
+            let captures = synthesize_lambda(node, ctx, idx)?;
+            let func_index = ctx.lambda_base + idx;
+            let (kinds, ret_kind) = {
+                let f = &ctx.lambdas[idx as usize];
+                let k = f.params.iter().copied().map(abi_kind).collect();
+                let r = f.ret.map_or(3, abi_kind);
+                (k, r)
+            };
+            Ok((
+                TirExpr::MakeClosure {
+                    func_index,
+                    captures,
+                    kinds,
+                    ret_kind,
+                    parallel: false,
+                },
+                CoreTy::Lambda(func_index),
+            ))
+        }
         NodeKind::Unary => lower_unary(node, ctx),
         NodeKind::Binary => lower_binary(node, ctx),
         NodeKind::Ternary => lower_ternary(node, ctx),
@@ -6234,12 +6280,23 @@ fn lower_binary_op(
             ))
         }
         TokenType::Percent => {
-            if a_ty != CoreTy::Int || b_ty != CoreTy::Int {
-                return Err("'%' requires int operands in the core".to_string());
+            if !numeric(a_ty) || !numeric(b_ty) {
+                return Err("'%' requires numeric operands in the core".to_string());
             }
+            if a_ty == CoreTy::Int && b_ty == CoreTy::Int {
+                return Ok((
+                    TirExpr::Bin(TirBinOp::Mod, Box::new(a), Box::new(b)),
+                    CoreTy::Int,
+                ));
+            }
+            // VM semantics: any Float operand makes `%` a Float operation.
+            // Mixed Int/Float operands are promoted before the fmod lowering
+            // in natcode, matching `typeck`'s `Float` result for `%`.
+            let a = promote_int_to_float(a, a_ty);
+            let b = promote_int_to_float(b, b_ty);
             return Ok((
                 TirExpr::Bin(TirBinOp::Mod, Box::new(a), Box::new(b)),
-                CoreTy::Int,
+                CoreTy::Float,
             ));
         }
         TokenType::BAnd | TokenType::BOr | TokenType::BXor | TokenType::LeftShift | TokenType::RightShift => {
@@ -6692,8 +6749,8 @@ fn lower_args(nodes: &[&Node], ctx: &mut LowerCtx) -> Result<Vec<TirExpr>, Strin
     let mut args = Vec::with_capacity(nodes.len());
     for arg in nodes {
         // A native call can take an inline lambda (`pool.map(fn(x) -> x * 2,
-        // ...)`). `lower_expr` has no Lambda arm: synthesize it the same way
-        // assignment and direct lambda calls do.
+        // ...)`). Synthesize it here so the argument keeps the direct-call
+        // entry path instead of a boxed closure handle.
         if arg.kind == NodeKind::Lambda {
             let idx = ctx.lambdas.len() as u32;
             let captures = synthesize_lambda(arg, ctx, idx)?;
@@ -7382,11 +7439,14 @@ fn lower_call(node: &Node, ctx: &mut LowerCtx) -> Result<(TirExpr, CoreTy), Stri
                 let id = ctx.classes.id(name).ok_or_else(|| format!("unknown class '{name}'"))?;
                 CoreTy::ListClass(id)
             }
+            // Nested collections (and other generic element kinds) keep an
+            // explicit element-kind handle, matching `tir_ty_from_ty` and the
+            // declared-type lowering for locals and parameters.
             other => {
-                return Err(format!(
-                    "'{name}' returns 'list[{}]' which is not core-supported",
-                    other.display()
-                ))
+                let tty = tir_ty_from_ty(ctx.classes, other).ok_or_else(|| {
+                    format!("'{name}' returns 'list[{}]' which is not core-supported", other.display())
+                })?;
+                CoreTy::ListGen(elem_of_tir(tty))
             }
         },
         Ty::Dict(key, value) => match (key.as_ref(), value.as_ref()) {
@@ -7991,11 +8051,22 @@ fn expr_ty(expr: &TirExpr, f: &TirFn, program: &TirProgram, locals: &[TirTy]) ->
                         Err("'/' requires numbers".to_string())
                     }
                 }
-                IDiv | Mod => {
+                IDiv => {
                     if a == TirTy::Int && b == TirTy::Int {
                         Ok(TirTy::Int)
                     } else {
-                        Err("'//' and '%' require int operands in the core".to_string())
+                        Err("'//' requires int operands in the core".to_string())
+                    }
+                }
+                Mod => {
+                    // `%` follows the VM's numeric rule: Int for int/int,
+                    // Float (fmod) when either operand is a Float.
+                    if a == TirTy::Int && b == TirTy::Int {
+                        Ok(TirTy::Int)
+                    } else if numeric(a) && numeric(b) {
+                        Ok(TirTy::Float)
+                    } else {
+                        Err("'%' requires numeric operands in the core".to_string())
                     }
                 }
                 BAnd | BOr | BXor | Shl | Shr => {
@@ -9023,5 +9094,51 @@ mod class_parents_tests {
         // Every declared class still has a registration slot, including the
         // base; the edge itself is the only new information.
         assert_eq!(classes.names, vec!["Base".to_string(), "Child".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod core_collection_tests {
+    use super::*;
+    use crate::typeck::{FnCheck, FnSig};
+
+    fn fncheck(ret: Ty) -> FnCheck {
+        FnCheck {
+            sig: FnSig {
+                name: "mk".into(),
+                params: vec![],
+                param_names: vec![],
+                ret,
+                required: 0,
+                is_method: false,
+                receiver: 0,
+                variadic: false,
+            },
+            locals: vec![],
+            local_types: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn nested_list_return_is_core_supported() {
+        use std::rc::Rc;
+        let nested = Ty::List(Rc::new(Ty::List(Rc::new(Ty::Int))));
+        assert!(core_rejection_reason(&fncheck(nested)).is_none());
+        assert!(core_rejection_reason(&fncheck(Ty::List(Rc::new(Ty::Str)))).is_none());
+    }
+
+    #[test]
+    fn generic_list_element_matches_dedicated_variant() {
+        // The element read out of `list[list[int]]` is `ListGen(Int)` while a
+        // `list[int]` literal is `ListInt`; they denote the same NRT handle.
+        assert!(same_ty(TirTy::ListGen(ObjElem::Int), TirTy::ListInt));
+        assert!(same_ty(TirTy::ListInt, TirTy::ListGen(ObjElem::Int)));
+        assert!(!same_ty(TirTy::ListGen(ObjElem::Int), TirTy::ListFloat));
+        // The outer list itself stays distinct from `list[int]`.
+        let nested = ObjElem::List {
+            depth: 1,
+            leaf: LeafElem::Int,
+        };
+        assert!(!same_ty(TirTy::ListGen(nested), TirTy::ListInt));
     }
 }

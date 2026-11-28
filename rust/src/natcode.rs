@@ -4,6 +4,7 @@ use crate::bytecode::Program;
 use crate::objify::EmitOutcome;
 use crate::tir::{abi_kind, elem_of_tir, seq_elem_tir, tir_is_ref, tir_of_elem, TirBinOp, TirCmp, TirExpr, TirFn, TirMatchArm, TirPattern, TirProgram, TirStmt, TirTy, TirUnOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::TrapCode;
 use cranelift_codegen::ir::{types, Block, AbiParam, InstBuilder, MemFlagsData, UserFuncName};
 use cranelift_codegen::settings::{self, Configurable};
@@ -5115,15 +5116,37 @@ fn emit_binop<M: Module>(
             return (wrapped, TirTy::Int);
         }
         TirBinOp::Mod => {
-            emit_mod_zero_guard(emitter, builder, module, b);
-            let minus_one = builder.ins().iconst(types::I64, -1);
-            let is_m1 = builder.ins().icmp(IntCC::Equal, b, minus_one);
-            let one = builder.ins().iconst(types::I64, 1);
-            let b_safe = builder.ins().select(is_m1, one, b);
-            let zero_v = builder.ins().iconst(types::I64, 0);
-            let rem = builder.ins().srem(a, b_safe);
-            let result = builder.ins().select(is_m1, zero_v, rem);
-            (result, TirTy::Int)
+            if a_ty == TirTy::Int && b_ty == TirTy::Int {
+                emit_mod_zero_guard(emitter, builder, module, b);
+                let minus_one = builder.ins().iconst(types::I64, -1);
+                let is_m1 = builder.ins().icmp(IntCC::Equal, b, minus_one);
+                let one = builder.ins().iconst(types::I64, 1);
+                let b_safe = builder.ins().select(is_m1, one, b);
+                let zero_v = builder.ins().iconst(types::I64, 0);
+                let rem = builder.ins().srem(a, b_safe);
+                let result = builder.ins().select(is_m1, zero_v, rem);
+                return (result, TirTy::Int);
+            }
+            // Float (and mixed) `%` matches the VM's Rust `f64` remainder:
+            // the sign follows the dividend and a zero divisor yields NaN
+            // rather than a runtime error. `a - trunc(a/b)*b` is fmod without
+            // a new C ABI symbol. `fmod(x, ±inf) == x` for finite x needs an
+            // override because `0 * inf` would otherwise poison the formula.
+            let a = ensure_float(a, a_ty, builder);
+            let b = ensure_float(b, b_ty, builder);
+            let q = builder.ins().fdiv(a, b);
+            let truncated = builder.ins().trunc(q);
+            let product = builder.ins().fmul(truncated, b);
+            let rem = builder.ins().fsub(a, product);
+            let inf = builder.ins().f64const(Ieee64::with_float(f64::INFINITY));
+            let max = builder.ins().f64const(Ieee64::with_float(f64::MAX));
+            let abs_b = builder.ins().fabs(b);
+            let abs_a = builder.ins().fabs(a);
+            let b_is_inf = builder.ins().fcmp(FloatCC::Equal, abs_b, inf);
+            let a_in_range = builder.ins().fcmp(FloatCC::LessThanOrEqual, abs_a, max);
+            let use_dividend = builder.ins().band(b_is_inf, a_in_range);
+            let result = builder.ins().select(use_dividend, a, rem);
+            (result, TirTy::Float)
         }
         TirBinOp::BAnd => match (a_ty, b_ty) {
             (TirTy::Int, TirTy::Int) => (builder.ins().band(a, b), TirTy::Int),

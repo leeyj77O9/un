@@ -1435,6 +1435,18 @@ impl<'a> Checker<'a> {
             }
         }
         for (k, v) in info.fields {
+            // `scan_self_assignments` seeds fields written by this class's
+            // methods with `Ty::Unknown` before their types can be inferred.
+            // Do not let that placeholder erase a concrete annotation inherited
+            // from a base: TIR needs the annotated type to lower `self.x = ...`
+            // into a typed member store instead of rejecting it as Obj vs Str.
+            if matches!(v, Ty::Unknown)
+                && merged
+                    .get(&k)
+                    .is_some_and(|inherited| !matches!(inherited, Ty::Unknown | Ty::Any))
+            {
+                continue;
+            }
             merged.insert(k, v);
         }
         info.fields = merged;
@@ -1853,6 +1865,23 @@ impl Env {
         }
         out
     }
+
+    /// Loop bodies are checked in a forked environment so that narrowing facts
+    /// established inside the loop do not leak out. Declarations made in the
+    /// body must still reach `FnCheck.local_types`: the TIR uses those types to
+    /// assign local slots and to propagate an annotation into an empty
+    /// collection literal (`row: list[int] = []`). Adopt only names that did
+    /// not exist before the loop; existing bindings keep their base types.
+    fn adopt_loop_names(&mut self, body: &Env) {
+        for name in &body.order {
+            if self.lookup(name).is_some() {
+                continue;
+            }
+            if let Some(ty) = body.lookup(name) {
+                self.declare(name, ty.clone());
+            }
+        }
+    }
 }
 
 fn merge_arms(base: &Env, arms: &[Env]) -> Env {
@@ -2148,7 +2177,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn class_field(&self, class_name: &str, name: &str) -> Option<Ty> {
+    /// Raw inherited field lookup. Unlike `class_field`, the `Unknown` marker
+    /// is preserved so a later assignment can refine it to the value's type.
+    fn class_field_raw(&self, class_name: &str, name: &str) -> Option<Ty> {
         let mut current = Some(class_name.to_string());
         let mut seen = Vec::new();
         while let Some(name_c) = current {
@@ -2158,11 +2189,15 @@ impl<'a> Checker<'a> {
             seen.push(name_c.clone());
             let info = self.classes.get(&name_c)?;
             if let Some(field) = info.fields.get(name) {
-                return Some(refine_unknown(field.clone()));
+                return Some(field.clone());
             }
             current = info.bases.first().cloned();
         }
         None
+    }
+
+    fn class_field(&self, class_name: &str, name: &str) -> Option<Ty> {
+        self.class_field_raw(class_name, name).map(refine_unknown)
     }
 
     fn class_method(&self, class_name: &str, name: &str) -> Option<Ty> {
@@ -2818,8 +2853,8 @@ impl<'a> Checker<'a> {
             Ty::Class(class) => {
                 let class = class.to_string();
                 let subst = self.receiver_subst(&class, receiver);
-                if self.class_field(&class, member).is_some() {
-                    let known = substitute_generic(&self.class_field(&class, member).unwrap(), &subst);
+                if let Some(raw_field) = self.class_field_raw(&class, member) {
+                    let known = substitute_generic(&raw_field, &subst);
                     let refined = refine_unknown(known.clone());
                     if !assignable(&refined, &vty, &self.classes) {
                         self.error(
@@ -3293,7 +3328,7 @@ impl<'a> Checker<'a> {
         if let Some(cond) = cond {
             self.check_condition(cond, env);
         }
-        let base = env.clone();
+        let mut base = env.clone();
         let mut arm = base.fork();
         if let Some(cond) = cond {
             let facts = self.narrowing_facts(cond, &base);
@@ -3303,6 +3338,7 @@ impl<'a> Checker<'a> {
         if let Some(body) = node.children.get(1) {
             self.check_block_no_terminate_reset(body, &mut arm);
         }
+        base.adopt_loop_names(&arm);
         *env = base;
     }
 
@@ -3314,12 +3350,13 @@ impl<'a> Checker<'a> {
         if let Some(target) = target {
             self.bind_for_target(target, elem_ty, env);
         }
-        let base = env.clone();
+        let mut base = env.clone();
         let mut arm = base.fork();
         arm.loop_depth += 1;
         if let Some(body) = body {
             self.check_block_no_terminate_reset(body, &mut arm);
         }
+        base.adopt_loop_names(&arm);
         *env = base;
     }
 
@@ -5960,10 +5997,10 @@ pub fn assignable(target: &Ty, value: &Ty, classes: &HashMap<String, ClassInfo>)
         (Ty::Union(members), value) => {
             members.iter().any(|m| assignable(m, value, classes))
         }
-        (Ty::List(a), Ty::List(b)) => assignable_elem(a, b),
-        (Ty::Set(a), Ty::Set(b)) => assignable_elem(a, b),
+        (Ty::List(a), Ty::List(b)) => assignable_elem(a, b, classes),
+        (Ty::Set(a), Ty::Set(b)) => assignable_elem(a, b, classes),
         (Ty::Dict(k1, v1), Ty::Dict(k2, v2)) => {
-            assignable_elem(k1, k2) && assignable_elem(v1, v2)
+            assignable_elem(k1, k2, classes) && assignable_elem(v1, v2, classes)
         }
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| assignable(x, y, classes))
@@ -5974,8 +6011,11 @@ pub fn assignable(target: &Ty, value: &Ty, classes: &HashMap<String, ClassInfo>)
             }
             is_subclass_with(classes, b, a)
         }
-        (Ty::Func { params: a_params, names: _, ret: a_ret, required: a_req }, Ty::Func { params: b_params, names: _, ret: b_ret, required: b_req }) if a_req == b_req => {
-            a_params.len() == b_params.len()
+        (Ty::Func { params: a_params, names: _, ret: a_ret, required: a_req }, Ty::Func { params: b_params, names: _, ret: b_ret, required: b_req }) => {
+            // `check_lambda` types lambdas as `fn(any)->any` with required=0;
+            // such a stub must fill a typed `fn(int)->int` slot.
+            b_req <= a_req
+                && a_params.len() == b_params.len()
                 && a_params
                     .iter()
                     .zip(b_params.iter())
@@ -6024,7 +6064,7 @@ pub(crate) fn native_module_ret_type(module: &str, member: &str) -> Option<Ty> {
         ("re", "escape") => Some(string.clone()),
         // `re.find_all` returns a list of matched strings. NRT already serves
         // this through the existing `unrt_call_native("re", "find_all")` bridge.
-        ("re", "find_all") => Some(Ty::list(string.clone())),
+        ("re", "find_all") | ("re", "split") => Some(Ty::list(string.clone())),
         // NAT-07 binary I/O results (fs.read_bytes / bytes.* constructors and
         // transformations). `bytes.len`/`bytes.get` stay int and the writers
         // stay none, matching the runtime signatures.
@@ -6050,9 +6090,12 @@ pub(crate) fn native_module_ret_type(module: &str, member: &str) -> Option<Ty> {
     }
 }
 
-fn assignable_elem(a: &Ty, b: &Ty) -> bool {
+fn assignable_elem(a: &Ty, b: &Ty, classes: &HashMap<String, ClassInfo>) -> bool {
     if matches!(a, Ty::Any | Ty::Generic { .. }) || matches!(b, Ty::Any | Ty::Generic { .. }) {
         return true;
+    }
+    if matches!((a, b), (Ty::Func { .. }, Ty::Func { .. })) {
+        return assignable(a, b, classes);
     }
     a == b
 }
@@ -6730,6 +6773,75 @@ mod tests {
         let source = Rc::new(source);
         let root = crate::parser::parse(tokens, source.clone()).expect("parse");
         check_program(&source, &root)
+    }
+
+    /// Parse, typecheck and lower to core TIR. Both stages must succeed: these
+    /// regressions were typeck-clean but rejected by the TIR gate.
+    fn checked_and_lowered(
+        text: &str,
+    ) -> Result<(CheckedProgram, crate::tir::TirProgram), String> {
+        let mut source = Source::new("core_regression.un", text);
+        let tokens = crate::lexer::lex(&mut source).expect("lex");
+        let source = Rc::new(source);
+        let root = crate::parser::parse(tokens, source.clone()).expect("parse");
+        let checked = check_program(&source, &root).map_err(|errors| format!("{errors:?}"))?;
+        let lowered = crate::tir::TirProgram::lower(&source, &root, &checked, &[])
+            .map_err(|error| error.to_string())?;
+        Ok((checked, lowered))
+    }
+
+    #[test]
+    fn loop_local_annotated_empty_list_reaches_tir() {
+        let (checked, lowered) = checked_and_lowered(
+            "fn f() -> int\n    total = 0\n    for i in 0..3\n        row: list[int] = []\n        row.add(i)\n        total += row[0]\n    -> total\n",
+        )
+        .expect("for-local `row: list[int] = []` must lower into core TIR");
+        let f = checked.functions.iter().find(|f| f.sig.name == "f").expect("f");
+        assert_eq!(
+            f.local_types.get("row"),
+            Some(&Ty::List(Rc::new(Ty::Int))),
+            "the loop-local annotation must survive into FnCheck.local_types"
+        );
+        assert!(lowered.functions.iter().any(|f| f.name == "f"));
+    }
+
+    #[test]
+    fn while_local_annotated_empty_list_reaches_tir() {
+        let (checked, lowered) = checked_and_lowered(
+            "fn f() -> int\n    i = 0\n    total = 0\n    while i < 3\n        row: list[int] = []\n        row.add(i)\n        total += row[0]\n        i += 1\n    -> total\n",
+        )
+        .expect("while-local `row: list[int] = []` must lower into core TIR");
+        let f = checked.functions.iter().find(|f| f.sig.name == "f").expect("f");
+        assert_eq!(f.local_types.get("row"), Some(&Ty::List(Rc::new(Ty::Int))));
+        assert!(lowered.functions.iter().any(|f| f.name == "f"));
+    }
+
+    #[test]
+    fn derived_class_keeps_inherited_annotated_field() {
+        let (checked, lowered) = checked_and_lowered(
+            "class Animal\n    name: str\n    fn __init__(name: str)\n        self.name = name\n\
+             class Dog: Animal\n    fn __init__(name: str)\n        self.name = name\n",
+        )
+        .expect("derived __init__ writing an inherited annotated field must lower");
+        let dog = checked.classes.get("Dog").expect("Dog");
+        assert_eq!(dog.fields.get("name"), Some(&Ty::Str));
+        let dog_id = lowered.class_names.iter().position(|n| n == "Dog").expect("Dog in TIR");
+        assert_eq!(
+            lowered.class_fields[dog_id].get("name"),
+            Some(&Ty::Str),
+            "TIR must carry the base field's annotated type"
+        );
+    }
+
+    #[test]
+    fn self_assignment_refines_unknown_class_field() {
+        let (checked, lowered) = checked_and_lowered(
+            "class Box\n    fn __init__(value: str)\n        self.value = value\n",
+        )
+        .expect("a self-assignment must refine an unannotated field for core TIR");
+        let box_info = checked.classes.get("Box").expect("Box");
+        assert_eq!(box_info.fields.get("value"), Some(&Ty::Str));
+        assert!(lowered.class_names.iter().any(|n| n == "Box"));
     }
 
     #[test]
