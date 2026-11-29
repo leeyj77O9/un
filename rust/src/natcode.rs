@@ -6,7 +6,7 @@ use crate::tir::{abi_kind, elem_of_tir, seq_elem_tir, tir_is_ref, tir_of_elem, T
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::TrapCode;
-use cranelift_codegen::ir::{types, Block, AbiParam, InstBuilder, MemFlagsData, UserFuncName};
+use cranelift_codegen::ir::{types, Block, AbiParam, BlockArg, InstBuilder, MemFlagsData, UserFuncName};
 use cranelift_codegen::settings::{self, Configurable};
 use std::path::Path;
 
@@ -310,7 +310,7 @@ pub fn native_compile(program_id: u64, program: &Program, tir: &TirProgram) -> V
         let internal_sig = internal_signature(&module, f, NativeMode::Vm, false);
         let ffi_sig = ffi_signature(&module, f);
         let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &internal_fids, *internal, &internal_sig, &tir.functions, NativeMode::Vm, true, false, false, &HashSet::new(), false)
+            emit_internal(f, &mut module, &internal_fids, *internal, &internal_sig, &tir.functions, &tir.class_field_order, NativeMode::Vm, true, false, false, &HashSet::new(), false)
         }));
         if std::env::var_os("UV_TIR_DEBUG").is_some() {
             match &guard {
@@ -799,7 +799,7 @@ pub fn obj_compile(
         let sig = internal_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
         let needs_frame = error_free.get(i).copied().map(|p| !p).unwrap_or(true);
         let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &fids, fid, &sig, &tir.functions, NativeMode::Obj, needs_frame, closure_calls_frame_free, propagate.contains(&i), &propagate, parallel)
+            emit_internal(f, &mut module, &fids, fid, &sig, &tir.functions, &tir.class_field_order, NativeMode::Obj, needs_frame, closure_calls_frame_free, propagate.contains(&i), &propagate, parallel)
         }));
         match guard {
             Ok(Ok(())) => emitted.push(f.name.clone()),
@@ -973,6 +973,10 @@ struct FnEmit<'a> {
     fns: &'a [TirFn],
     vars: &'a [Variable],
     local_tys: &'a [TirTy],
+    /// Class field declaration order, mirroring `nrt_register_field` order.
+    /// Lets a statically known receiver resolve `self.field` to a layout
+    /// index without a runtime string lookup.
+    class_field_order: &'a [Vec<String>],
     fid_exit: Option<cranelift_module::FuncId>,
     acquired: Variable,
     bail_blk: Block,
@@ -1179,6 +1183,7 @@ fn emit_internal<M: Module>(
     func_id: cranelift_module::FuncId,
     sig: &cranelift_codegen::ir::Signature,
     fns: &[TirFn],
+    class_field_order: &[Vec<String>],
     mode: NativeMode,
     needs_frame: bool,
     closure_calls_frame_free: bool,
@@ -1767,6 +1772,7 @@ fn emit_internal<M: Module>(
         fns,
         vars: &vars,
         local_tys: &f.locals,
+        class_field_order,
         fid_exit,
         acquired,
         bail_blk,
@@ -3029,12 +3035,14 @@ fn emit_stmt<M: Module>(
             false
         }
         TirStmt::MemberSet { receiver, member, value } => {
-            let (recv, _) = emit_expr(receiver, emitter, builder, module, f);
+            let (recv, recv_ty) = emit_expr(receiver, emitter, builder, module, f);
             let (v, v_ty) = emit_expr(value, emitter, builder, module, f);
             let v = wrap_as_obj(v, v_ty, emitter, builder, module);
-            let gv = embed_str_bytes(emitter, module, builder, member.as_bytes());
+            let token = static_field_index(emitter, recv_ty, member.as_ref()).map(fast_field_name);
+            let name: &[u8] = token.as_ref().map(|t| t.as_slice()).unwrap_or(member.as_bytes());
+            let gv = embed_str_bytes(emitter, module, builder, name);
             let nptr = builder.ins().symbol_value(types::I64, gv);
-            let nlen = builder.ins().iconst(types::I64, member.as_bytes().len() as i64);
+            let nlen = builder.ins().iconst(types::I64, name.len() as i64);
             let id = emitter.unrt_member_set.expect("unrt import required for classes");
             let set_ref = module.declare_func_in_func(id, builder.func);
             let res = builder.ins().call(set_ref, &[recv, nptr, nlen, v]);
@@ -3766,6 +3774,154 @@ fn raw_value_for_ty(
     }
 }
 
+/// Conservative static check: is this TIR expression an i64 scalar?
+///
+/// Used only to pick the no-dispatch f-string fast path *before* emitting any
+/// code, so a rejected candidate falls through to the ordinary bridge with its
+/// trace frame and argument-evaluation order unchanged. Unknown forms are
+/// deliberately reported as non-Int.
+fn tir_expr_static_int(e: &TirExpr, emitter: &FnEmit) -> bool {
+    match e {
+        TirExpr::Int(_) => true,
+        TirExpr::Located { inner, .. } => tir_expr_static_int(inner, emitter),
+        TirExpr::Local(slot) => emitter.local_tys.get(*slot as usize) == Some(&TirTy::Int),
+        // `Len` / `CastInt` / `Call` can raise. The ordinary bridge pushes a
+        // trace frame *before* evaluating the argument, so skipping it for a
+        // raising arg would change the traceback. Keep them on that path.
+        _ => false,
+    }
+}
+
+/// Render a raw i64 as decimal bytes and hand them to the existing
+/// `unrt_str_from_bytes` ABI. This is the exact rendering of the VM's
+/// `Payload::Int` `to_string()` (which is what `types.str` reaches via
+/// `display` on a tag-0 NObj), including `-` for negatives and the full
+/// `i64::MIN` magnitude. No new C symbol is introduced.
+fn emit_int_to_str_fast<M: Module>(
+    v: cranelift_codegen::ir::Value,
+    emitter: &mut FnEmit,
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+) -> cranelift_codegen::ir::Value {
+    // '-' + 19 digits + one slack byte is enough for every i64.
+    const CAP: i64 = 22;
+    let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+        cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+        CAP as u32,
+        1,
+    ));
+    let base = builder.ins().stack_addr(types::I64, slot, 0);
+    let cap = builder.ins().iconst(types::I64, CAP);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let neg = builder.ins().icmp(IntCC::SignedLessThan, v, zero);
+    // Wrapping subtraction keeps the magnitude of i64::MIN correct (2^63).
+    let neg_mag = builder.ins().isub(zero, v);
+    let mag = builder.ins().select(neg, neg_mag, v);
+    // The loop-exit condition is true for every value once all digits are
+    // consumed, so zero must be classified from the *original* magnitude.
+    let orig_zero = builder.ins().icmp(IntCC::Equal, mag, zero);
+    let ten = builder.ins().iconst(types::I64, 10);
+    let one = builder.ins().iconst(types::I64, 1);
+    let ascii_zero_i64 = builder.ins().iconst(types::I64, b'0' as i64);
+    let ascii_zero_i8 = builder.ins().iconst(types::I8, b'0' as i64);
+    let ascii_minus_i8 = builder.ins().iconst(types::I8, b'-' as i64);
+
+    let loop_blk = builder.create_block();
+    let body_blk = builder.create_block();
+    let exit_blk = builder.create_block();
+    builder.append_block_param(loop_blk, types::I64); // magnitude
+    builder.append_block_param(loop_blk, types::I64); // next write position
+    builder.append_block_param(exit_blk, types::I64); // last written digit position
+    builder.ins().jump(loop_blk, &[BlockArg::Value(mag), BlockArg::Value(cap)]);
+
+    builder.switch_to_block(loop_blk);
+    let cur_mag = builder.block_params(loop_blk)[0];
+    let cur_pos = builder.block_params(loop_blk)[1];
+    let done = builder.ins().icmp(IntCC::Equal, cur_mag, zero);
+    builder.ins().brif(done, exit_blk, &[BlockArg::Value(cur_pos)], body_blk, &[]);
+
+    builder.switch_to_block(body_blk);
+    let next_pos = builder.ins().isub(cur_pos, one);
+    let digit = builder.ins().urem(cur_mag, ten);
+    let byte = builder.ins().iadd(digit, ascii_zero_i64);
+    let byte = builder.ins().ireduce(types::I8, byte);
+    let addr = builder.ins().iadd(base, next_pos);
+    builder.ins().store(MemFlagsData::new(), byte, addr, 0);
+    let next_mag = builder.ins().udiv(cur_mag, ten);
+    builder.ins().jump(loop_blk, &[BlockArg::Value(next_mag), BlockArg::Value(next_pos)]);
+    builder.seal_block(loop_blk);
+    builder.seal_block(body_blk);
+
+    builder.switch_to_block(exit_blk);
+    let after_pos = builder.block_params(exit_blk)[0];
+    let zero_blk = builder.create_block();
+    let nonzero_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.append_block_param(nonzero_blk, types::I64);
+    builder.append_block_param(done_blk, types::I64);
+    builder.ins().brif(orig_zero, zero_blk, &[], nonzero_blk, &[BlockArg::Value(after_pos)]);
+
+    builder.switch_to_block(zero_blk);
+    let zero_pos = builder.ins().iconst(types::I64, CAP - 1);
+    let zero_addr = builder.ins().iadd(base, zero_pos);
+    builder.ins().store(MemFlagsData::new(), ascii_zero_i8, zero_addr, 0);
+    builder.ins().jump(done_blk, &[BlockArg::Value(zero_pos)]);
+    builder.seal_block(zero_blk);
+
+    builder.switch_to_block(nonzero_blk);
+    let np = builder.block_params(nonzero_blk)[0];
+    builder.ins().jump(done_blk, &[BlockArg::Value(np)]);
+    builder.seal_block(nonzero_blk);
+    builder.seal_block(exit_blk);
+
+    builder.switch_to_block(done_blk);
+    let digits_start = builder.block_params(done_blk)[0];
+    // The sign byte is written at `digits_start - 1`. For a positive value it
+    // lies just outside [start, cap) and is therefore never read.
+    let sign_pos = builder.ins().isub(digits_start, one);
+    let sign_addr = builder.ins().iadd(base, sign_pos);
+    builder.ins().store(MemFlagsData::new(), ascii_minus_i8, sign_addr, 0);
+    let start = builder.ins().select(neg, sign_pos, digits_start);
+    let len = builder.ins().isub(cap, start);
+    let ptr = builder.ins().iadd(base, start);
+    let id = emitter
+        .unrt_str_new
+        .expect("unrt_str_from_bytes import required for f-string fast path");
+    let fref = module.declare_func_in_func(id, builder.func);
+    let call = builder.ins().call(fref, &[ptr, len]);
+    builder.seal_block(done_blk);
+    builder.inst_results(call)[0]
+}
+
+
+/// Resolve a member name to a class field layout index when the receiver type
+/// is statically known. Plain (`NativeMode::Obj`) builds use the NRT field
+/// layout, which is registered in `TirProgram::class_field_order`, so the same
+/// index is valid for derived instances (inherited fields come first).
+/// Vm-mode builds use a different member lookup and keep the string path.
+fn static_field_index(emitter: &FnEmit, recv_ty: TirTy, member: &str) -> Option<usize> {
+    if emitter.mode != NativeMode::Obj {
+        return None;
+    }
+    let TirTy::Class(id) = recv_ty else {
+        return None;
+    };
+    emitter
+        .class_field_order
+        .get(id as usize)
+        .and_then(|names| names.iter().position(|n| n.as_str() == member))
+}
+
+/// Encode a statically resolved field index as a synthetic member-name token.
+/// `0xFF` is not a valid UTF-8 byte, so a user-written field name can never
+/// collide with this token; NRT decodes it and skips the string lookup.
+fn fast_field_name(index: usize) -> [u8; 9] {
+    let mut token = [0u8; 9];
+    token[0] = 0xFF;
+    token[1..].copy_from_slice(&(index as u64).to_le_bytes());
+    token
+}
+
 fn emit_expr<M: Module>(
     expr: &TirExpr,
     emitter: &mut FnEmit,
@@ -4275,10 +4431,12 @@ fn emit_expr<M: Module>(
             (obj, *ret)
         }
         TirExpr::MemberGet { receiver, member, ret } => {
-            let (recv, _) = emit_expr(receiver, emitter, builder, module, f);
-            let gv = embed_str_bytes(emitter, module, builder, member.as_bytes());
+            let (recv, recv_ty) = emit_expr(receiver, emitter, builder, module, f);
+            let token = static_field_index(emitter, recv_ty, member.as_ref()).map(fast_field_name);
+            let name: &[u8] = token.as_ref().map(|t| t.as_slice()).unwrap_or(member.as_bytes());
+            let gv = embed_str_bytes(emitter, module, builder, name);
             let nptr = builder.ins().symbol_value(types::I64, gv);
-            let nlen = builder.ins().iconst(types::I64, member.as_bytes().len() as i64);
+            let nlen = builder.ins().iconst(types::I64, name.len() as i64);
             let id = emitter.unrt_member_get.expect("unrt import required for classes");
             let get_ref = module.declare_func_in_func(id, builder.func);
             let res = builder.ins().call(get_ref, &[recv, nptr, nlen]);
@@ -4506,6 +4664,26 @@ fn emit_expr<M: Module>(
             }
         }
         TirExpr::NativeCallExpr { module: mod_name, member: member_name, args, ret } => {
+            // W-2026-11-29-PERF-V9-FSTRING: TIR lowers each scalar f-string
+            // piece to `types.str(<scalar>)`. For a statically Int piece the
+            // plain bridge boxes the i64, walks the module/member match chain,
+            // renders via `display`, allocates a second NObj, and brackets the
+            // whole thing with a trace frame ??even though a tag-0 integer can
+            // never raise. Emit its decimal rendering inline instead and reuse
+            // the existing `unrt_str_from_bytes` ABI. The decision is made
+            // before any code is emitted, so all other native calls (including
+            // Float/Bool interpolations) keep the exact old path.
+            if emitter.mode == NativeMode::Obj
+                && mod_name.as_ref() == "types"
+                && member_name.as_ref() == "str"
+                && args.len() == 1
+                && *ret == TirTy::Str
+                && emitter.unrt_str_new.is_some()
+                && tir_expr_static_int(&args[0], emitter)
+            {
+                let (v, _) = emit_expr(&args[0], emitter, builder, module, f);
+                return (emit_int_to_str_fast(v, emitter, builder, module), TirTy::Str);
+            }
             // `("str", "get")` is a leaf runtime index operation, like the
             // dedicated `ListGet` gate: pushing a call frame here would leave
             // two frames at an uncaught index error and make NRT dump an extra
@@ -4936,6 +5114,33 @@ fn emit_expr<M: Module>(
             emit_binop(*op, a, a_ty, b, b_ty, emitter, builder, module)
         }
         TirExpr::Cmp(op, lhs, rhs) => {
+            // W-2026-11-29-PERF-V10-STREQ: a comparison against a statically
+            // known ASCII 1-char literal reads the other Str operand's NRT
+            // bytes directly. This removes both FFI calls from the hot path:
+            // `unrt_str_from_bytes` (materializing the literal) and
+            // `unrt_obj_eq` (comparing it). Ordering comparisons, non-ASCII /
+            // multi-byte literals and non-Str operands keep the original path.
+            if emitter.mode == NativeMode::Obj && matches!(*op, TirCmp::Eq | TirCmp::Ne) {
+                let lhs_lit = as_str_literal(lhs);
+                let rhs_lit = as_str_literal(rhs);
+                let picked = lhs_lit.or(rhs_lit).filter(|s| s.len() == 1 && s.is_ascii());
+                if let Some(lit) = picked {
+                    let lit_is_lhs = lhs_lit.is_some();
+                    let (other_expr, lit_expr) = if lit_is_lhs { (&**rhs, &**lhs) } else { (&**lhs, &**rhs) };
+                    let (value, ty) = emit_expr(other_expr, emitter, builder, module, f);
+                    if ty == TirTy::Str {
+                        return emit_cmp_str_ascii1(*op, value, lit.as_bytes()[0], emitter, builder, module);
+                    }
+                    // Unexpected non-Str operand: rebuild the pure literal and
+                    // defer to the generic FFI path with the original order.
+                    let (literal, literal_ty) = emit_expr(lit_expr, emitter, builder, module, f);
+                    return if lit_is_lhs {
+                        emit_cmp(*op, literal, literal_ty, value, ty, emitter, builder, module)
+                    } else {
+                        emit_cmp(*op, value, ty, literal, literal_ty, emitter, builder, module)
+                    };
+                }
+            }
             let (a, a_ty) = emit_expr(lhs, emitter, builder, module, f);
             let (b, b_ty) = emit_expr(rhs, emitter, builder, module, f);
             emit_cmp(*op, a, a_ty, b, b_ty, emitter, builder, module)
@@ -5347,6 +5552,89 @@ fn emit_cmp<M: Module>(
         return (builder.ins().icmp(cc, a, b), TirTy::Bool);
     }
     unreachable!("validator forbids incomparable types")
+}
+
+/// W-2026-11-29-PERF-V10-STREQ: strip source-span wrappers so a literal that
+/// reached TIR through `Located` is still recognized as a static Str value.
+fn as_str_literal(expr: &TirExpr) -> Option<&str> {
+    match expr {
+        TirExpr::Str(s) => Some(s.as_str()),
+        TirExpr::Located { inner, .. } => as_str_literal(inner),
+        _ => None,
+    }
+}
+
+/// Emit `value == <ASCII 1-char literal>` (or its negation) without FFI.
+///
+/// NRT layout assumed here (defined in `rust/nrt/src/obj.rs` and used by
+/// `rust/nrt/src/strings.rs`):
+///   handle -> NObj { tag: i64 @+0, a: i64 @+8, b: i64 @+16 }, tag 6 = Str
+///   NObj.a -> `Box<String>`; String/Vec<u8> = { cap @+0, ptr @+8, len @+16 }
+///   (the field order is pinned for the current toolchain by the unit test in
+///   `rust/nrt/src/strings.rs`; `cargo test` fails loudly if it ever changes)
+/// A valid one-byte UTF-8 `String` holds exactly one ASCII scalar, so
+/// `len == 1 && bytes[0] == literal` is exactly Rust `String` equality.
+/// Any other tag falls back to `unrt_obj_eq`, so cross-type / bytes / UTF-16
+/// behavior and error strings stay byte-identical. This path is only emitted
+/// in `NativeMode::Obj`, whose objects are always NRT NObj handles: `--embed`
+/// bypasses natcode and `NativeMode::Vm` bails on every Str-using function.
+fn emit_cmp_str_ascii1<M: Module>(
+    op: TirCmp,
+    value: cranelift_codegen::ir::Value,
+    byte: u8,
+    emitter: &mut FnEmit<'_>,
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+) -> (cranelift_codegen::ir::Value, TirTy) {
+    let tag = builder.ins().load(types::I64, MemFlagsData::new(), value, 0);
+    let six = builder.ins().iconst(types::I64, 6);
+    let is_str = builder.ins().icmp(IntCC::Equal, tag, six);
+
+    let fast_blk = builder.create_block();
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    let result = builder.append_block_param(done_blk, types::I8);
+    builder.ins().brif(is_str, fast_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(fast_blk);
+    let sptr = builder.ins().load(types::I64, MemFlagsData::new(), value, 8);
+    let slen = builder.ins().load(types::I64, MemFlagsData::new(), sptr, 16);
+    let one64 = builder.ins().iconst(types::I64, 1);
+    let len_ok = builder.ins().icmp(IntCC::Equal, slen, one64);
+    // String/Vec field order on this toolchain: cap @+0, data ptr @+8, len @+16.
+    let bytes_ptr = builder.ins().load(types::I64, MemFlagsData::new(), sptr, 8);
+    let actual = builder.ins().load(types::I8, MemFlagsData::new(), bytes_ptr, 0);
+    let expected = builder.ins().iconst(types::I8, byte as i64);
+    let byte_ok = builder.ins().icmp(IntCC::Equal, actual, expected);
+    let eq_fast = builder.ins().band(len_ok, byte_ok);
+    builder.ins().jump(done_blk, &[eq_fast.into()]);
+    builder.seal_block(fast_blk);
+
+    builder.switch_to_block(slow_blk);
+    // Exact fallback: materialize the literal and reuse the existing FFI.
+    let gv = embed_str_bytes(emitter, module, builder, &[byte]);
+    let ptr = builder.ins().symbol_value(types::I64, gv);
+    let len = builder.ins().iconst(types::I64, 1);
+    let str_id = emitter.unrt_str_new.expect("unrt import required for Str");
+    let str_ref = module.declare_func_in_func(str_id, builder.func);
+    let res = builder.ins().call(str_ref, &[ptr, len]);
+    let literal = builder.inst_results(res)[0];
+    let eq_id = emitter.unrt_obj_eq.expect("unrt_obj_eq import required for Str comparison");
+    let eq_ref = module.declare_func_in_func(eq_id, builder.func);
+    let res = builder.ins().call(eq_ref, &[value, literal]);
+    let raw = builder.inst_results(res)[0];
+    let eq_slow = builder.ins().ireduce(types::I8, raw);
+    builder.ins().jump(done_blk, &[eq_slow.into()]);
+    builder.seal_block(slow_blk);
+
+    builder.switch_to_block(done_blk);
+    builder.seal_block(done_blk);
+    if op == TirCmp::Ne {
+        let one = builder.ins().iconst(types::I8, 1);
+        (builder.ins().bxor(result, one), TirTy::Bool)
+    } else {
+        (result, TirTy::Bool)
+    }
 }
 
 fn int_cmp(op: TirCmp) -> IntCC {
