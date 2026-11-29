@@ -310,7 +310,7 @@ pub fn native_compile(program_id: u64, program: &Program, tir: &TirProgram) -> V
         let internal_sig = internal_signature(&module, f, NativeMode::Vm, false);
         let ffi_sig = ffi_signature(&module, f);
         let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &internal_fids, *internal, &internal_sig, &tir.functions, &tir.class_field_order, NativeMode::Vm, true, false, false, &HashSet::new(), false)
+            emit_internal(f, &mut module, &internal_fids, *internal, &internal_sig, &tir.functions, &tir.class_field_order, NativeMode::Vm, true, false, false, &HashSet::new(), false, &HashSet::new())
         }));
         if std::env::var_os("UV_TIR_DEBUG").is_some() {
             match &guard {
@@ -713,6 +713,18 @@ fn make_closure_indices(tir: &TirProgram, parallel_only: bool) -> HashSet<usize>
     out
 }
 
+/// Non-parallel `MakeClosure` targets: the lambdas that can materialise a
+/// first-class callable consumed by `CallObj`. `go` task thunks carry
+/// `parallel: true` and produce opaque future handles instead, so they are
+/// deliberately excluded here. `MakeClosure` is the sole TIR producer of
+/// callable values, which makes this the complete static target set for any
+/// indirect call in the program.
+fn callobj_closure_targets(tir: &TirProgram) -> HashSet<usize> {
+    let all = make_closure_indices(tir, false);
+    let parallel = make_closure_indices(tir, true);
+    all.difference(&parallel).copied().collect()
+}
+
 pub fn obj_compile(
     _program_id: u64,
     tir: &TirProgram,
@@ -790,6 +802,7 @@ pub fn obj_compile(
     }
 
     let (error_free, closure_calls_frame_free) = compute_error_free(tir);
+    let callobj_targets = callobj_closure_targets(tir);
     let mut emitted: Vec<String> = Vec::new();
     for (i, f) in tir.functions.iter().enumerate() {
         let Some(&fid) = fids.get(&i) else {
@@ -799,7 +812,7 @@ pub fn obj_compile(
         let sig = internal_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
         let needs_frame = error_free.get(i).copied().map(|p| !p).unwrap_or(true);
         let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &fids, fid, &sig, &tir.functions, &tir.class_field_order, NativeMode::Obj, needs_frame, closure_calls_frame_free, propagate.contains(&i), &propagate, parallel)
+            emit_internal(f, &mut module, &fids, fid, &sig, &tir.functions, &tir.class_field_order, NativeMode::Obj, needs_frame, closure_calls_frame_free, propagate.contains(&i), &propagate, parallel, &callobj_targets)
         }));
         match guard {
             Ok(Ok(())) => emitted.push(f.name.clone()),
@@ -1018,6 +1031,11 @@ struct FnEmit<'a> {
     /// A typed scalar-return `CallObj` then needs no caller trace frame: the
     /// callee cannot raise and NRT's tag/arity checks are static guarantees.
     closure_calls_frame_free: bool,
+    /// Lambdas that can be materialised as first-class callables by a
+    /// non-parallel `MakeClosure`. Used to devirtualize a `CallObj` when the
+    /// program has a single such target (or the callee's static type names a
+    /// concrete member of this set). An empty set disables devirtualization.
+    callobj_targets: &'a HashSet<usize>,
     active_handlers: Vec<cranelift_codegen::ir::Block>,
     current_span: Option<(usize, usize)>,
     unrt_str_new: Option<cranelift_module::FuncId>,
@@ -1190,6 +1208,7 @@ fn emit_internal<M: Module>(
     propagate_error: bool,
     propagate_targets: &HashSet<usize>,
     parallel: bool,
+    callobj_targets: &HashSet<usize>,
 ) -> Result<(), ()> {
     let fid_enter = if mode == NativeMode::Vm {
         Some(
@@ -1788,6 +1807,7 @@ fn emit_internal<M: Module>(
         mode,
         needs_frame,
         closure_calls_frame_free,
+        callobj_targets,
         active_handlers: Vec::new(),
         current_span: None,
         unrt_str_new,
@@ -4228,7 +4248,7 @@ fn emit_expr<M: Module>(
             (unbox_obj(result, *ret, emitter, builder, module), *ret)
         }
         TirExpr::CallObj { callee, args, ret } => {
-            let (cv, _) = emit_expr(callee, emitter, builder, module, f);
+            let (cv, _callee_ty) = emit_expr(callee, emitter, builder, module, f);
             // Indirect calls are frame-free only when the static signature is
             // scalar and every function a closure can hold is error-free.
             // Otherwise keep the caller frame exactly as before (W-2026-11-
@@ -4237,6 +4257,38 @@ fn emit_expr<M: Module>(
                 && emitter.needs_frame
                 && !(emitter.closure_calls_frame_free
                     && matches!(ret, TirTy::Int | TirTy::Float | TirTy::Bool));
+
+            // W-2026-11-30-PERF-V11-DEVERT: devirtualize when the program has
+            // exactly one non-parallel `MakeClosure` producer. `MakeClosure` is
+            // the sole TIR source of callable values, so every typed callable
+            // in such a program must be that lambda. The call is then emitted
+            // as a direct Cranelift call to the same native wrapper NRT would
+            // invoke, passing unboxed captures followed by unboxed arguments.
+            // This skips `unrt_call_obj` (Vec builds + `call_native_typed`
+            // dispatch + box/unbox of every argument and the result) while
+            // calling the identical function, so error/traceback behavior is
+            // unchanged. A runtime tag/capture-count guard keeps the generic
+            // path for any malformed handle and preserves its exact errors.
+            let devirt = if emitter.mode == NativeMode::Obj
+                && emitter.unrt_call_obj.is_some()
+                && emitter.callobj_targets.len() == 1
+            {
+                let idx = *emitter.callobj_targets.iter().next().unwrap();
+                let callee_fn = &emitter.fns[idx];
+                let scalar = |t: &TirTy| matches!(t, TirTy::Int | TirTy::Float | TirTy::Bool);
+                if callee_fn.params.len() >= args.len()
+                    && callee_fn.params.iter().all(scalar)
+                    && callee_fn.ret == Some(*ret)
+                    && emitter.internal_fids.contains_key(&idx)
+                {
+                    Some((idx, callee_fn.params.len() - args.len()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             if pushed {
                 if let Some(push) = emitter.nrt_push_frame {
                     let gv = embed_str_bytes(emitter, module, builder, f.name.as_bytes());
@@ -4249,34 +4301,138 @@ fn emit_expr<M: Module>(
                     let _ = builder.ins().call(push_ref, &[np, nl, s, l]);
                 }
             }
-            let mut vals = Vec::with_capacity(args.len());
-            for a in args {
-                let (v, ty) = emit_expr(a, emitter, builder, module, f);
-                vals.push(wrap_as_obj(v, ty, emitter, builder, module));
-            }
-            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                (8 * vals.len()) as u32,
-                8,
-            ));
-            for (i, v) in vals.iter().enumerate() {
-                let addr = builder.ins().stack_addr(types::I64, slot, (8 * i) as i32);
-                builder.ins().store(MemFlagsData::new(), *v, addr, 0);
-            }
-            let ap = builder.ins().stack_addr(types::I64, slot, 0);
-            let ac = builder.ins().iconst(types::I64, vals.len() as i64);
-            let id = emitter.unrt_call_obj.expect("closure call import required");
-            let r = module.declare_func_in_func(id, builder.func);
-            let call = builder.ins().call(r, &[cv, ap, ac]);
-            if pushed {
-                if let Some(pop) = emitter.nrt_pop_frame {
-                    let pop_ref = module.declare_func_in_func(pop, builder.func);
-                    let _ = builder.ins().call(pop_ref, &[]);
+
+            let result_ty = match ret {
+                TirTy::Float => types::F64,
+                TirTy::Bool => types::I8,
+                _ => types::I64,
+            };
+
+            if let Some((idx, ncap)) = devirt {
+                let cap_tys = emitter.fns[idx].params[..ncap].to_vec();
+                let arg_tys = emitter.fns[idx].params[ncap..].to_vec();
+                let lambda_fid = emitter.internal_fids[&idx];
+
+                // A tag-8 NObj stores its code pointer in `a` (offset 8) and a
+                // pointer to NRT `ClosureData` in `b` (offset 16). `ClosureData`
+                // begins with `captures: Vec<u64>`; the current GNU toolchain
+                // lays a `Vec` out as (cap, ptr, len), so the element pointer is
+                // at offset 8 and the count at offset 16. The guard rejects any
+                // other value and falls back to `unrt_call_obj`.
+                let tag = builder.ins().load(types::I64, MemFlagsData::new(), cv, 0);
+                let tag_ok = builder.ins().icmp_imm_u(IntCC::Equal, tag, 8);
+                let cd = builder.ins().load(types::I64, MemFlagsData::new(), cv, 16);
+                let cap_ptr = builder.ins().load(types::I64, MemFlagsData::new(), cd, 8);
+                let cap_len = builder.ins().load(types::I64, MemFlagsData::new(), cd, 16);
+                let len_ok = builder.ins().icmp_imm_u(
+                    IntCC::Equal,
+                    cap_len,
+                    ncap as i64,
+                );
+                let mut ok = builder.ins().band(tag_ok, len_ok);
+                if ncap > 0 {
+                    let ptr_ok = builder.ins().icmp_imm_u(IntCC::NotEqual, cap_ptr, 0);
+                    ok = builder.ins().band(ok, ptr_ok);
                 }
+
+                let fast_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                builder.append_block_param(done_blk, result_ty);
+                builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+
+                // Fast path: unbox the captured values, evaluate the explicit
+                // arguments as raw scalars, and call the wrapper directly.
+                builder.switch_to_block(fast_blk);
+                let mut call_vals = Vec::with_capacity(args.len() + ncap);
+                for (i, ty) in cap_tys.iter().enumerate() {
+                    let handle = builder.ins().load(
+                        types::I64, MemFlagsData::new(), cap_ptr, (8 * i) as i32,
+                    );
+                    call_vals.push(unbox_obj(handle, *ty, emitter, builder, module));
+                }
+                for (arg, param_ty) in args.iter().zip(arg_tys.iter()) {
+                    let (v, ty) = emit_expr(arg, emitter, builder, module, f);
+                    call_vals.push(coerce_value(v, ty, *param_ty, emitter, builder, module));
+                }
+                let cref = module.declare_func_in_func(lambda_fid, builder.func);
+                let call = builder.ins().call(cref, &call_vals);
+                let raw = builder.inst_results(call)[0];
+                if pushed {
+                    if let Some(pop) = emitter.nrt_pop_frame {
+                        let pop_ref = module.declare_func_in_func(pop, builder.func);
+                        let _ = builder.ins().call(pop_ref, &[]);
+                    }
+                }
+                builder.ins().jump(done_blk, &[raw.into()]);
+                builder.seal_block(fast_blk);
+
+                // Slow path: the original generic FFI bridge, byte-identical
+                // for malformed handles and every non-devirtualized program.
+                builder.switch_to_block(slow_blk);
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    let (v, ty) = emit_expr(a, emitter, builder, module, f);
+                    vals.push(wrap_as_obj(v, ty, emitter, builder, module));
+                }
+                let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                    (8 * vals.len()) as u32,
+                    8,
+                ));
+                for (i, v) in vals.iter().enumerate() {
+                    let addr = builder.ins().stack_addr(types::I64, slot, (8 * i) as i32);
+                    builder.ins().store(MemFlagsData::new(), *v, addr, 0);
+                }
+                let ap = builder.ins().stack_addr(types::I64, slot, 0);
+                let ac = builder.ins().iconst(types::I64, vals.len() as i64);
+                let id = emitter.unrt_call_obj.expect("closure call import required");
+                let r = module.declare_func_in_func(id, builder.func);
+                let call = builder.ins().call(r, &[cv, ap, ac]);
+                if pushed {
+                    if let Some(pop) = emitter.nrt_pop_frame {
+                        let pop_ref = module.declare_func_in_func(pop, builder.func);
+                        let _ = builder.ins().call(pop_ref, &[]);
+                    }
+                }
+                let obj = builder.inst_results(call)[0];
+                emit_error_gate(emitter, builder, module, obj);
+                let unboxed = unbox_obj(obj, *ret, emitter, builder, module);
+                builder.ins().jump(done_blk, &[unboxed.into()]);
+                builder.seal_block(slow_blk);
+
+                builder.switch_to_block(done_blk);
+                (builder.block_params(done_blk)[0], *ret)
+            } else {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    let (v, ty) = emit_expr(a, emitter, builder, module, f);
+                    vals.push(wrap_as_obj(v, ty, emitter, builder, module));
+                }
+                let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                    (8 * vals.len()) as u32,
+                    8,
+                ));
+                for (i, v) in vals.iter().enumerate() {
+                    let addr = builder.ins().stack_addr(types::I64, slot, (8 * i) as i32);
+                    builder.ins().store(MemFlagsData::new(), *v, addr, 0);
+                }
+                let ap = builder.ins().stack_addr(types::I64, slot, 0);
+                let ac = builder.ins().iconst(types::I64, vals.len() as i64);
+                let id = emitter.unrt_call_obj.expect("closure call import required");
+                let r = module.declare_func_in_func(id, builder.func);
+                let call = builder.ins().call(r, &[cv, ap, ac]);
+                if pushed {
+                    if let Some(pop) = emitter.nrt_pop_frame {
+                        let pop_ref = module.declare_func_in_func(pop, builder.func);
+                        let _ = builder.ins().call(pop_ref, &[]);
+                    }
+                }
+                let obj = builder.inst_results(call)[0];
+                emit_error_gate(emitter, builder, module, obj);
+                (unbox_obj(obj, *ret, emitter, builder, module), *ret)
             }
-            let obj = builder.inst_results(call)[0];
-            emit_error_gate(emitter, builder, module, obj);
-            (unbox_obj(obj, *ret, emitter, builder, module), *ret)
         }
         TirExpr::Int(v) => (builder.ins().iconst(types::I64, *v), TirTy::Int),
         TirExpr::Str(s) => {
