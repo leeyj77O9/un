@@ -14,7 +14,7 @@
 > 및 아래 Part V를 참조한다.
 >
 > **(2026-11-27 각주 — historical 스냅샷 보존)** Part I~IV의 표와 위 2026-11-23 상태는 당시 값으로 그대로 둔다.
-> 현재 기준은 `cargo test` **481 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
+> 현재 기준은 `cargo test` **484 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
 > `compile-check` **42/0**, `exe-diff` **78/0**, `differential` **102/0**
 > (`docs/project/REFACTOR_SUMMARY.md` "Current baseline"). GOWAIT opt-in 병렬은 D-099/P08 `488bf0b`로 완료,
 > 기본 deferred는 유지. opt-in 차이는 `TECHNICAL_DEBT.md` TD-54/TD-55/TD-56 참조.
@@ -778,7 +778,7 @@ EN `docs/README.md:599` 같은 위치: `using pool = flow.spawn(2)`. 동일 문�
   이번 로컬 실행은 `--workspace`로 218개를 확인했으므로 CI는 lib 213개만 커버(playground 5개 미포함) — 경미한 차이.
   > **(2026-11-27 각주 — `--workspace` 해결)** 위 감사 시점 진단(218/213, playground 5개
   > 미포함)은 historical 서술로 그대로 보존한다. 현재 CI(`.github/workflows/build.yml:47`)는
-  > `cargo test --release --workspace`를 실행하며, 이번 세션 로컬 실측도 **481 passed**
+  > `cargo test --release --workspace`를 실행하며, 이번 세션 로컬 실측도 **484 passed**
   > (nrt 106 + scheduler_spike 5 + lib 321 + un bin 28 + playground 8)로 전체 crate를 커버한다.
   > playground 미실행 차이는 해소됐다.
 

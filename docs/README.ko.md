@@ -432,7 +432,7 @@ Positive 집계의 통과·실패 수에 포함하지 않는다. `test/KnownDive
 구현 간 동작이 의도적으로 다른 문서화된 차이로 기록되어 Positive/Negative 집계의 실패 수에
 포함하지 않는다. 현재 기준은 Positive 51 파일 / 1638 passed / 0 failed / 0 crashed,
 Negative 51 checks 매칭 + 0 documented divergences, Known 0 파일이다. (2026-11-23 재측정)
-Rust 테스트는 `cargo test --release --workspace` **481 passed**(nrt 98 + nrt scheduler_spike 5 +
+Rust 테스트는 `cargo test --release --workspace` **484 passed**(nrt 98 + nrt scheduler_spike 5 +
 lib 316 + un bin 28 + playground 8)다. (2026-11-27 실측 435는 historical 스냅샷; 2026-11-28
 재측정.) JIT differential 102 파일 / 0 차이, `.unbc` 왕복
 Positive 51/51 · Negative 42 identical(9 compile-rejected skip), Compile 교차 검증 42/0,
