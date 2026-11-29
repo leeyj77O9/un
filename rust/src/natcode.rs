@@ -49,75 +49,149 @@ impl ArgKind {
 /// recursive `fib` settle to "pure" if no impure operation exists anywhere in
 /// the strongly connected component). Unknown/foreign operations are treated
 /// as impure, so this never removes a frame that could be observable.
-fn compute_error_free(fns: &[TirFn]) -> Vec<bool> {
-    fn expr_error_free(e: &TirExpr, pure: &[bool]) -> bool {
+///
+/// Returns `(per_function_purity, closure_calls_frame_free)`. The second value
+/// is true only when `MakeClosure` is present and *every* function it can
+/// materialise is itself error-free. `MakeClosure` is the sole TIR producer of
+/// callable values, so that is the complete target set for a `CallObj`; it is
+/// also used for the per-call-site decision at indirect calls.
+fn compute_error_free(tir: &TirProgram) -> (Vec<bool>, bool) {
+    /// Only a zero divisor makes the Int `//` / `%` guard raise. Unwrap the
+    /// source-span wrapper so a literal divisor is still recognised.
+    fn nonzero_const(e: &TirExpr) -> bool {
+        match e {
+            TirExpr::Int(v) => *v != 0,
+            TirExpr::Located { inner, .. } => nonzero_const(inner),
+            _ => false,
+        }
+    }
+
+    fn expr_error_free(e: &TirExpr, pure: &[bool], closures_ok: bool) -> bool {
         match e {
             TirExpr::Int(_) | TirExpr::Float(_) | TirExpr::Bool(_) | TirExpr::Local(_)
             | TirExpr::Promote(_) | TirExpr::CastInt(_) | TirExpr::CastFloat(_)
             | TirExpr::Cmp(_, _, _) | TirExpr::Un(_, _) => true,
             TirExpr::Bin(op, a, b) => {
-                // Div/Mod can raise divide-by-zero; Str concat goes through NRT.
-                matches!(
-                    op,
+                let op_ok = match op {
+                    // A nonzero constant divisor makes the zero guard dead.
+                    // Float division/remainder never raises in this language.
+                    TirBinOp::IDiv | TirBinOp::Div | TirBinOp::Mod => nonzero_const(b),
                     TirBinOp::Add
-                        | TirBinOp::Sub
-                        | TirBinOp::Mul
-                        | TirBinOp::BAnd
-                        | TirBinOp::BOr
-                        | TirBinOp::BXor
-                        | TirBinOp::Shl
-                        | TirBinOp::Shr
-                ) && expr_error_free(a, pure)
-                    && expr_error_free(b, pure)
+                    | TirBinOp::Sub
+                    | TirBinOp::Mul
+                    | TirBinOp::BAnd
+                    | TirBinOp::BOr
+                    | TirBinOp::BXor
+                    | TirBinOp::Shl
+                    | TirBinOp::Shr => true,
+                };
+                op_ok
+                    && expr_error_free(a, pure, closures_ok)
+                    && expr_error_free(b, pure, closures_ok)
             }
             TirExpr::Select { cond, then_expr, else_expr } => {
-                expr_error_free(cond, pure)
-                    && expr_error_free(then_expr, pure)
-                    && expr_error_free(else_expr, pure)
+                expr_error_free(cond, pure, closures_ok)
+                    && expr_error_free(then_expr, pure, closures_ok)
+                    && expr_error_free(else_expr, pure, closures_ok)
             }
-            TirExpr::Located { inner, .. } => expr_error_free(inner, pure),
+            TirExpr::Located { inner, .. } => expr_error_free(inner, pure, closures_ok),
             TirExpr::Call(i, args) => {
                 pure.get(*i as usize).copied().unwrap_or(false)
-                    && args.iter().all(|a| expr_error_free(a, pure))
+                    && args.iter().all(|a| expr_error_free(a, pure, closures_ok))
+            }
+            // A typed indirect call is error-free when every possible callee
+            // is an error-free lambda and the static signature is scalar. The
+            // `unrt_call_obj` "not callable" / tag-mismatch paths are excluded
+            // by the typed `func(..) -> scalar` call site.
+            TirExpr::CallObj { callee, args, ret } => {
+                closures_ok
+                    && matches!(ret, TirTy::Int | TirTy::Float | TirTy::Bool)
+                    && expr_error_free(callee, pure, closures_ok)
+                    && args.iter().all(|a| expr_error_free(a, pure, closures_ok))
             }
             // Everything else touches the heap / NRT / an error gate.
             _ => false,
         }
     }
 
-    fn stmt_error_free(s: &TirStmt, pure: &[bool]) -> bool {
+    /// Simple patterns have no NRT lookup bridge on their matching path.
+    fn pattern_error_free(p: &TirPattern, pure: &[bool], closures_ok: bool) -> bool {
+        match p {
+            TirPattern::Wildcard | TirPattern::Bind(_) => true,
+            TirPattern::Literal(e) => expr_error_free(e, pure, closures_ok),
+            TirPattern::Tuple(items) | TirPattern::Or(items) => {
+                items.iter().all(|p| pattern_error_free(p, pure, closures_ok))
+            }
+            // Type/Class/Variant/Fields probes go through NRT lookups.
+            _ => false,
+        }
+    }
+
+    /// An unguarded wildcard/bind arm always wins, so the emitted no-match
+    /// bridge at the end of the arm chain is unreachable.
+    fn pattern_catch_all(p: &TirPattern) -> bool {
+        match p {
+            TirPattern::Wildcard | TirPattern::Bind(_) => true,
+            TirPattern::Or(items) => items.iter().any(pattern_catch_all),
+            _ => false,
+        }
+    }
+
+    fn stmt_error_free(s: &TirStmt, pure: &[bool], closures_ok: bool) -> bool {
         match s {
-            TirStmt::Let(_, e) | TirStmt::Set(_, e) | TirStmt::ExprStmt(e) => expr_error_free(e, pure),
-            TirStmt::Return(Some(e)) => expr_error_free(e, pure),
+            TirStmt::Let(_, e) | TirStmt::Set(_, e) | TirStmt::ExprStmt(e) => {
+                expr_error_free(e, pure, closures_ok)
+            }
+            TirStmt::Return(Some(e)) => expr_error_free(e, pure, closures_ok),
             TirStmt::Return(None) | TirStmt::Break | TirStmt::Skip => true,
             TirStmt::If { cond, then_body, else_body } => {
-                expr_error_free(cond, pure)
-                    && then_body.iter().all(|s| stmt_error_free(s, pure))
-                    && else_body.iter().all(|s| stmt_error_free(s, pure))
+                expr_error_free(cond, pure, closures_ok)
+                    && then_body.iter().all(|s| stmt_error_free(s, pure, closures_ok))
+                    && else_body.iter().all(|s| stmt_error_free(s, pure, closures_ok))
             }
             TirStmt::While { cond, body } => {
-                expr_error_free(cond, pure) && body.iter().all(|s| stmt_error_free(s, pure))
+                expr_error_free(cond, pure, closures_ok)
+                    && body.iter().all(|s| stmt_error_free(s, pure, closures_ok))
             }
             TirStmt::ForRange { start, end, step, body, .. } => {
-                expr_error_free(start, pure)
-                    && expr_error_free(end, pure)
-                    && expr_error_free(step, pure)
-                    && body.iter().all(|s| stmt_error_free(s, pure))
+                expr_error_free(start, pure, closures_ok)
+                    && expr_error_free(end, pure, closures_ok)
+                    && expr_error_free(step, pure, closures_ok)
+                    && body.iter().all(|s| stmt_error_free(s, pure, closures_ok))
+            }
+            TirStmt::Match { arms, .. } => {
+                arms.iter().any(|arm| arm.guard.is_none() && pattern_catch_all(&arm.pattern))
+                    && arms.iter().all(|arm| {
+                        pattern_error_free(&arm.pattern, pure, closures_ok)
+                            && arm.guard.as_ref().is_none_or(|g| {
+                                expr_error_free(g, pure, closures_ok)
+                            })
+                            && arm.body.iter().all(|s| stmt_error_free(s, pure, closures_ok))
+                    })
             }
             // Collection/class/native/try statements all carry error paths.
             _ => false,
         }
     }
 
+    let fns = &tir.functions;
+    let closure_targets = make_closure_indices(tir, false);
+    let all_closures_pure = |pure: &[bool]| {
+        !closure_targets.is_empty()
+            && closure_targets
+                .iter()
+                .all(|&i| pure.get(i).copied().unwrap_or(false))
+    };
     let mut pure = vec![true; fns.len()];
     loop {
+        let closures_ok = all_closures_pure(&pure);
         let mut changed = false;
         for (i, f) in fns.iter().enumerate() {
             if !pure[i] {
                 continue;
             }
-            let ok = f.body.iter().all(|s| stmt_error_free(s, &pure))
-                && f.defaults.iter().flatten().all(|e| expr_error_free(e, &pure));
+            let ok = f.body.iter().all(|s| stmt_error_free(s, &pure, closures_ok))
+                && f.defaults.iter().flatten().all(|e| expr_error_free(e, &pure, closures_ok));
             if !ok {
                 pure[i] = false;
                 changed = true;
@@ -127,7 +201,8 @@ fn compute_error_free(fns: &[TirFn]) -> Vec<bool> {
             break;
         }
     }
-    pure
+    let closure_calls_frame_free = all_closures_pure(&pure);
+    (pure, closure_calls_frame_free)
 }
 
 pub fn native_compile(program_id: u64, program: &Program, tir: &TirProgram) -> Vec<String> {
@@ -235,7 +310,7 @@ pub fn native_compile(program_id: u64, program: &Program, tir: &TirProgram) -> V
         let internal_sig = internal_signature(&module, f, NativeMode::Vm, false);
         let ffi_sig = ffi_signature(&module, f);
         let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &internal_fids, *internal, &internal_sig, &tir.functions, NativeMode::Vm, true, false, &HashSet::new(), false)
+            emit_internal(f, &mut module, &internal_fids, *internal, &internal_sig, &tir.functions, NativeMode::Vm, true, false, false, &HashSet::new(), false)
         }));
         if std::env::var_os("UV_TIR_DEBUG").is_some() {
             match &guard {
@@ -511,117 +586,129 @@ fn tir_has_parallel_ops(tir: &TirProgram) -> bool {
 /// NRT invokes them as tasks and needs the trailing i64 error flag to park a
 /// failed task's error for `unrt_wait` instead of dumping it on the worker.
 fn tir_parallel_task_indices(tir: &TirProgram) -> HashSet<usize> {
-    fn expr_collect(e: &TirExpr, out: &mut HashSet<usize>) {
+    make_closure_indices(tir, true)
+}
+
+/// Every function materialised as a first-class callable by `MakeClosure`.
+/// `parallel_only` narrows this to the `go` task thunks used by plain builds.
+fn make_closure_indices(tir: &TirProgram, parallel_only: bool) -> HashSet<usize> {
+    fn expr_collect(e: &TirExpr, out: &mut HashSet<usize>, parallel_only: bool) {
         match e {
-            TirExpr::MakeClosure { func_index, parallel: true, .. } => {
-                out.insert(*func_index as usize);
+            TirExpr::MakeClosure { func_index, parallel, .. } => {
+                if !parallel_only || *parallel {
+                    out.insert(*func_index as usize);
+                }
             }
-            TirExpr::MakeClosure { .. } => {}
-            TirExpr::Await { operand, .. } => expr_collect(operand, out),
+            TirExpr::Await { operand, .. } => expr_collect(operand, out, parallel_only),
             TirExpr::Promote(a) | TirExpr::BoxObj(a) | TirExpr::Un(_, a) | TirExpr::CastInt(a)
             | TirExpr::CastFloat(a) | TirExpr::Len(a) | TirExpr::ListPop(a)
             | TirExpr::ListPopAt(a, _) | TirExpr::ListContains(a, _) | TirExpr::ListIndexOf(a, _)
             | TirExpr::ListRemove(a, _) | TirExpr::DictKeys(a) | TirExpr::DictValues(a)
             | TirExpr::ListGet(a, _) | TirExpr::DictGet(a, _) | TirExpr::MemberGet { receiver: a, .. }
             | TirExpr::CallObj { callee: a, .. } | TirExpr::Located { inner: a, .. } => {
-                expr_collect(a, out)
+                expr_collect(a, out, parallel_only)
             }
             TirExpr::Select { cond, then_expr, else_expr } => {
-                expr_collect(cond, out);
-                expr_collect(then_expr, out);
-                expr_collect(else_expr, out);
+                expr_collect(cond, out, parallel_only);
+                expr_collect(then_expr, out, parallel_only);
+                expr_collect(else_expr, out, parallel_only);
             }
             TirExpr::Bin(_, a, b) | TirExpr::Cmp(_, a, b)
             | TirExpr::ListRepeat { value: a, len: b, .. } => {
-                expr_collect(a, out);
-                expr_collect(b, out);
+                expr_collect(a, out, parallel_only);
+                expr_collect(b, out, parallel_only);
             }
             TirExpr::List(elems) | TirExpr::Call(_, elems) | TirExpr::Math(_, elems)
             | TirExpr::NativeCallExpr { args: elems, .. } | TirExpr::ClassNew { args: elems, .. }
             | TirExpr::MethodCall { args: elems, .. } => {
-                for e in elems { expr_collect(e, out); }
+                for e in elems { expr_collect(e, out, parallel_only); }
             }
             TirExpr::Dict(entries) => {
-                for (k, v) in entries { expr_collect(k, out); expr_collect(v, out); }
+                for (k, v) in entries {
+                    expr_collect(k, out, parallel_only);
+                    expr_collect(v, out, parallel_only);
+                }
             }
             TirExpr::Slice { list, start, end, step } => {
-                expr_collect(list, out);
-                if let Some(e) = start { expr_collect(e, out); }
-                if let Some(e) = end { expr_collect(e, out); }
-                if let Some(e) = step { expr_collect(e, out); }
+                expr_collect(list, out, parallel_only);
+                if let Some(e) = start { expr_collect(e, out, parallel_only); }
+                if let Some(e) = end { expr_collect(e, out, parallel_only); }
+                if let Some(e) = step { expr_collect(e, out, parallel_only); }
             }
             TirExpr::Int(_) | TirExpr::Float(_) | TirExpr::Bool(_) | TirExpr::Str(_)
             | TirExpr::Local(_) | TirExpr::GlobalGet(_) | TirExpr::NoneValue
             | TirExpr::EmptyCollection { .. } => {}
         }
     }
-    fn stmt_collect(s: &TirStmt, out: &mut HashSet<usize>) {
+    fn stmt_collect(s: &TirStmt, out: &mut HashSet<usize>, parallel_only: bool) {
         match s {
             TirStmt::Let(_, e) | TirStmt::Set(_, e) | TirStmt::ExprStmt(e)
             | TirStmt::Throw(e) | TirStmt::GlobalSet(_, e) | TirStmt::Return(Some(e)) => {
-                expr_collect(e, out)
+                expr_collect(e, out, parallel_only)
             }
             TirStmt::If { cond, then_body, else_body } => {
-                expr_collect(cond, out);
-                for s in then_body { stmt_collect(s, out); }
-                for s in else_body { stmt_collect(s, out); }
+                expr_collect(cond, out, parallel_only);
+                for s in then_body { stmt_collect(s, out, parallel_only); }
+                for s in else_body { stmt_collect(s, out, parallel_only); }
             }
             TirStmt::While { cond, body } | TirStmt::ForEach { collection: cond, body, .. } => {
-                expr_collect(cond, out);
-                for s in body { stmt_collect(s, out); }
+                expr_collect(cond, out, parallel_only);
+                for s in body { stmt_collect(s, out, parallel_only); }
             }
             TirStmt::ForRange { start, end, step, body, .. } => {
-                expr_collect(start, out);
-                expr_collect(end, out);
-                expr_collect(step, out);
-                for s in body { stmt_collect(s, out); }
+                expr_collect(start, out, parallel_only);
+                expr_collect(end, out, parallel_only);
+                expr_collect(step, out, parallel_only);
+                for s in body { stmt_collect(s, out, parallel_only); }
             }
             TirStmt::ListSet { list, index, value } | TirStmt::DictSet { dict: list, key: index, value } => {
-                expr_collect(list, out);
-                expr_collect(index, out);
-                expr_collect(value, out);
+                expr_collect(list, out, parallel_only);
+                expr_collect(index, out, parallel_only);
+                expr_collect(value, out, parallel_only);
             }
             TirStmt::MemberSet { receiver, value, .. } => {
-                expr_collect(receiver, out);
-                expr_collect(value, out);
+                expr_collect(receiver, out, parallel_only);
+                expr_collect(value, out, parallel_only);
             }
             TirStmt::ListAdd { receiver, arg } | TirStmt::ListInsert { receiver, arg, .. } => {
-                expr_collect(receiver, out);
-                expr_collect(arg, out);
+                expr_collect(receiver, out, parallel_only);
+                expr_collect(arg, out, parallel_only);
             }
             TirStmt::ListReverse { receiver } | TirStmt::ListSort { receiver }
             | TirStmt::ListClear { receiver } | TirStmt::DictClear { receiver } => {
-                expr_collect(receiver, out)
+                expr_collect(receiver, out, parallel_only)
             }
             TirStmt::Try { body, catch_body, finally_body, .. } => {
-                for s in body { stmt_collect(s, out); }
-                for s in catch_body { stmt_collect(s, out); }
-                if let Some(b) = finally_body { for s in b { stmt_collect(s, out); } }
+                for s in body { stmt_collect(s, out, parallel_only); }
+                for s in catch_body { stmt_collect(s, out, parallel_only); }
+                if let Some(b) = finally_body {
+                    for s in b { stmt_collect(s, out, parallel_only); }
+                }
             }
             TirStmt::Match { scrutinee, arms, result, .. } => {
                 let _ = (scrutinee, result);
                 for arm in arms {
-                    if let Some(g) = &arm.guard { expr_collect(g, out); }
-                    for s in &arm.body { stmt_collect(s, out); }
+                    if let Some(g) = &arm.guard { expr_collect(g, out, parallel_only); }
+                    for s in &arm.body { stmt_collect(s, out, parallel_only); }
                 }
             }
             TirStmt::SetSlice { list, value, start, end, step } => {
-                expr_collect(list, out);
-                expr_collect(value, out);
-                if let Some(e) = start { expr_collect(e, out); }
-                if let Some(e) = end { expr_collect(e, out); }
-                if let Some(e) = step { expr_collect(e, out); }
+                expr_collect(list, out, parallel_only);
+                expr_collect(value, out, parallel_only);
+                if let Some(e) = start { expr_collect(e, out, parallel_only); }
+                if let Some(e) = end { expr_collect(e, out, parallel_only); }
+                if let Some(e) = step { expr_collect(e, out, parallel_only); }
             }
             TirStmt::NativeCall { args, .. } => {
-                for a in args { expr_collect(a, out); }
+                for a in args { expr_collect(a, out, parallel_only); }
             }
             TirStmt::Return(None) | TirStmt::Break | TirStmt::Skip => {}
         }
     }
     let mut out = HashSet::new();
     for f in &tir.functions {
-        for s in &f.body { stmt_collect(s, &mut out); }
-        for d in f.defaults.iter().flatten() { expr_collect(d, &mut out); }
+        for s in &f.body { stmt_collect(s, &mut out, parallel_only); }
+        for d in f.defaults.iter().flatten() { expr_collect(d, &mut out, parallel_only); }
     }
     out
 }
@@ -702,7 +789,7 @@ pub fn obj_compile(
         }
     }
 
-    let error_free = compute_error_free(&tir.functions);
+    let (error_free, closure_calls_frame_free) = compute_error_free(tir);
     let mut emitted: Vec<String> = Vec::new();
     for (i, f) in tir.functions.iter().enumerate() {
         let Some(&fid) = fids.get(&i) else {
@@ -712,7 +799,7 @@ pub fn obj_compile(
         let sig = internal_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
         let needs_frame = error_free.get(i).copied().map(|p| !p).unwrap_or(true);
         let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &fids, fid, &sig, &tir.functions, NativeMode::Obj, needs_frame, propagate.contains(&i), &propagate, parallel)
+            emit_internal(f, &mut module, &fids, fid, &sig, &tir.functions, NativeMode::Obj, needs_frame, closure_calls_frame_free, propagate.contains(&i), &propagate, parallel)
         }));
         match guard {
             Ok(Ok(())) => emitted.push(f.name.clone()),
@@ -923,6 +1010,10 @@ struct FnEmit<'a> {
     terminated: bool,
     mode: NativeMode,
     needs_frame: bool,
+    /// True when every function materialised by `MakeClosure` is error-free.
+    /// A typed scalar-return `CallObj` then needs no caller trace frame: the
+    /// callee cannot raise and NRT's tag/arity checks are static guarantees.
+    closure_calls_frame_free: bool,
     active_handlers: Vec<cranelift_codegen::ir::Block>,
     current_span: Option<(usize, usize)>,
     unrt_str_new: Option<cranelift_module::FuncId>,
@@ -1090,6 +1181,7 @@ fn emit_internal<M: Module>(
     fns: &[TirFn],
     mode: NativeMode,
     needs_frame: bool,
+    closure_calls_frame_free: bool,
     propagate_error: bool,
     propagate_targets: &HashSet<usize>,
     parallel: bool,
@@ -1689,6 +1781,7 @@ fn emit_internal<M: Module>(
         terminated: false,
         mode,
         needs_frame,
+        closure_calls_frame_free,
         active_handlers: Vec::new(),
         current_span: None,
         unrt_str_new,
@@ -3980,7 +4073,15 @@ fn emit_expr<M: Module>(
         }
         TirExpr::CallObj { callee, args, ret } => {
             let (cv, _) = emit_expr(callee, emitter, builder, module, f);
-            if emitter.mode == NativeMode::Obj && emitter.needs_frame {
+            // Indirect calls are frame-free only when the static signature is
+            // scalar and every function a closure can hold is error-free.
+            // Otherwise keep the caller frame exactly as before (W-2026-11-
+            // 29-PERF-V2-PURITY).
+            let pushed = emitter.mode == NativeMode::Obj
+                && emitter.needs_frame
+                && !(emitter.closure_calls_frame_free
+                    && matches!(ret, TirTy::Int | TirTy::Float | TirTy::Bool));
+            if pushed {
                 if let Some(push) = emitter.nrt_push_frame {
                     let gv = embed_str_bytes(emitter, module, builder, f.name.as_bytes());
                     let np = builder.ins().symbol_value(types::I64, gv);
@@ -4011,7 +4112,7 @@ fn emit_expr<M: Module>(
             let id = emitter.unrt_call_obj.expect("closure call import required");
             let r = module.declare_func_in_func(id, builder.func);
             let call = builder.ins().call(r, &[cv, ap, ac]);
-            if emitter.mode == NativeMode::Obj && emitter.needs_frame {
+            if pushed {
                 if let Some(pop) = emitter.nrt_pop_frame {
                     let pop_ref = module.declare_func_in_func(pop, builder.func);
                     let _ = builder.ins().call(pop_ref, &[]);
@@ -5450,6 +5551,209 @@ mod parallel_codegen_tests {
     fn parallel_tir_requests_parallel_symbols() {
         assert!(tir_has_parallel_ops(&program(false, true)));
         assert!(tir_has_parallel_ops(&program(true, true)));
+    }
+}
+
+#[cfg(test)]
+mod purity_tests {
+    use super::*;
+
+    fn fn_(name: &str, index: usize, body: Vec<TirStmt>) -> TirFn {
+        TirFn {
+            name: name.into(),
+            proto_span: (0, 0),
+            index,
+            params: vec![],
+            defaults: vec![],
+            ret: None,
+            locals: vec![],
+            body,
+        }
+    }
+
+    fn program(functions: Vec<TirFn>) -> TirProgram {
+        TirProgram {
+            functions,
+            class_names: vec![],
+            class_fields: vec![],
+            class_methods: vec![],
+            class_setters: vec![],
+            class_field_order: vec![],
+            class_parents: vec![],
+            has_global_write: false,
+            parallel: false,
+        }
+    }
+
+    fn closure(index: u32) -> TirExpr {
+        TirExpr::MakeClosure {
+            func_index: index,
+            captures: vec![],
+            kinds: vec![],
+            ret_kind: 0,
+            parallel: false,
+        }
+    }
+
+    /// The zero divisor is the only error path on Int `%`, `//` and `/`; a
+    /// nonzero literal makes the emitted guard statically unreachable.
+    #[test]
+    fn nonzero_constant_divisor_is_error_free() {
+        for op in [TirBinOp::Mod, TirBinOp::IDiv, TirBinOp::Div] {
+            let p = program(vec![fn_(
+                "f",
+                0,
+                vec![TirStmt::Return(Some(TirExpr::Bin(
+                    op,
+                    Box::new(TirExpr::Local(0)),
+                    Box::new(TirExpr::Int(4)),
+                )))],
+            )]);
+            let (pure, closures_ok) = compute_error_free(&p);
+            assert!(pure[0], "{op:?} by 4 must be pure");
+            assert!(!closures_ok, "no MakeClosure in program");
+        }
+    }
+
+    /// A zero literal or a runtime divisor keeps the frame: the zero guard can
+    /// still fire and print a traceback.
+    #[test]
+    fn zero_or_nonconstant_divisor_stays_impure() {
+        for divisor in [TirExpr::Int(0), TirExpr::Local(1)] {
+            let p = program(vec![fn_(
+                "f",
+                0,
+                vec![TirStmt::Return(Some(TirExpr::Bin(
+                    TirBinOp::Mod,
+                    Box::new(TirExpr::Local(0)),
+                    Box::new(divisor),
+                )))],
+            )]);
+            let (pure, _) = compute_error_free(&p);
+            assert!(!pure[0], "runtime/zero divisor must stay impure");
+        }
+    }
+
+    /// Error paths (throw, native calls, collections) remain impure even when
+    /// every arithmetic divisor is a safe constant: this is the traceback
+    /// contract that must not regress.
+    #[test]
+    fn throw_and_native_calls_stay_impure() {
+        let p = program(vec![
+            fn_(
+                "thrower",
+                0,
+                vec![
+                    TirStmt::ExprStmt(TirExpr::Bin(
+                        TirBinOp::Mod,
+                        Box::new(TirExpr::Local(0)),
+                        Box::new(TirExpr::Int(4)),
+                    )),
+                    TirStmt::Throw(TirExpr::Int(1)),
+                ],
+            ),
+            fn_(
+                "native",
+                1,
+                vec![TirStmt::NativeCall {
+                    module: "io".into(),
+                    member: "write".into(),
+                    args: vec![TirExpr::Int(1)],
+                }],
+            ),
+        ]);
+        let (pure, _) = compute_error_free(&p);
+        assert!(!pure[0], "throw must keep its frame");
+        assert!(!pure[1], "native calls must keep their frame");
+    }
+
+    /// A guarded `match` without a catch-all arm can reach the no-match bridge;
+    /// an unguarded wildcard arm makes that bridge unreachable.
+    #[test]
+    fn match_purity_requires_catch_all_arm() {
+        let arm = |pattern: TirPattern| TirMatchArm {
+            pattern,
+            guard: None,
+            body: vec![TirStmt::Return(Some(TirExpr::Int(0)))],
+        };
+        let mk = |arms: Vec<TirMatchArm>| {
+            program(vec![fn_(
+                "f",
+                0,
+                vec![TirStmt::Match {
+                    scrutinee: 0,
+                    arms,
+                    result: 1,
+                    result_ty: TirTy::Int,
+                    span: (0, 1),
+                }],
+            )])
+        };
+        let (pure, _) = compute_error_free(&mk(vec![arm(TirPattern::Literal(TirExpr::Int(0)))]));
+        assert!(!pure[0], "literal-only match can fall through");
+        let (pure, _) = compute_error_free(&mk(vec![
+            arm(TirPattern::Literal(TirExpr::Int(0))),
+            arm(TirPattern::Wildcard),
+        ]));
+        assert!(pure[0], "wildcard arm makes no-match unreachable");
+    }
+
+    /// A scalar-return indirect call needs no caller frame when every function
+    /// a closure can hold is error-free. `MakeClosure` is the only TIR producer
+    /// of callable values, so the target set is complete.
+    #[test]
+    fn pure_closure_targets_enable_frame_free_callobj() {
+        let p = program(vec![
+            fn_(
+                "main",
+                0,
+                vec![
+                    TirStmt::Let(0, closure(1)),
+                    TirStmt::ExprStmt(TirExpr::CallObj {
+                        callee: Box::new(TirExpr::Local(0)),
+                        args: vec![TirExpr::Int(3)],
+                        ret: TirTy::Int,
+                    }),
+                ],
+            ),
+            fn_(
+                "__lambda_0",
+                1,
+                vec![TirStmt::Return(Some(TirExpr::Bin(
+                    TirBinOp::Add,
+                    Box::new(TirExpr::Local(0)),
+                    Box::new(TirExpr::Int(1)),
+                )))],
+            ),
+        ]);
+        let (pure, closures_ok) = compute_error_free(&p);
+        assert!(pure[1], "lambda body is pure");
+        assert!(closures_ok, "all closure targets are pure");
+        // The caller itself is still impure (MakeClosure), so its own frame is
+        // kept; only the indirect call site becomes frame-free.
+        assert!(!pure[0]);
+    }
+
+    /// An impure closure target (a throw inside a lambda) or an unrecognised
+    /// callable source must keep the CallObj frame: the traceback is observable.
+    #[test]
+    fn impure_or_unknown_closure_target_keeps_callobj_frame() {
+        let callobj = TirStmt::ExprStmt(TirExpr::CallObj {
+            callee: Box::new(TirExpr::Local(0)),
+            args: vec![TirExpr::Int(3)],
+            ret: TirTy::Int,
+        });
+        let p = program(vec![
+            fn_("main", 0, vec![TirStmt::Let(0, closure(1)), callobj.clone()]),
+            fn_("__lambda_0", 1, vec![TirStmt::Throw(TirExpr::Int(1))]),
+        ]);
+        let (_, closures_ok) = compute_error_free(&p);
+        assert!(!closures_ok, "throwing target must keep frames");
+
+        let p = program(vec![fn_("main", 0, vec![callobj])]);
+        let (pure, closures_ok) = compute_error_free(&p);
+        assert!(!closures_ok, "unknown callee source must keep frames");
+        assert!(!pure[0]);
     }
 }
 
