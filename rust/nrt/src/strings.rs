@@ -1,5 +1,7 @@
 //! Native string objects (tag 6). The payload is an owned `String`.
 
+use std::sync::LazyLock;
+
 use crate::obj::{alloc, err, obj, NObj};
 
 pub(crate) unsafe fn str_of(p: u64) -> &'static String {
@@ -11,6 +13,17 @@ pub(crate) fn str_new(s: String) -> u64 {
         alloc(NObj { tag: 6, a: p as i64, b: 0 })
     }
 }
+
+// W-2026-11-29-PERF-V7-STRCACHE: immutable handles for every ASCII single
+// character (0..=127). `str_get` on an ASCII string returns the matching
+// cached handle instead of allocating a fresh `String` (Box<str>) plus a fresh
+// `NObj` (Box) on every index. Tag-6 objects are immutable in NRT:
+// `with_obj_mut` is only ever called on list/set handles, and every `str_of`
+// consumer is a read. So these handles can be shared exactly like
+// `SMALL_INT_OBJS` in `obj.rs`. After the one-time init the hot path is a
+// single atomic load plus an index; no synchronization or allocation per use.
+static ASCII_CHAR_HANDLES: LazyLock<[u64; 128]> =
+    LazyLock::new(|| std::array::from_fn(|i| str_new((i as u8 as char).to_string())));
 
 #[no_mangle]
 pub extern "C" fn unrt_str_from_bytes(ptr: *const u8, len: usize) -> u64 {
@@ -27,7 +40,15 @@ pub extern "C" fn unrt_str_concat(a: u64, b: u64) -> u64 {
         if obj(a).tag != 6 || obj(b).tag != 6 {
             return err("unrt: str concat needs two Str");
         }
-        str_new(format!("{}{}", str_of(a), str_of(b)))
+        // W-2026-11-29-PERF-V7-STRCACHE: reserve the exact final length once and
+        // copy both halves directly, instead of `format!`'s argument/formatter
+        // machinery plus repeated geometric `String` growth. Bytes are identical.
+        let sa = str_of(a);
+        let sb = str_of(b);
+        let mut joined = String::with_capacity(sa.len() + sb.len());
+        joined.push_str(sa);
+        joined.push_str(sb);
+        str_new(joined)
     }
 }
 
@@ -60,7 +81,10 @@ pub(crate) fn str_get(args: &[u64]) -> u64 {
             return err("list index out of range");
         }
         let start = index as usize;
-        return str_new(s[start..start + 1].to_string());
+        // ASCII: one byte is exactly one Unicode scalar, so the byte itself
+        // identifies the 1-char result. Return the pre-built immutable handle
+        // instead of allocating. Content/length match `s[start..start+1]`.
+        return ASCII_CHAR_HANDLES[s.as_bytes()[start] as usize];
     }
     let len = s.encode_utf16().count() as i64;
     let index = i as i32 as i64;
@@ -131,8 +155,63 @@ pub(crate) fn str_split(args: &[u64]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{str_new, str_split, str_to_upper};
+    use super::{
+        str_get, str_new, str_of, str_split, str_to_upper, unrt_str_concat, ASCII_CHAR_HANDLES,
+    };
     use crate::obj::{display, unrt_obj_int, unrt_obj_none};
+
+    /// W-2026-11-29-PERF-V7-STRCACHE: ASCII indexing returns the shared immutable
+    /// handle (no fresh allocation) while preserving content, negative wrap and
+    /// the exact out-of-range error message.
+    #[test]
+    fn ascii_str_get_uses_cache_without_changing_content() {
+        let s = str_new("abc".into());
+        let a = str_get(&[s, unrt_obj_int(0)]);
+        assert_eq!(a, ASCII_CHAR_HANDLES[b'a' as usize]);
+        assert_eq!(unsafe { str_of(a) }, "a");
+        assert_eq!(str_get(&[s, unrt_obj_int(2)]), ASCII_CHAR_HANDLES[b'c' as usize]);
+        // Negative indices wrap exactly once.
+        assert_eq!(str_get(&[s, unrt_obj_int(-1)]), ASCII_CHAR_HANDLES[b'c' as usize]);
+        // Control characters (byte 0..=31) are cached too.
+        let nul = str_get(&[str_new("\0".into()), unrt_obj_int(0)]);
+        assert_eq!(nul, ASCII_CHAR_HANDLES[0]);
+        assert_eq!(unsafe { str_of(nul) }, "\0");
+        // Out-of-range keeps the VM's exact error.
+        assert_eq!(display(str_get(&[s, unrt_obj_int(3)])), "list index out of range");
+        assert_eq!(display(str_get(&[s, unrt_obj_int(-4)])), "list index out of range");
+    }
+
+    /// The non-ASCII branch is deliberately untouched: UTF-16 unit indexing,
+    /// U+FFFD for a lone surrogate half, and the same negative-wrap rule.
+    #[test]
+    fn str_get_non_ascii_preserves_utf16_boundaries() {
+        let s = str_new("aé😀b".into()); // UTF-16 units: a, é, D83D, DE00, b
+        assert_eq!(unsafe { str_of(str_get(&[s, unrt_obj_int(0)])) }, "a");
+        assert_eq!(unsafe { str_of(str_get(&[s, unrt_obj_int(1)])) }, "é");
+        assert_eq!(unsafe { str_of(str_get(&[s, unrt_obj_int(2)])) }, "\u{FFFD}");
+        assert_eq!(unsafe { str_of(str_get(&[s, unrt_obj_int(3)])) }, "\u{FFFD}");
+        assert_eq!(unsafe { str_of(str_get(&[s, unrt_obj_int(4)])) }, "b");
+        assert_eq!(unsafe { str_of(str_get(&[s, unrt_obj_int(-1)])) }, "b");
+        assert_eq!(unsafe { str_of(str_get(&[s, unrt_obj_int(-2)])) }, "\u{FFFD}");
+        assert_eq!(display(str_get(&[s, unrt_obj_int(5)])), "list index out of range");
+    }
+
+    /// Capacity-reserved concat is byte-identical to the old `format!` path,
+    /// including empty operands and multi-byte scalars.
+    #[test]
+    fn str_concat_matches_expected_bytes() {
+        let cat = |a: &str, b: &str| unsafe {
+            str_of(unrt_str_concat(str_new(a.into()), str_new(b.into()))).clone()
+        };
+        assert_eq!(cat("ab", "cd"), "abcd");
+        assert_eq!(cat("", "x"), "x");
+        assert_eq!(cat("x", ""), "x");
+        assert_eq!(cat("é", "😀"), "é😀");
+        assert_eq!(
+            display(unrt_str_concat(str_new("a".into()), unrt_obj_int(1))),
+            "unrt: str concat needs two Str"
+        );
+    }
 
     #[test]
     fn str_split_matches_vm_semantics() {

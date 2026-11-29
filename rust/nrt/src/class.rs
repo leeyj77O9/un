@@ -77,6 +77,20 @@ fn bytes_of(ptr: *const u8, len: usize) -> &'static [u8] {
     }
 }
 
+/// Decode the field-index token emitted by natcode when a receiver's class and
+/// member are both known at compile time. The token is `[0xFF, u64 LE]`; `0xFF`
+/// is not a valid UTF-8 byte, so it cannot collide with a user field name.
+#[inline(always)]
+fn fast_field_index(name: &[u8]) -> Option<usize> {
+    if name.len() == 9 && name[0] == 0xFF {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&name[1..]);
+        Some(u64::from_le_bytes(bytes) as usize)
+    } else {
+        None
+    }
+}
+
 // --- Internal name -> registry-index caches ---------------------------------
 // Codegen embeds one static byte string per name reference, so the same
 // `(pointer, length)` pair repeats on every call. A direct-mapped cache turns
@@ -474,14 +488,18 @@ pub extern "C" fn unrt_member_get(obj_handle: u64, name_ptr: *const u8, name_len
         Some(c) => c,
         None => return err("class registry is not frozen"),
     };
-    let idx = cached_index(
-        &FIELD_IDX_CACHE,
-        name,
-        name_ptr,
-        id,
-        |i| registry.get(id).map_or(false, |c| i < c.fields.len()),
-        || registry.get(id).and_then(|c| c.fields.iter().position(|f| f.as_bytes() == name)),
-    );
+    let idx = match fast_field_index(name) {
+        Some(i) if registry.get(id).map_or(false, |c| i < c.fields.len()) => Some(i),
+        Some(_) => None,
+        None => cached_index(
+            &FIELD_IDX_CACHE,
+            name,
+            name_ptr,
+            id,
+            |i| registry.get(id).map_or(false, |c| i < c.fields.len()),
+            || registry.get(id).and_then(|c| c.fields.iter().position(|f| f.as_bytes() == name)),
+        ),
+    };
     match idx {
         Some(i) => with_instance_fields(obj_handle, |fields| fields[i]),
         None => err(&format!("class '{}' has no field '{}'", registry.get(id).map(|c| c.name.as_str()).unwrap_or("?"), String::from_utf8_lossy(name))),
@@ -506,14 +524,18 @@ pub extern "C" fn unrt_member_set(
         Some(c) => c,
         None => return err("class registry is not frozen"),
     };
-    let idx = cached_index(
-        &FIELD_IDX_CACHE,
-        name,
-        name_ptr,
-        id,
-        |i| registry.get(id).map_or(false, |c| i < c.fields.len()),
-        || registry.get(id).and_then(|c| c.fields.iter().position(|f| f.as_bytes() == name)),
-    );
+    let idx = match fast_field_index(name) {
+        Some(i) if registry.get(id).map_or(false, |c| i < c.fields.len()) => Some(i),
+        Some(_) => None,
+        None => cached_index(
+            &FIELD_IDX_CACHE,
+            name,
+            name_ptr,
+            id,
+            |i| registry.get(id).map_or(false, |c| i < c.fields.len()),
+            || registry.get(id).and_then(|c| c.fields.iter().position(|f| f.as_bytes() == name)),
+        ),
+    };
     match idx {
         Some(i) => with_instance_fields(obj_handle, |fields| fields[i] = value),
         None => return err(&format!("class '{}' has no field '{}'", registry.get(id).map(|c| c.name.as_str()).unwrap_or("?"), String::from_utf8_lossy(name))),

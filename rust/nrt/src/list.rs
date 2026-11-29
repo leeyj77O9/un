@@ -1,5 +1,6 @@
 //! List operations.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::obj::{
@@ -13,12 +14,58 @@ use crate::obj::{
 // carries an opaque table index, so the C ABI handle stays a plain `u64`.
 static LIST_DATA: Mutex<Vec<Arc<Mutex<Vec<u64>>>>> = Mutex::new(Vec::new());
 
+// W-2026-11-29-PERF-V6-LISTCACHE: a small lock-free direct-mapped cache of
+// `handle -> cell` lets hot read/write paths skip the process-global
+// `LIST_DATA` mutex. The mapping is immutable: `alloc` leaks every `NObj`
+// (obj.rs:45-55), a list's `b` index is written once in `list_new` and never
+// mutated afterwards, and `LIST_DATA` is append-only (no removal/reuse). The
+// cached raw pointer stays valid because `LIST_DATA` keeps an `Arc` alive for
+// the whole process. Slots are claimed once and never overwritten: a reader
+// that sees a fully published key can never observe a pointer belonging to a
+// different handle. A miss takes the original global path, so cross-thread
+// publication and invalid-handle behaviour are unchanged. A per-thread
+// (thread_local!) cache was measured and rejected: its TLS lookup cost more
+// than the uncontended global mutex.
+const LIST_CACHE_SLOTS: usize = 1024;
+static LIST_CACHE_KEYS: [AtomicU64; LIST_CACHE_SLOTS] =
+    [const { AtomicU64::new(0) }; LIST_CACHE_SLOTS];
+static LIST_CACHE_PTRS: [AtomicU64; LIST_CACHE_SLOTS] =
+    [const { AtomicU64::new(0) }; LIST_CACHE_SLOTS];
+
 /// Mutate the elements of a list handle under its cell's lock. Callers must
 /// check the tag first; the closure cannot escape with a borrowed reference.
 pub(crate) fn with_list<R>(p: u64, f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
-    let idx = unsafe { obj(p).b as usize };
-    let cell = LIST_DATA.lock().unwrap()[idx].clone();
-    let mut guard = cell.lock().unwrap();
+    // `alloc` returns 8-byte-aligned leaked boxes, so the low pointer bits are
+    // zero; bits 3..12 give a cheap direct-mapped index with no hashing.
+    let slot = ((p >> 3) as usize) & (LIST_CACHE_SLOTS - 1);
+    let key = LIST_CACHE_KEYS[slot].load(Ordering::Acquire);
+    let ptr = if key == p {
+        LIST_CACHE_PTRS[slot].load(Ordering::Relaxed) as *const Mutex<Vec<u64>>
+    } else {
+        // Cache miss: the original global lookup also preserves the existing
+        // out-of-range/invalid-handle behaviour (Vec indexing panics).
+        let idx = unsafe { obj(p).b as usize };
+        let cell = LIST_DATA.lock().unwrap()[idx].clone();
+        let ptr = Arc::as_ptr(&cell);
+        // Claim an empty slot with a pending marker (real handles are 8-byte
+        // aligned, so bit 0 is never set). The slot is never overwritten: if
+        // the CAS loses, another handle owns it and we simply use the cell we
+        // already resolved. Store the pointer before publishing the final key;
+        // the reader's Acquire load pairs with this Release store.
+        if LIST_CACHE_KEYS[slot]
+            .compare_exchange(0, p | 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            LIST_CACHE_PTRS[slot].store(ptr as u64, Ordering::Relaxed);
+            LIST_CACHE_KEYS[slot].store(p, Ordering::Release);
+        }
+        ptr
+    };
+    // SAFETY: `ptr` came from an `Arc` cloned out of `LIST_DATA`, which is
+    // append-only and never removes an entry. Its own `Arc` therefore keeps the
+    // cell alive for the whole process, independently of the cache slot. The
+    // cell's `Mutex` serialises every access.
+    let mut guard = unsafe { &*ptr }.lock().unwrap();
     f(&mut guard)
 }
 pub(crate) fn list_new(items: Vec<u64>) -> u64 {
