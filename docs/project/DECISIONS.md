@@ -1656,3 +1656,42 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
 - **추가 개선에는 새 ABI 승인 필요**: 동적 Str의 UTF-16 길이 캐시(NObj.b 활용)
   및 list cell accessor 등은 공개 ABI/레이아웃 변경이라 ARC-00 사전 승인 대상.
   승인 없이는 현재 상태를 최종 안전 변형으로 유지한다.
+
+## D-104 | 새 unrt_* ABI: 동적 Str 길이 + list checked getter | Accepted
+
+- **배경**: V13에서 리터럴 `len()` 최적화는 rle의 동적 피연산자에 무효였고, V12/V13
+  기각 후 새 ABI 승인을 사용자에게 받았다(2026-11-30). 잔여 격차 rle 48×, enum 37×.
+
+- **승인된 시그니처**:
+  1. `int64_t unrt_str_utf16_len(uint64_t s)` — tag-6 Str의 UTF-16 unit 수, non-Str → -1.
+  2. `int64_t unrt_list_get_int_checked(uint64_t list, int64_t idx, uint64_t *err_out)`
+     — 성공 `*err_out=0` + i64, OOB `*err_out=err("list index out of range")`.
+     pending error cell에는 쓰지 않는다(코드젠이 site/write/dispatch 담당).
+
+- **설계 결정**:
+  - Str 길이 캐시는 **direct-map side table**(handle 키)로 구현하고 `NObj.b`/`is_type_obj`
+    는 건드리지 않는다. 사용자가 NObj 레이아웃 변경도 승인했으나 byte-identical 최우선.
+  - `err_out` out-param은 pending cell 누락으로 OOB가 조용히 0이 되는 회귀를 방지한다
+    (natcode.rs:5128의 기존 경고와 동일 논리).
+  - lowering은 `NativeMode::Obj` 전용, Vm/embed는 무변경. ForEach는 list.pop 의미 변경
+    위험으로 checked getter에서 제외.
+  - ListClass/enum용 `unrt_list_get_checked`는 별도 variant로 유보.
+
+- **관계**: D-099~D-103 본문은 수정하지 않고 append-only로 기록.
+- **상태**: 구현 중(ARC-00 조율, NRT-06/CMP-05 별도 worktree). 게이트/벤치 미실행.
+
+### D-104 후속: 실측 기각 (2026-11-30)
+- 두 심볼을 NRT + natcode에 구현해 통합 게이트 통과(build 0/0, cargo test 491,
+  9게이트 green, strict 5/5, exe-diff 78/0)했으나 **벤치로 기각**했다.
+- 인터리브드 A/B(9회, 별도 baseline worktree exe) 실측:
+  native_string +1.5%, native_enum -0.5%, native_matrix -2.8% — 모두 노이즈 범위.
+  bench -Compare도 rle +4.8%, enum +1.1%, matrix -0.1%로 5% 개선 기준 미달.
+- **근본 원인**: rle는 `len()` 호출이 3회뿐이라 O(1) 캐시가 무의미. enum은 ListClass라
+  `unrt_list_get_int_checked` 미적용. matrix는 ListInt지만 FFI 1회 감소보다 per-cell
+  Mutex/`with_list`/`int_of`가 지배적이라 변화 없음.
+- **조치**: natcode/strings/list 3파일 HEAD로 revert. 새 심볼 미도입.
+  D-104는 승인 기록 + 기각 근거로만 보존한다.
+- **구조적 한계**: 남은 격차는 FFI 횟수가 아니라 (a) 원소 단위 락/할당,
+  (b) V8 모노모픽 JIT와의 실행 모델 차이. 해소하려면 unboxed typed array
+  표현이나 lock-free 읽기 경로 등 **언어 런타임 재설계**가 필요하며,
+  본 최적화 예산/ABI 승인 범위를 넘는다.
