@@ -89,36 +89,97 @@ pub(crate) fn with_obj_mut<R>(p: u64, f: impl FnOnce(&mut NObj) -> R) -> R {
 // elements are opaque boxed handles, stored in first-occurrence order.
 
 // P01 A-07 (S2): the element vector used to be aliased as `&'static mut` via a
-// raw pointer in `NObj.a`. It now lives in a handle-indexed table of
-// `Mutex<Vec<u64>>` cells; `with_seq_items` hands out a lock-scoped `&mut` and
-// never exposes a `'static` alias. `NObj.b` still mirrors the length, so the C
-// ABI handle (a `u64` index encoded as `i64`) and all output stay unchanged.
-static SEQ_DATA: Mutex<Vec<Arc<Mutex<Vec<u64>>>>> = Mutex::new(Vec::new());
+// raw pointer in `NObj.a`. It now lives in a handle-indexed table of locked
+// cells; helpers hand out lock-scoped borrows and never expose a `'static`
+// alias. `NObj.b` still mirrors the length, so the C ABI handle (a `u64` index
+// encoded as `i64`) and all output stay unchanged.
+//
+// W-2026-11-29-PERF-V5-SETHASH: a Set also carries a value->bucket index beside
+// the order-preserving vector. The vector stays the single source of truth for
+// output/iteration order; the index only short-circuits membership scans. Both
+// live in the same cell (hence under the same lock), so they can never disagree
+// and the existing global/per-handle lock boundaries are unchanged.
+struct SeqData {
+    items: Vec<u64>,
+    /// `None` for tuples and for sets tainted by a key whose equality is not
+    /// representable by `SetKey` (Bool, NaN Float, non-primitive tags). Those
+    /// sets keep the original linear scan, so cross-type/non-transitive
+    /// `set_key_eq` semantics stay byte-identical.
+    index: Option<HashMap<SetKey, Vec<usize>>>,
+}
 
-/// Mutate the element vector of a Tuple/Set handle under its cell's lock.
+/// Hash-side projection of `set_key_eq`. Only keys whose equality relation is
+/// captured without false negatives get a hash key; everything else falls back
+/// to the original scan.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SetKey {
+    /// Canonical f64 bits of an Int or a non-NaN Float. Int is projected via
+    /// `as f64` so the cross-type Int/Float equality in `set_key_eq` remains a
+    /// no-false-negative key. Collisions are resolved by verifying candidates
+    /// with `set_key_eq`, so precision loss beyond 2^53 cannot change results.
+    Num(u64),
+    /// Str compared by content, exactly like `set_key_eq`'s `(6, 6)` arm.
+    Str(String),
+}
+
+fn canonical_num_bits(f: f64) -> u64 {
+    // `set_key_eq` treats +0 and -0 as equal; unify them into one bucket key.
+    if f == 0.0 { 0 } else { f.to_bits() }
+}
+
+/// Return a hash key only for values that are safe to index. Bool and NaN
+/// Float are deliberately excluded: `set_key_eq` considers them equal to
+/// *every* Int/Float (a non-transitive relation a hash bucket cannot express
+/// without changing results). Non-primitive tags use `eq_obj`/`cmp_obj` and
+/// likewise stay on the legacy path.
+fn set_key(p: u64) -> Option<SetKey> {
+    unsafe {
+        let o = obj(p);
+        match o.tag {
+            0 => Some(SetKey::Num(canonical_num_bits(o.a as f64))),
+            1 => {
+                let f = f64::from_bits(o.a as u64);
+                if f.is_nan() { None } else { Some(SetKey::Num(canonical_num_bits(f))) }
+            }
+            6 => Some(SetKey::Str(crate::strings::str_of(p).clone())),
+            _ => None,
+        }
+    }
+}
+
+static SEQ_DATA: Mutex<Vec<Arc<Mutex<SeqData>>>> = Mutex::new(Vec::new());
+
+/// Access the whole sequence cell (items + optional set index) under its lock.
 /// Callers must check the tag first; no `&'static mut` escapes this call.
-pub(crate) fn with_seq_items<R>(p: u64, f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
+fn with_seq_data<R>(p: u64, f: impl FnOnce(&mut SeqData) -> R) -> R {
     let idx = unsafe { obj(p).a as usize };
     let cell = SEQ_DATA.lock().unwrap()[idx].clone();
     let mut guard = cell.lock().unwrap();
     f(&mut guard)
 }
+
+/// Mutate the element vector of a Tuple/Set handle under its cell's lock.
+/// Read-only helpers (tuple get, display, bytes probing) keep this narrower
+/// API and are unaffected by the set index.
+pub(crate) fn with_seq_items<R>(p: u64, f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
+    with_seq_data(p, |d| f(&mut d.items))
+}
 /// Element count mirrored in `b` so callers can avoid dereferencing `a`.
 pub(crate) unsafe fn seq_len(p: u64) -> i64 {
     obj(p).b
 }
-fn seq_new(tag: i64, items: Vec<u64>) -> u64 {
-    let len = items.len() as i64;
+fn seq_new(tag: i64, data: SeqData) -> u64 {
+    let len = data.items.len() as i64;
     let idx = {
         let mut table = SEQ_DATA.lock().unwrap();
         let idx = table.len();
-        table.push(Arc::new(Mutex::new(items)));
+        table.push(Arc::new(Mutex::new(data)));
         idx
     };
     unsafe { alloc(NObj { tag, a: idx as i64, b: len }) }
 }
 pub(crate) fn tuple_new(items: Vec<u64>) -> u64 {
-    seq_new(TAG_TUP, items)
+    seq_new(TAG_TUP, SeqData { items, index: None })
 }
 /// Value equality used by `KeyMap` in the VM (`obj::key_eq`, obj.rs:304):
 /// same-type primitives compare by value, numeric types compare across
@@ -140,16 +201,52 @@ fn set_key_eq(a: u64, b: u64) -> bool {
     }
 }
 
+/// Shared insert used by both `set_new` and `set_add_item`. Returns `true`
+/// only when a new key was appended. The Vec stays in first-occurrence order;
+/// the hash bucket is only a candidate filter — every candidate is still
+/// verified with the original `set_key_eq`, so canonical-key collisions cannot
+/// change dedup results.
+fn set_insert(data: &mut SeqData, key: u64) -> bool {
+    if let Some(k) = set_key(key) {
+        if let Some(index) = data.index.as_mut() {
+            let found = index
+                .get(&k)
+                .map_or(false, |bucket| bucket.iter().any(|&i| set_key_eq(data.items[i], key)));
+            if found {
+                return false;
+            }
+            let i = data.items.len();
+            data.items.push(key);
+            index.entry(k).or_default().push(i);
+            return true;
+        }
+    }
+    // Legacy path: special keys and sets already tainted by one. Bool/NaN
+    // cross-type equality is non-transitive, so a scan is the only exact
+    // way to preserve the stored set.
+    if data.items.iter().any(|p| set_key_eq(*p, key)) {
+        return false;
+    }
+    data.items.push(key);
+    if set_key(key).is_none() {
+        // Once a special key is stored, every later op must scan: its equality
+        // reaches across all Int/Float values and cannot be bucketed.
+        data.index = None;
+    }
+    true
+}
+
 /// VM `collections::set` dedups through `KeyMap::try_insert`: the first
 /// occurrence of an equivalent key wins and insertion order is preserved.
 pub(crate) fn set_new(items: Vec<u64>) -> u64 {
-    let mut unique: Vec<u64> = Vec::with_capacity(items.len());
+    let mut data = SeqData {
+        items: Vec::with_capacity(items.len()),
+        index: Some(HashMap::new()),
+    };
     for item in items {
-        if !unique.iter().any(|p| set_key_eq(*p, item)) {
-            unique.push(item);
-        }
+        set_insert(&mut data, item);
     }
-    seq_new(TAG_SET, unique)
+    seq_new(TAG_SET, data)
 }
 
 /// W-2026-11-28-NRT-06: in-place `set.add`, reached from the existing
@@ -164,18 +261,16 @@ pub(crate) fn set_add_item(set: u64, key: u64) -> bool {
     if unsafe { obj(set).tag } != TAG_SET {
         return false;
     }
-    with_seq_items(set, |items| {
-        if items.iter().any(|p| set_key_eq(*p, key)) {
-            false
-        } else {
-            items.push(key);
-            // Same nesting as `unrt_list_push`: the length mirror is updated
-            // while the element cell is still locked, so concurrent adds to
-            // the same handle cannot leave a stale `b` behind.
-            let len = items.len() as i64;
-            with_obj_mut(set, |o| o.b = len);
-            true
+    with_seq_data(set, |data| {
+        if !set_insert(data, key) {
+            return false;
         }
+        let len = data.items.len() as i64;
+        // Same nesting as `unrt_list_push`: the length mirror is updated
+        // while the cell is still locked, so concurrent adds to the same
+        // handle cannot leave a stale `b` behind.
+        with_obj_mut(set, |o| o.b = len);
+        true
     })
 }
 
@@ -186,7 +281,14 @@ pub(crate) fn set_contains_item(set: u64, key: u64) -> bool {
     if unsafe { obj(set).tag } != TAG_SET {
         return false;
     }
-    with_seq_items(set, |items| items.iter().any(|p| set_key_eq(*p, key)))
+    with_seq_data(set, |data| {
+        if let (Some(k), Some(index)) = (set_key(key), data.index.as_ref()) {
+            return index
+                .get(&k)
+                .map_or(false, |bucket| bucket.iter().any(|&i| set_key_eq(data.items[i], key)));
+        }
+        data.items.iter().any(|p| set_key_eq(*p, key))
+    })
 }
 
 pub(crate) fn int_of(p: u64) -> i64 {
@@ -606,8 +708,13 @@ pub(crate) fn tuple_get(tup: u64, idx: i64) -> u64 {
 /// the VM's `"key {k} not found in set"` error.
 pub(crate) fn set_get(set: u64, key: u64) -> u64 {
     if unsafe { obj(set).tag } != TAG_SET { return err("set get expects a set"); }
-    let found = with_seq_items(set, |items| {
-        items.iter().find(|p| set_key_eq(**p, key)).copied()
+    let found = with_seq_data(set, |data| {
+        if let (Some(k), Some(index)) = (set_key(key), data.index.as_ref()) {
+            return index.get(&k).and_then(|bucket| {
+                bucket.iter().find(|&&i| set_key_eq(data.items[i], key)).map(|&i| data.items[i])
+            });
+        }
+        data.items.iter().find(|p| set_key_eq(**p, key)).copied()
     });
     match found {
         Some(handle) => handle,
@@ -680,8 +787,8 @@ pub(crate) fn collections_dispatch(module: &str, member: &str, args: &[u64]) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        display, fmt_double, obj, set_add_item, set_contains_item, set_new, tuple_new,
-        unrt_obj_float, unrt_obj_int, TAG_SET, TAG_TUP,
+        display, fmt_double, obj, set_add_item, set_contains_item, set_key_eq, set_new,
+        tuple_new, unrt_obj_bool, unrt_obj_float, unrt_obj_int, with_seq_items, TAG_SET, TAG_TUP,
     };
 
     fn case(v: f64, expected: &str) {
@@ -827,6 +934,70 @@ mod tests {
         assert!(!set_add_item(empty, unrt_obj_int(4)));
         assert!(set_contains_item(empty, unrt_obj_int(4)));
         assert!(!set_contains_item(empty, unrt_obj_int(40)));
+    }
+
+    /// W-2026-11-29-PERF-V5-SETHASH: the hash index must not change stored
+    /// order, dedup results, or membership — including the cross-type cases
+    /// that deliberately fall back to the legacy linear scan.
+    #[test]
+    fn set_hash_index_preserves_legacy_semantics() {
+        let legacy = |src: Vec<u64>| {
+            let mut unique: Vec<u64> = Vec::new();
+            for it in src {
+                if !unique.iter().any(|p| set_key_eq(*p, it)) {
+                    unique.push(it);
+                }
+            }
+            unique
+        };
+
+        // Large enough to exercise many distinct hash buckets and duplicates.
+        let src: Vec<u64> = (0i64..200).map(|n| unrt_obj_int(n))
+            .chain((0i64..200).map(|n| unrt_obj_int(n)))
+            .collect();
+        let s = set_new(src.clone());
+        assert_eq!(with_seq_items(s, |v| v.clone()), legacy(src));
+        for n in 0..200 {
+            assert!(set_contains_item(s, unrt_obj_int(n)));
+        }
+        for n in 200..300 {
+            assert!(!set_contains_item(s, unrt_obj_int(n)));
+        }
+
+        // Cross-type numeric and Str equality, plus the tainting keys.
+        let mixed = vec![
+            unrt_obj_int(1),
+            unrt_obj_float(1.0),
+            unrt_obj_float(-0.0),
+            unrt_obj_int(0),
+            unrt_obj_bool(1),
+            crate::strings::str_new("k".into()),
+            unrt_obj_float(f64::NAN),
+            unrt_obj_int(2),
+        ];
+        let expected = legacy(mixed.clone());
+        let s = set_new(mixed.clone());
+        assert_eq!(with_seq_items(s, |v| v.clone()), expected);
+        // Incremental adds must agree with literal dedup as well.
+        let s2 = set_new(vec![]);
+        for k in &mixed {
+            set_add_item(s2, *k);
+        }
+        assert_eq!(with_seq_items(s2, |v| v.clone()), expected);
+        for k in &mixed {
+            assert!(set_contains_item(s, *k));
+            assert!(set_contains_item(s2, *k));
+        }
+
+        // Canonical-key collisions beyond 2^53 must be resolved by verifying
+        // each bucket candidate with `set_key_eq` (no false dedup).
+        let big = vec![
+            unrt_obj_int(9_007_199_254_740_993),
+            unrt_obj_int(9_007_199_254_740_994),
+            unrt_obj_float(9_007_199_254_740_992.0),
+        ];
+        let s3 = set_new(big.clone());
+        assert_eq!(with_seq_items(s3, |v| v.clone()), legacy(big));
     }
 }
 
