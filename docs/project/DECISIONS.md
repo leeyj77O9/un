@@ -1639,3 +1639,20 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
 - Native 열은 `un native` 컴파일 비용을 포함해 구조적으로 더 불리하다(사용자
   승인 범위: exe 중심 + Native 컴파일 캐시는 별도 단계).
 - 관계: D-099~D-103 본문은 수정하지 않고 append-only 각주만 추가한다.
+
+### D-103 후속 각주 2 (2026-11-30, 예산 소진)
+- V11 승격: 정적 lambda target 1개인 CallObj를 직접 네이티브 호출로 devirtualize.
+  closure 0.90→0.196ms(4.59×), Node 대비 33×→7.4×. 단일 target/标量 시그니처
+  조건에서만 발동하고 런타임 tag/captures 가드로 기존 경로에 폴백.
+- V12 기각: `unrt_list_len`을 [handle+8] 직접 load로 대체했으나 지정 워크로드가
+  해당 경로를 타지 않아 −1.4%~+2.5%(노이즈). 원소 접근 인라인은 per-cell
+  Mutex/realloc 계약과 병렬 기본값(D-101) 때문에 미승인.
+- V13 기각: ASCII 리터럴 len을 iconst로 대체(마이크로 175×)했으나 rle의 len
+  피연산자는 전부 동적 값이라 target 개선 0%.
+- 최종 벤치: `cargo test --release --workspace` **484 passed**, 9게이트 green,
+  strict canary 5/5, Un JIT/Python 3.617x, JIT/Node 0.054x, JIT/Exe **4.993x**.
+- **남은 격차**(exe/Node): rle 48×, enum 37×, inherit 28×, class 26×, set 23×,
+  matrix 20×, mergesort 25×, regex 16×, qsort 15×. 예산 소진.
+- **추가 개선에는 새 ABI 승인 필요**: 동적 Str의 UTF-16 길이 캐시(NObj.b 활용)
+  및 list cell accessor 등은 공개 ABI/레이아웃 변경이라 ARC-00 사전 승인 대상.
+  승인 없이는 현재 상태를 최종 안전 변형으로 유지한다.
