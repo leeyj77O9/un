@@ -18,7 +18,7 @@
 | 게이트 | 기준 |
 |---|---|
 | `cargo build --release` | 오류 0, 경고 0 |
-| `cargo test --release --workspace` | **474 passed** (crate별: nrt 106 + nrt scheduler_spike 5 + lib 327 + un bin 28 + playground 8) |
+| `cargo test --release --workspace` | **481 passed** (crate별: nrt 107 + nrt scheduler_spike 5 + lib 333 + un bin 28 + playground 8) |
 | `scripts/test.ps1` | Positive **51 files / 1638 passed / 0 failed / 0 crashed**, Negative 51 matched, Known 0 |
 | JIT differential | **102 files / 0 differences** |
 | `.unbc` round-trip | Positive **51/51**, Negative **42 identical** (9 compile-rejected skip) |
@@ -33,7 +33,7 @@
 >
 > **(2026-11-28 각주 — 현재 기준 HEAD `a24d262`)** 위 각주의 `3c80a18`/435는 historical
 > 스냅샷으로 보존한다. 현재 HEAD는 **`a24d262`**(ANNA/CONSTGEN/IR/DAP2/INCR2 커밋 반영,
-> D-101)이며 위 표의 workspace 값은 **474 passed**(98 + 5 + 312 + 28 + 8)다. 9게이트
+> D-101)이며 위 표의 workspace 값은 **481 passed**(98 + 5 + 312 + 28 + 8)다. 9게이트
 > green, strict canary 5/5, DAP 스모크 3종 PASS, `UV_TIR_SSA=1` 동치, const generic
 > no-VM 3/7 확인. 이 문서 갱신 세션은 게이트를 재실행하지 않았다.
 

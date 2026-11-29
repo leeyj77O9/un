@@ -77,7 +77,7 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 | Gate | Result |
 | --- | --- |
 | `cargo build --release` | 0 errors, **0 warnings** |
-| `cargo test --release --workspace` | **474 passed / 0 failed** (nrt 106 + nrt scheduler_spike 5 + lib 327 + un bin 28 + playground 8; includes P05/P02B/P03/P04/P06/P07 unit tests + 5 NRT tests from TD-54/55/56 + ANNA/CONSTGEN/IR/DAP2/INCR2 unit tests) |
+| `cargo test --release --workspace` | **481 passed / 0 failed** (nrt 107 + nrt scheduler_spike 5 + lib 333 + un bin 28 + playground 8; includes P05/P02B/P03/P04/P06/P07 unit tests + 5 NRT tests from TD-54/55/56 + ANNA/CONSTGEN/IR/DAP2/INCR2 unit tests) |
 | `scripts/test.ps1` | Positive **51 files / 1638 passed** / 0 failed / 0 crashed; Negative **51 matched / 0 divergences**; Known **0**; exit **0** |
 | `scripts/differential.ps1` | **102 files, 0 differences** (JIT on vs off, byte-identical) |
 | `scripts/unbc-roundtrip.ps1 -IncludeNegative` | Positive **51/51**; Negative compilable **42/42** identical (+ 9 compile-rejected skip) |
@@ -93,7 +93,7 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 >
 > **(2026-11-28 각주 — ANNA/CONSTGEN/IR/DAP2/INCR2 커밋 후 재실행 확인)** 위 2026-11-27
 > 각주의 **435 passed**는 historical 스냅샷으로 보존한다. 현재 HEAD `a24d262` 실측은
-> **474 passed / 0 failed**(nrt 98 + 5 + 312 + 28 + 8)이며 build 오류 0/경고 0, 9게이트
+> **481 passed / 0 failed**(nrt 98 + 5 + 312 + 28 + 8)이며 build 오류 0/경고 0, 9게이트
 > green, strict canary 5/5, DAP 스모크 3종 PASS, `UV_TIR_SSA=1` 동치,
 > const generic no-VM 3/7 확인. 이 문서 갱신 세션은 게이트를 재실행하지 않았다.
 

@@ -9,7 +9,7 @@ cleanup and remain in `git` history. This document describes *the state of the
 code as it stands now* and what was found.
 
 > **(2026-11-27 각주 — historical 스냅샷 보존)** 아래 수치·날짜·커밋은 감사 시점 값이며 현재값으로 덮어쓰지 않는다.
-> 현재 기준은 `cargo test` **474 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
+> 현재 기준은 `cargo test` **481 passed**, `scripts/test.ps1` **51 files / 1638 passed / 0 failed / 0 crashed**,
 > `compile-check` **42/0**, `exe-diff` **78/0**, `differential` **102/0** (`docs/project/REFACTOR_SUMMARY.md` 참조).
 > GOWAIT opt-in 병렬은 D-099로 구현 완료(P08 `488bf0b`)했고 기본 deferred 계약은 유지된다.
 

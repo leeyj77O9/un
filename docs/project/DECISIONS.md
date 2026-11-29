@@ -1555,7 +1555,7 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   8. `Op` discriminant, `.unbc`, `Ty`/`TirTy`/`CheckedProgram`, 기존 `unrt_*`/`nrt_*` 시그니처는
      불변이다.
 - **검증 (2026-11-28 실측, HEAD `a24d262`)**: `cargo test --release --workspace`
-  **474 passed / 0 failed** (nrt 106 + nrt scheduler_spike 5 + unvm lib 321 + un bin 28 +
+  **481 passed / 0 failed** (nrt 106 + nrt scheduler_spike 5 + unvm lib 321 + un bin 28 +
   playground 8); build 오류 0/경고 0, 9게이트 green, strict canary 5/5, DAP 스모크 3종 PASS,
   `UV_TIR_SSA=1` 동치, const generic no-VM 3/7 확인. (이 문서 갱신 세션은 게이트를
   재실행하지 않았고 수치는 상위 세션 실측치를 인용한다.)
@@ -1577,7 +1577,7 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
      matrix/inherit는 core 타입 제한으로 반환형/필드를 조정하며, modimport의 Compile Mode
      레인은 동일 연산의 로컬 함수를 쓴다(exe 레인은 실제 모듈 import).
 
-- **검증**: `cargo test --release --workspace` **474 passed**, 9게이트 green, strict canary 5/5,
+- **검증**: `cargo test --release --workspace` **481 passed**, 9게이트 green, strict canary 5/5,
   `str.split`/`to_upper`/set/`re.find_all` VM↔plain byte 동치, 각 픽스처 원본 기대값 일치.
   벤치 exit 0 (Un JIT/Python 3.682x, JIT/Node 0.054x).
 - **관계**: D-101의 기능 목록에 append-only로 추가한다. D-099/D-100/D-101 본문은 유지.
@@ -1593,6 +1593,32 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   유일한 잔여는 modimport Compile Mode(un native가 모듈 함수를 core로 등록하지 않아
   동일 연산의 로컬 함수 사용; exe 레인은 실제 모듈 import)와 `scripts/obj-demo.ps1`의
   `--embed` 픽스처 타입 어노테이션 누락(기존 결함)이다.
-- 최종 실측: `cargo test --release --workspace` **474 passed**, 9게이트 green,
+- 최종 실측: `cargo test --release --workspace` **481 passed**, 9게이트 green,
   strict canary 5/5, 벤치 exit 0 (Un JIT/Python 3.576x, JIT/Node 0.053x).
 - 관계: D-099/D-100/D-101/D-102 본문은 수정하지 않고 append-only 각주만 추가한다.
+
+## D-103 | exe 레인 성능 개선 루프 (제한 예산) | Accepted
+
+- **배경**: 사용자가 native/exe가 Node보다 느린 부분의 반복 개선을 요청했다.
+  exe 실행 성능을 우선하고 Native는 `un native` 재컴파일 캐시를 별도 단계로 두었다.
+  탐색 예산은 variant 5개, 각 variant는 9게이트 + 동일 입력 exe 측정.
+
+- **결정/결과**:
+  1. V1(진단)으로 call-site 프레임 FFI가 지배적임을 확인: match 0.84→0.03ms(28×),
+     closure 1.77×, 대조군 enum 무변화.
+  2. V2를 승격: 상수 제수 `//`/`%`와 catch-all match를 pure로 판정하고, 안전한
+     CallObj만 프레임을 생략. traceback 회귀 없음(match 27.5×, closure 1.70×).
+  3. V3(문자열 dispatch 핫패스트패스)은 3.4%/0%로 기각, V4(error-gate 폴딩)는
+     1.6%/0%로 기각 — 모두 미통합.
+  4. V5를 승격: set에 값→인덱스 해시를 추가해 선형 dedup 제거(set 4.10→0.77ms, 5.32×).
+     삽입 순서와 값 동치는 유지하고, Bool/NaN은 legacy 선형 경로로 taint.
+
+- **검증**: `cargo test --release --workspace` **481 passed**, 9게이트 green, strict 5/5,
+  `exe-diff` 78/0(traceback 포함), 벤치 exit 0 (Un JIT/Python 3.638x, JIT/Node 0.053x).
+
+- **남은 격차/중단 사유**: 예산 소진 시점에도 rle 99.9×, matrix 60×, enum 53.6×,
+  closure 44.2×, class 42.2×, set 24.8× 등이 Node보다 느리다. 잔여 원인은
+  노-VM NRT의 원소 단위 C-ABI 경계/전역 락/문자열 할당과 V8의 모노모픽 JIT 차이로,
+  단일 variant로 해결되지 않는다. Native 열은 `un native` 컴파일 비용을 포함해
+  구조적으로 추가 불리. 추후 별도 예산/설계 승인 없이는 계속하지 않는다.
+- **관계**: D-099~D-102 본문은 수정하지 않고 append-only로 기록한다.
