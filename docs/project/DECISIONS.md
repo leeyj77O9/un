@@ -1895,3 +1895,44 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   byte-identical 재실행), `differential` 102/0, `UV_JIT=2` strict canary 5/5
   exit 0, `unbc-roundtrip -IncludeNegative` 51/51 + 42 identical,
   `cargo test --release --workspace` 498 passed, build 0 errors/0 warnings.
+
+## D-110 | VM 인터프리터 값: 경계 변환(convert) 채택, 내부 표현 유지 | Accepted
+
+- **배경**: 명세는 `Obj = Rc<RefCell<ObjData>>`를 128비트로 바꿀지(represent),
+  기존 boxed 표현을 유지하고 경계에서만 변환할지(convert)를 builder 결정으로
+  위임한다(Task 6 Step 1). 인터프리터는 수백 개의 파일이 `Obj`의 heap identity,
+  `RefCell` 대여, 슬롯/클래스/예외 traceback에 의존한다. 내부 표현을 바꾸면
+  에러 문자열·traceback의 byte-identical 계약과 `.unbc` 안정성을 다시 검증해야
+  하고, brief의 "VM 내부 표현 미변경" 범위를 넘는다.
+
+- **결정 (verbatim)**:
+  > VM 내부의 `Obj = Rc<RefCell<ObjData>>`는 **교체하지 않는다**. `un run`
+  > 인터프리터는 기존 boxed 표현을 그대로 유지하며, `Value128`과의 변환은
+  > `unrt_*` 경계에서만 수행한다(convert). `runtime/obj.rs`에
+  > `value_from_obj` / `obj_from_value`를 두고 Int/Float/Bool/None은 추가
+  > 힙 할당 없이 태그 워드로 인코딩/디코딩하며, Str/List/Dict/Set/Class/Closure/
+  > Instance/Bytes/Tup 및 Error/Panic은 **힙 핸들을 그대로 실어 나른다**.
+  > 에러는 여전히 힙 객체이며 메시지와 traceback 등록 경로는 바뀌지 않는다.
+  > 태그는 `unvm` 내부에서는 `jit_cache.rs`(D-109)의 상수를 단일 출처로 쓰고,
+  > NRT의 `value.rs`와는 수동 동기화한다(controller ruling: nrt는 staticlib이고
+  > unvm에는 Rust 의존성이 없으므로 import 불가). 새 워드 타입은
+  > `JitResultWord`를 재사용해 `unvm` 안에서 태그 표가 하나만 존재하게 한다.
+  > 변환은 `un run`의 실행 경로에 없으므로 인터프리터의 관측 가능 동작과
+  > 성능은 변하지 않고, 변환 비용은 `un build --embed`의 `unrt_*` 경계에만
+  > 발생한다.
+
+- **measured cost (2026-11-30, pinned GNU toolchain, 2,000,000회 반복 3회)**:
+  - 기존 raw-handle `Rc::into_raw` → `Rc::from_raw` 왕복: **0.62–0.63 ns/op**
+  - 제안된 scalar 변환 왕복(boxed Int → `Value128` → 박스 재할당):
+    **19.95–20.10 ns/op** (거의 전부가 새 `Obj` 할당)
+  - 힙 포인터/에러 핸들 변환(`TAG_PTR`/`TAG_ERR`, 할당 없음):
+    **0.71–0.80 ns/op**
+  측정은 저장소 밖 throwaway `rustc -O` 마이크로벤치로 수행했고, 인터프리터
+  핫 루프에는 변환 호출을 넣지 않으므로 `un run` 자체의 위상 변경은 0이다.
+  `--embed` 경계에서 scalar box 비용이 병목이 되면 Task 7/8에서 generated
+  code가 스칼라 워드를 직접 쓰도록 전환해 이 왕복 자체를 제거한다.
+
+- **검증 (Task 6)**: `obj.rs` 변환 테스트(scalar/list/error + D-109 태그),
+  `unrt.rs`의 exe-diff 패턴 테스트(한 `.un` fixture를 `un run`과 plain exe로
+  실행해 stdout 바이트 비교), `exe-diff` 78/0, `differential` 102/0,
+  `test.ps1` 1638/0, build 0 errors/0 warnings.

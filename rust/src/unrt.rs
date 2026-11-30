@@ -913,16 +913,9 @@ pub extern "C" fn unvm_exit(code: i32) -> ! {
 
 
 fn borrow_obj(ptr: u64) -> Option<crate::runtime::obj::Obj> {
-    let raw = ptr as *const std::cell::RefCell<crate::runtime::obj::ObjData>;
-    if raw.is_null() {
-        return None;
-    }
-    unsafe {
-        let rc = std::rc::Rc::from_raw(raw);
-        let cloned = rc.clone();
-        let _ = std::rc::Rc::into_raw(rc);
-        Some(cloned)
-    }
+    // Shared with the Value128 bridge (D-110): one implementation of the
+    // "clone an Rc without consuming the caller's raw handle" rule.
+    crate::runtime::obj::obj_from_raw(ptr)
 }
 
 fn to_raw(o: crate::runtime::obj::Obj) -> u64 {
@@ -958,6 +951,72 @@ pub extern "C" fn unrt_obj_float(v: f64) -> u64 {
 #[no_mangle]
 pub extern "C" fn unrt_obj_none() -> u64 {
     to_raw(crate::runtime::obj::none())
+}
+
+// ---- Task 6 / D-110: VM-side Value128 boundary bridges ---------------------
+//
+// Additive `extern "sysv64"` symbols mirroring NRT's scalar bridges (Task 2).
+// The interpreter itself never calls them: `un run` keeps its boxed `Obj`
+// representation, and these are the only places where a `Value128` word is
+// converted to or from an `Obj`. Generated code can migrate to them in
+// Tasks 7/8; the original `extern "C"` u64 surface stays untouched today.
+// Tags come from `jit_cache.rs` (D-109) — NRT is a staticlib and cannot be
+// imported here.
+
+/// Full-range Int value word; no heap box and no overflow fallback (D-110).
+#[no_mangle]
+pub extern "sysv64" fn unrt_int(v: i64) -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_INT, v)
+}
+
+/// Float value word carrying the exact `f64` bit pattern (NaN / `-0.0` / ±Inf).
+#[no_mangle]
+pub extern "sysv64" fn unrt_float(v: f64) -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_FLOAT, v.to_bits() as i64)
+}
+
+/// Bool value word; `hi` holds `0` or `1`.
+#[no_mangle]
+pub extern "sysv64" fn unrt_bool(v: i64) -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_BOOL, (v != 0) as i64)
+}
+
+/// None value word; no payload.
+#[no_mangle]
+pub extern "sysv64" fn unrt_none() -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_NONE, 0)
+}
+
+/// Value128-accepting form of `unrt_obj_int` for generated code not yet
+/// migrated to scalar words. The decode goes through the D-110 boundary.
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_int_v128(
+    v: crate::runtime::obj::VmValue128,
+) -> u64 {
+    to_raw(crate::runtime::obj::obj_from_value(v))
+}
+
+/// Value128-accepting form of `unrt_obj_float`, bit-exact.
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_float_v128(
+    v: crate::runtime::obj::VmValue128,
+) -> u64 {
+    to_raw(crate::runtime::obj::obj_from_value(v))
+}
+
+/// Consume an owned raw handle and encode it as a canonical value word.
+#[no_mangle]
+pub extern "sysv64" fn unrt_value_from_obj(o: u64) -> crate::runtime::obj::VmValue128 {
+    match crate::runtime::obj::obj_from_raw(o) {
+        Some(obj) => crate::runtime::obj::value_from_obj_owned(obj),
+        None => crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_PTR, 0),
+    }
+}
+
+/// Decode a value word back into an owned raw handle for legacy consumers.
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_from_value(v: crate::runtime::obj::VmValue128) -> u64 {
+    to_raw(crate::runtime::obj::obj_from_value(v))
 }
 
 #[no_mangle]
@@ -1224,4 +1283,104 @@ pub extern "C" fn unrt_trace(_handle: u64, _buf: *mut u8, _cap: usize) -> u64 {
     // The VM's deferred path already builds tracebacks inline; there is no
     // worker trace to serialize here.
     0
+}
+
+/// Task 6 (D-110): the new `unrt_*` value-word bridges plus the exe-diff
+/// pattern on one scalar + list + error fixture. The exe comparison is the
+/// byte-identical regression guard for `un run`; the bridge assertions pin the
+/// actual new boundary behavior.
+#[cfg(test)]
+mod bridge_tests {
+    use std::process::Command;
+
+    const FIXTURE: &str = r#"use io
+
+fn main() -> int
+    n: int = 9223372036854775807
+    xs: list[int] = [n, 7, 42]
+    io.write(n)
+    io.write(xs)
+    io.write(len(xs))
+    try
+        io.write(xs[99])
+    catch e
+        io.write("caught")
+    io.write(xs[0])
+    -> 0
+
+main()
+"#;
+
+    fn output(cmd: &mut Command) -> (Vec<u8>, Vec<u8>, i32) {
+        let out = cmd.output().expect("un.exe must be runnable");
+        (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
+    }
+
+    #[test]
+    fn unrt_value_word_bridges_and_plain_exe_match_interpreter() {
+        use crate::jit_cache::{TAG_ERR, TAG_FLOAT, TAG_INT, TAG_NONE};
+
+        // The additive VM-side bridges must speak the D-109 word, not a u64
+        // box handle. These assertions fail to compile before Step 3 (RED).
+        let v = i64::MIN;
+        let word = super::unrt_int(v);
+        assert_eq!(word.tag(), TAG_INT);
+        assert_eq!(word.payload(), v);
+        let boxed = super::unrt_obj_int_v128(word);
+        assert_eq!(super::unrt_int_from_obj(boxed), v);
+        let float_word = super::unrt_float(-0.0);
+        assert_eq!(float_word.tag(), TAG_FLOAT);
+        assert_eq!(float_word.payload(), (-0.0f64).to_bits() as i64);
+        assert_eq!(super::unrt_bool(7).payload(), 1);
+        assert_eq!(super::unrt_none().tag(), TAG_NONE);
+
+        // Heap values and errors keep their Rc identity across the word.
+        let err_raw = super::to_raw(crate::runtime::obj::err_with_header(
+            "Error",
+            "bridge boom",
+        ));
+        let err_word = super::unrt_value_from_obj(err_raw);
+        assert_eq!(err_word.tag(), TAG_ERR);
+        assert_eq!(super::unrt_obj_is_err(super::unrt_obj_from_value(err_word)), 1);
+
+        // exe-diff pattern: one fixture, scalar + list + caught error, through
+        // `un run` and a plain (no-VM) exe, compared byte-for-byte.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let exe = std::env::var_os("UN_BRIDGE_EXE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("rust/target/release/un.exe"));
+        assert!(exe.is_file(), "missing executable: {}", exe.display());
+        let tmp = std::env::temp_dir().join(format!(
+            "un_vm_bridge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("temp dir");
+        let source = tmp.join("bridge.un");
+        let target = tmp.join("bridge.exe");
+        std::fs::write(&source, FIXTURE).expect("fixture");
+        let (run_out, run_err, run_code) = output(Command::new(&exe).current_dir(&root).args([
+            "run",
+            source.to_str().unwrap(),
+        ]));
+        let (build_out, build_err, build_code) = output(Command::new(&exe).current_dir(&root).args([
+            "build",
+            source.to_str().unwrap(),
+            "-o",
+            target.to_str().unwrap(),
+        ]));
+        assert_eq!(build_code, 0, "plain build failed: {}", String::from_utf8_lossy(&build_out));
+        let (built_out, built_err, built_code) = output(Command::new(&target).current_dir(&root));
+        let _ = build_err;
+        assert_eq!(run_out, built_out, "`un run` stdout differs from plain exe");
+        assert_eq!(run_err, built_err, "`un run` stderr differs from plain exe");
+        assert_eq!(run_code, built_code, "exit codes differ");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
