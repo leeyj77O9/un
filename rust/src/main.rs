@@ -332,6 +332,13 @@ fn run(args: &[String]) {
     }
 }
 fn native(args: &[String]) {
+    // D-105 Phase 2: deprecation notice only. The command still runs for now and
+    // is removed in Phase 3. stdout and exit codes stay unchanged; the warning is
+    // stderr-only. Gates that merge stderr into their byte comparison (notably
+    // scripts/compile-check.ps1) need updating in the Phase 2 script/CI migration.
+    eprintln!(
+        "un native is deprecated and will be removed; use 'un check' (typecheck) and 'un build' (native exe) instead"
+    );
     if args.is_empty() {
         eprintln!("usage: un native <file>");
         exit(2);
