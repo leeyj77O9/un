@@ -718,3 +718,41 @@ fn a_forced_tag2_result_reruns_the_proto_in_the_interpreter() {
     let _ = crate::jit_cache::clear_program(program_id);
     let _ = crate::jit_cache::clear_program(stub_program_id);
 }
+
+/// Round-1 review finding: a forced tag-2 result is easy to produce, but a
+/// *successful* native call must return a materialized tag (0/1/6) through
+/// the same `UnJitResult::from_word` decode path. An inverted tag-lane guard
+/// made every proto bail unconditionally, which output-only gates could not
+/// see; this test pins the positive path at the JIT boundary itself.
+#[test]
+fn a_successful_native_call_returns_a_materialized_tag() {
+    native::init(".");
+    let text = "use io\nfn answer()\n    -> 7\n";
+    let (program, _source) = compile_text(text);
+    let proto_index = program
+        .protos
+        .iter()
+        .position(|p| program.names.get(p.name).is_some_and(|n| n == "answer"))
+        .expect("answer proto");
+    crate::jit_bc::register_eligible(&program, program.id);
+    let entry = crate::jit_cache::get_jit_entry(program.id, proto_index as u32)
+        .expect("answer must have a registered native entry");
+    assert_eq!(entry.arity, 0);
+
+    crate::jit_cache::reset_jit_native_calls();
+    let res = super::jit_call(entry, &[], 0);
+    assert!(
+        crate::jit_cache::jit_native_calls() >= 1,
+        "the native entry must actually be called"
+    );
+    assert_eq!(res.tag, crate::jit_cache::TAG_INT, "a successful call must not bail");
+    assert_eq!(res.value, 7, "the 128-bit result payload must be the function's value");
+
+    let decoded = super::UnJitResult::from_word(crate::jit_cache::JitResultWord {
+        lo: res.tag,
+        hi: res.value,
+    });
+    assert_eq!(decoded, res, "from_word must round-trip a materialized result");
+    assert!(!decoded.is_bail(), "materialized tag 0 is not a bail");
+    let _ = crate::jit_cache::clear_program(program.id);
+}

@@ -4226,7 +4226,7 @@ fn emit_fn_in_module(
         let zero = builder.ins().iconst(types::I64, 0);
         let ptr_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_PTR);
         let int_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_INT);
-        let mut invalid = builder.ins().icmp(IntCC::Equal, zero, zero); // I8 false
+        let mut invalid = builder.ins().icmp(IntCC::NotEqual, zero, zero); // I8 false
         for k in 0..arity {
             if is_class && k == 0 {
                 let bad = builder.ins().icmp(IntCC::NotEqual, incoming[2], ptr_tag);
