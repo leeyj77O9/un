@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::obj::{
-    alloc, cmp_obj, eq_obj, err, obj, seq_len, stored_from_obj, stored_from_value, unrt_obj_float,
-    unrt_obj_int, unrt_obj_none, StoredValue, NObj,
+    alloc, cmp_obj, eq_obj, err, obj, obj_from_value, seq_len, stored_from_obj, stored_from_value,
+    unrt_obj_float, unrt_obj_int, unrt_obj_none, value_from_obj, StoredValue, NObj,
 };
 use crate::value::{Value128, TAG_INT};
 
@@ -468,6 +468,100 @@ pub extern "C" fn unrt_list_repeat_int(value: i64, len: i64) -> u64 {
 #[no_mangle]
 pub extern "C" fn unrt_list_repeat_float(value: f64, len: i64) -> u64 {
     list_new((0..len.max(0)).map(|_| unrt_obj_float(value)).collect())
+}
+
+// ---- Task 7 remaining list bridges ----------------------------------------
+//
+// Additive siblings: each legacy `u64` symbol above stays untouched until Task
+// 8. The `list` receiver remains an opaque storage handle; values crossing the
+// ABI become `Value128`. Borrowed words are decoded inside the call only —
+// NRT heap objects are leaked, so a decoded handle never dangles (D-110).
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_len_v128(o: u64) -> Value128 {
+    value_from_obj(unrt_len(o))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_new_v128() -> Value128 {
+    Value128::ptr(unrt_list_new())
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_match_seq_len_v128(value: Value128) -> i64 {
+    unrt_match_seq_len(obj_from_value(value))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_match_seq_get_v128(value: Value128, idx: i64) -> Value128 {
+    value_from_obj(unrt_match_seq_get(obj_from_value(value), idx))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_set_int_v128(list: u64, idx: i64, value: i64) -> Value128 {
+    value_from_obj(unrt_list_set_int(list, idx, value))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_pop_at_v128(list: u64, idx: i64) -> Value128 {
+    value_from_obj(unrt_list_pop_at(list, idx))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_insert_v128(list: u64, item: Value128, idx: i64) -> Value128 {
+    value_from_obj(unrt_list_insert(list, obj_from_value(item), idx))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_reverse_v128(list: u64) -> Value128 {
+    value_from_obj(unrt_list_reverse(list))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_sort_v128(list: u64) -> Value128 {
+    value_from_obj(unrt_list_sort(list))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_contains_v128(list: u64, item: Value128) -> i64 {
+    unrt_list_contains(list, obj_from_value(item))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_index_of_v128(list: u64, item: Value128) -> i64 {
+    unrt_list_index_of(list, obj_from_value(item))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_from_ints_v128(ptr: *const i64, len: i64) -> Value128 {
+    value_from_obj(unrt_list_from_ints(ptr, len))
+}
+
+/// `*const u64` value array becomes `*const Value128`; handles are derived from
+/// the words only for the duration of this call.
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_from_elems_v128(ptr: *const Value128, len: i64) -> Value128 {
+    if ptr.is_null() || len < 0 {
+        return Value128::err(err("bad list"));
+    }
+    let words = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let handles: Vec<u64> = words.iter().map(|w| obj_from_value(*w)).collect();
+    value_from_obj(unrt_list_from_elems(handles.as_ptr(), len))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_from_floats_v128(ptr: *const f64, len: i64) -> Value128 {
+    value_from_obj(unrt_list_from_floats(ptr, len))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_repeat_int_v128(value: i64, len: i64) -> Value128 {
+    value_from_obj(unrt_list_repeat_int(value, len))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_repeat_float_v128(value: f64, len: i64) -> Value128 {
+    value_from_obj(unrt_list_repeat_float(value, len))
 }
 
 // ---------------------------------------------------------------------------
@@ -936,6 +1030,53 @@ mod tests {
         unrt_list_push(xs, unrt_obj_int(i64::MIN));
         assert_eq!(int_of(unrt_list_get(xs, 0)), i64::MIN);
         assert_eq!(display(xs), "[-9223372036854775808]");
+    }
+
+    /// Task 7 collections batch: every remaining list value bridge accepts
+    /// and returns words while the legacy `u64` symbols stay byte-identical.
+    #[test]
+    fn task7_list_v128_bridges_roundtrip() {
+        let elems = [
+            Value128::int(i64::MIN),
+            Value128::float(1.5),
+            Value128::boolean(true),
+            Value128::none(),
+        ];
+        let xs = unrt_list_from_elems_v128(elems.as_ptr(), elems.len() as i64);
+        assert_eq!(xs.tag(), crate::value::TAG_PTR);
+        let h = xs.as_ptr();
+        assert_eq!(unrt_len_v128(h), Value128::int(4));
+        assert_eq!(unrt_list_get_v128(h, 0), Value128::int(i64::MIN));
+        assert_eq!(unrt_list_get_v128(h, 1).as_f64(), 1.5);
+        assert_eq!(unrt_match_seq_len_v128(xs), 4);
+        assert_eq!(unrt_match_seq_get_v128(xs, 2), Value128::boolean(true));
+        assert_eq!(unrt_list_get_v128(h, 3), Value128::none());
+        assert_eq!(unrt_list_contains_v128(h, Value128::float(1.5)), 1);
+        assert_eq!(unrt_list_index_of_v128(h, Value128::float(1.5)), 1);
+
+        assert_eq!(unrt_list_set_int_v128(h, 0, 42), xs);
+        assert_eq!(unrt_list_get_v128(h, 0), Value128::int(42));
+        assert_eq!(unrt_list_insert_v128(h, Value128::int(7), 1), xs);
+        assert_eq!(unrt_list_pop_at_v128(h, 1), Value128::int(7));
+        assert_eq!(unrt_list_reverse_v128(h), xs);
+        assert_eq!(unrt_list_get_v128(h, 0), Value128::none());
+        assert_eq!(unrt_list_sort_v128(h), xs);
+        assert_eq!(display(h), "[none, true, 1.5, 42]");
+
+        let ints = [i64::MIN, 0, i64::MAX];
+        let ys = unrt_list_from_ints_v128(ints.as_ptr(), 3);
+        assert_eq!(unrt_list_get_v128(ys.as_ptr(), 2), Value128::int(i64::MAX));
+        let floats = [-0.0f64, 1.5];
+        let zs = unrt_list_from_floats_v128(floats.as_ptr(), 2);
+        assert_eq!(unrt_list_get_v128(zs.as_ptr(), 0).as_f64().to_bits(), (-0.0f64).to_bits());
+        let repeated = unrt_list_repeat_int_v128(9, 2);
+        assert_eq!(repeated.tag(), crate::value::TAG_PTR);
+        assert_eq!(unrt_list_get_v128(repeated.as_ptr(), 1), Value128::int(9));
+        assert_eq!(
+            unrt_list_get_v128(unrt_list_repeat_float_v128(2.5, 2).as_ptr(), 1),
+            Value128::float(2.5)
+        );
+        assert_eq!(unrt_list_new_v128().tag(), crate::value::TAG_PTR);
     }
 
     /// D-107 pin, two phases:

@@ -30,7 +30,8 @@
 
 use crate::abi::call_native_typed;
 use crate::class::{box_return, Kind};
-use crate::obj::{alloc, err, obj, NObj};
+use crate::obj::{alloc, err, obj, obj_from_value, value_from_obj, NObj};
+use crate::value::Value128;
 
 static LAMBDAS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i64, (usize, Vec<Kind>, Kind)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -173,6 +174,58 @@ pub extern "C" fn unrt_call_obj(
     box_return(raw, d.ret_kind)
 }
 
+// ---- Task 7 closure bridges ------------------------------------------------
+//
+// Captures and call arguments are value words; the callable is an opaque
+// storage handle. Decoded handles are used only within the call (D-110).
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_closure_v128(
+    index: i64,
+    captures_ptr: *const Value128,
+    capture_count: usize,
+) -> Value128 {
+    let capture_count = if captures_ptr.is_null() { 0 } else { capture_count };
+    let handles: Vec<u64> = if capture_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(captures_ptr, capture_count) }
+            .iter()
+            .map(|w| obj_from_value(*w))
+            .collect()
+    };
+    value_from_obj(unrt_obj_closure(index, handles.as_ptr(), capture_count))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_is_callable_v128(v: Value128) -> i64 {
+    unrt_is_callable(obj_from_value(v))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_arg_count_v128(v: Value128) -> i64 {
+    unrt_arg_count(obj_from_value(v))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_call_obj_v128(
+    callable: u64,
+    args: *const Value128,
+    argc: usize,
+) -> Value128 {
+    let argc = if args.is_null() { 0 } else { argc };
+    let handles: Vec<u64> = if argc == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(args, argc) }
+            .iter()
+            .map(|w| obj_from_value(*w))
+            .collect()
+    };
+    let handle = unrt_call_obj(callable, handles.as_ptr(), argc);
+    value_from_obj(handle)
+}
+
 #[cfg(test)]
 mod a11_tests {
     use super::*;
@@ -258,5 +311,27 @@ mod a11_tests {
         });
         assert_eq!(t.join().unwrap(), 3);
         assert_eq!(crate::list::unrt_list_len(xs), 3);
+    }
+
+    /// Task 7 class batch: closure capture arrays and call arguments are words;
+    /// the callable stays an opaque handle.
+    #[test]
+    fn task7_closure_v128_bridges_roundtrip() {
+        nrt_register_lambda(
+            ADD_ID,
+            add_captures as extern "C" fn(u64, u64) -> u64 as usize,
+            [0u8, 0].as_ptr(),
+            2,
+            0,
+        );
+        let captures = [Value128::int(7), Value128::int(35)];
+        let closure = unrt_obj_closure_v128(ADD_ID, captures.as_ptr(), 2);
+        assert_eq!(closure.tag(), crate::value::TAG_PTR);
+        let handle = closure.as_ptr();
+        assert_eq!(unrt_is_callable_v128(closure), 1);
+        assert_eq!(unrt_arg_count_v128(closure), 0);
+        let no_args: [Value128; 0] = [];
+        assert_eq!(unrt_call_obj_v128(handle, no_args.as_ptr(), 0), Value128::int(42));
+        assert_eq!(unrt_is_callable_v128(Value128::int(1)), 0);
     }
 }

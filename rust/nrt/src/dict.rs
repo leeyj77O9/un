@@ -544,6 +544,68 @@ pub extern "sysv64" fn unrt_dict_set_v128(dict: u64, key: Value128, value: Value
     }
 }
 
+// ---- Task 7 remaining collection bridges ----------------------------------
+//
+// Every wrapper below is additive: the legacy `u64` symbol stays byte-for-byte
+// unchanged until Task 8 cutover. `dict`/`list` receiver handles stay `u64`
+// (opaque storage handles, as in the Task 3 bridges); only values crossing the
+// ABI become `Value128`.
+
+/// Word array in (key, value pairs) → new dict word. Decoded handles live only
+/// inside this call (D-110 borrow-only contract).
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_from_pairs_v128(ptr: *const Value128, len: i64) -> Value128 {
+    if ptr.is_null() || len < 0 {
+        return Value128::err(err("unrt: bad dict pairs pointer"));
+    }
+    let words = unsafe { std::slice::from_raw_parts(ptr, (len * 2) as usize) };
+    let handles: Vec<u64> = words.iter().map(|w| obj_from_value(*w)).collect();
+    value_from_obj(unrt_dict_from_pairs(handles.as_ptr(), len))
+}
+
+/// Typed int read with a value-carrying error out-param. A successful legacy
+/// out-param is the null handle `0`; that maps to `Value128::ptr(0)` (a null
+/// pointer word), and a failure maps to `Value128::err(handle)` — both keep the
+/// generated call site's "is the out-param nonzero" contract intact.
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_get_int_v128(
+    dict: u64,
+    key: i64,
+    err_out: *mut Value128,
+) -> i64 {
+    let mut legacy_err = 0u64;
+    let value = unrt_dict_get_int(dict, key, &mut legacy_err);
+    if !err_out.is_null() {
+        let word = if legacy_err == 0 {
+            Value128::ptr(0)
+        } else {
+            Value128::err(legacy_err)
+        };
+        unsafe { *err_out = word };
+    }
+    value
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_set_int_v128(dict: u64, key: i64, value: i64) -> Value128 {
+    Value128::ptr(unrt_dict_set_int(dict, key, value))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_keys_v128(dict: u64) -> Value128 {
+    value_from_obj(unrt_dict_keys(dict))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_values_v128(dict: u64) -> Value128 {
+    value_from_obj(unrt_dict_values(dict))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_clear_v128(dict: u64) -> Value128 {
+    value_from_obj(unrt_dict_clear(dict))
+}
+
 /// W-2026-11-26-P02B A-06 / D-107: direct tests of the `with_data` snapshot
 /// update. No `&'static mut` escapes, and every ABI-visible value stays
 /// byte-identical.
@@ -603,6 +665,30 @@ mod p02b_tests {
         let missing = unrt_dict_get_v128(d, Value128::int(2));
         assert_eq!(missing.tag(), crate::value::TAG_ERR);
         assert_eq!(display(missing.as_ptr()), "key '2' not found in dictionary");
+    }
+
+    /// Task 7 collections batch: word arrays, self-return bridges and the
+    /// `*mut Value128` error out-param must reproduce the legacy semantics.
+    #[test]
+    fn task7_dict_v128_bridges_roundtrip() {
+        let pairs = [Value128::int(1), Value128::int(10), Value128::int(2), Value128::int(20)];
+        let d = unrt_dict_from_pairs_v128(pairs.as_ptr(), 2);
+        assert_eq!(display(d.as_ptr()), "{1:10, 2:20}");
+        assert_eq!(unrt_dict_get_int_v128(d.as_ptr(), 1, std::ptr::null_mut()), 10);
+
+        let mut err_word = Value128::int(999);
+        assert_eq!(unrt_dict_get_int_v128(d.as_ptr(), 1, &mut err_word), 10);
+        assert_eq!(err_word, Value128::ptr(0));
+
+        assert_eq!(unrt_dict_get_int_v128(d.as_ptr(), 3, &mut err_word), 0);
+        assert_eq!(err_word.tag(), crate::value::TAG_ERR);
+        assert_eq!(display(err_word.as_ptr()), "key '3' not found in dictionary");
+
+        assert_eq!(unrt_dict_set_int_v128(d.as_ptr(), 3, 30), d);
+        assert_eq!(display(unrt_dict_values_v128(d.as_ptr()).as_ptr()), "[10, 20, 30]");
+        assert_eq!(display(unrt_dict_keys_v128(d.as_ptr()).as_ptr()), "[1, 2, 3]");
+        assert_eq!(unrt_dict_clear_v128(d.as_ptr()), d);
+        assert_eq!(len(d.as_ptr()), 0);
     }
 
     #[test]

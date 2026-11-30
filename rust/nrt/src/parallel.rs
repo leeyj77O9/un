@@ -40,7 +40,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::closure::unrt_call_obj;
-use crate::obj::obj;
+use crate::obj::{obj, obj_from_value, value_from_obj};
+use crate::value::Value128;
 use crate::scheduler::{
     FutureId, JoinError, JoinFailure, Scheduler, SchedulerHandle, TagMode, Task, TaskResult,
     TaskSlot,
@@ -219,6 +220,66 @@ pub extern "C" fn unrt_wait(handle: u64, out_value: *mut u64, out_tag: *mut u64)
             }
         }
     }
+}
+
+/// Value128 `go`: captures arrive as a word array. Handles decoded from the
+/// words are copied into the closure by `unrt_obj_closure` (NRT objects are
+/// leaked), so nothing borrows a word past this call (D-110).
+#[no_mangle]
+pub extern "sysv64" fn unrt_go_v128(
+    func_index: i64,
+    caps: *const Value128,
+    cap_count: usize,
+) -> Value128 {
+    let cap_count = if caps.is_null() { 0 } else { cap_count };
+    let handles: Vec<u64> = if cap_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(caps, cap_count) }
+            .iter()
+            .map(|w| obj_from_value(*w))
+            .collect()
+    };
+    value_from_obj(unrt_go(func_index, handles.as_ptr(), cap_count))
+}
+
+/// Value128 `wait`: the value out-param becomes one tagged word that carries
+/// both the old value and tag. The legacy `out_tag` pointer stays `u64` because
+/// a tag code is not a language value; it is still written on every path.
+///
+/// The result word is derived from the joined task's boxed handle (or its
+/// error handle on failure) inside this call — the handle points to a leaked
+/// NRT object, so the word cannot dangle (D-110 borrow-only contract).
+#[no_mangle]
+pub extern "sysv64" fn unrt_wait_v128(
+    handle: u64,
+    out_value: *mut Value128,
+    out_tag: *mut u64,
+) -> i64 {
+    let mut raw_value = 0u64;
+    let mut raw_tag = 0u64;
+    let code = unrt_wait(handle, &mut raw_value, &mut raw_tag);
+    let word = if code != 0 {
+        // Failure slots carry the error object handle, not raw scalar bits.
+        if raw_value == 0 { Value128::ptr(0) } else { Value128::err(raw_value) }
+    } else {
+        // Success slots carry raw bits plus the compiler tag (0 Int, 1 Float,
+        // 2 Bool, 3 Obj) — never an NObj handle to dereference (scheduler.rs
+        // unboxes in `run_worker`). Map by tag; do not reinterpret bits.
+        match raw_tag {
+            1 => Value128::float(f64::from_bits(raw_value)),
+            2 => Value128::boolean(raw_value != 0),
+            3 => Value128::ptr(raw_value),
+            _ => Value128::int(raw_value as i64),
+        }
+    };
+    if !out_value.is_null() {
+        unsafe { *out_value = word };
+    }
+    if !out_tag.is_null() {
+        unsafe { *out_tag = raw_tag };
+    }
+    code
 }
 
 /// Serialize a future's traceback into `buf`.
@@ -471,5 +532,40 @@ mod p06_tests {
         let mut short = vec![0u8; 4];
         assert_eq!(unrt_trace(KEY, short.as_mut_ptr(), short.len()), needed);
         futures().lock().unwrap().remove(&KEY);
+    }
+
+    /// Task 7 parallel batch: word captures plus the single tagged value
+    /// out-param must deliver the same result as the legacy two-slot bridge.
+    #[test]
+    fn task7_go_wait_v128_roundtrip() {
+        crate::closure::nrt_register_lambda(
+            ADD_ID,
+            add_captures as extern "C" fn(u64, u64) -> u64 as usize,
+            [3u8, 3].as_ptr(),
+            2,
+            3,
+        );
+        // `add_captures` expects two boxed Int handles, so use two Int words.
+        let captures = [Value128::int(7), Value128::int(35)];
+        let future = unrt_go_v128(ADD_ID, captures.as_ptr(), 2);
+        assert_eq!(future.tag(), crate::value::TAG_PTR);
+        let handle = future.as_ptr();
+        assert!(is_parallel_future(handle));
+
+        let mut word = Value128::none();
+        let mut tag = u64::MAX;
+        assert_eq!(unrt_wait_v128(handle, &mut word, &mut tag), 0);
+        assert_eq!(word, Value128::int(42));
+        assert_eq!(tag, 0);
+
+        // Repeated wait is memoized; the word must stay stable.
+        let mut again = Value128::none();
+        assert_eq!(unrt_wait_v128(handle, &mut again, std::ptr::null_mut()), 0);
+        assert_eq!(again, word);
+
+        // Unknown handle keeps the legacy code and the null-word sentinel.
+        let mut missing = Value128::int(1);
+        assert_eq!(unrt_wait_v128(u64::MAX - 7, &mut missing, std::ptr::null_mut()), 3);
+        assert_eq!(missing, Value128::ptr(0));
     }
 }

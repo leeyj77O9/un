@@ -12,9 +12,10 @@ use crate::parallel;
 use crate::scheduler::{FutureId, Task};
 
 use crate::obj::{
-    display, err, obj, unrt_bool, unrt_float, unrt_int, unrt_obj_bool,
-    unrt_obj_float_v128, unrt_obj_int_v128, unrt_obj_none, NObj,
+    display, err, obj, obj_from_value, unrt_bool, unrt_float, unrt_int, unrt_obj_bool,
+    unrt_obj_float_v128, unrt_obj_int_v128, unrt_obj_none, value_from_obj, NObj,
 };
+use crate::value::Value128;
 
 /// Format shared by `sys.version()` and `os.version()`. The VM builds these
 /// with the same pieces (`rust/src/native/sys.rs` and `native/os.rs`). Both
@@ -1367,6 +1368,35 @@ pub extern "C" fn unrt_call_native(
     dispatch(m, name, vals)
 }
 
+/// Value128 native dispatch: every argument and the result travel as a tagged
+/// word instead of a boxed handle. Handles are derived from the incoming words
+/// only for the duration of `dispatch` (D-110 borrow-only contract): NRT heap
+/// objects are leaked, so a decoded handle cannot dangle when the source word
+/// goes out of scope.
+#[no_mangle]
+pub extern "sysv64" fn unrt_call_native_v128(
+    module: *const u8,
+    module_len: usize,
+    member: *const u8,
+    member_len: usize,
+    args: *const Value128,
+    argc: usize,
+) -> Value128 {
+    if args.is_null() || argc == 0 {
+        // `from_raw_parts` requires a non-null (though dangling) pointer even
+        // for a zero-length slice; `Vec::new().as_ptr()` provides one.
+        let empty: Vec<u64> = Vec::new();
+        return value_from_obj(unrt_call_native(
+            module, module_len, member, member_len, empty.as_ptr(), 0,
+        ));
+    }
+    let words = unsafe { std::slice::from_raw_parts(args, argc) };
+    let handles: Vec<u64> = words.iter().map(|w| obj_from_value(*w)).collect();
+    value_from_obj(unrt_call_native(
+        module, module_len, member, member_len, handles.as_ptr(), argc,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{boolean, dispatch, display, int, string};
@@ -1386,6 +1416,22 @@ mod tests {
             args.as_ptr(), 1,
         );
         assert_eq!(display(got), "<type: int>");
+    }
+
+    /// Task 7 native-dispatch batch: the two-lane bridge must reach the same
+    /// member and return a word whose decoded handle renders byte-identically.
+    #[test]
+    fn unrt_call_native_v128_abi_reaches_types_type() {
+        let module = b"types\0";
+        let member = b"type\0";
+        let args = [crate::value::Value128::int(1)];
+        let got = super::unrt_call_native_v128(
+            module.as_ptr(), 5,
+            member.as_ptr(), 4,
+            args.as_ptr(), 1,
+        );
+        let handle = crate::obj::obj_from_value(got);
+        assert_eq!(display(handle), "<type: int>");
     }
 
     /// Direct dispatch check: the `types` members must reproduce the VM's

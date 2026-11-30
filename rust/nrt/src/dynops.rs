@@ -10,7 +10,8 @@
 //! binary `0..=10` = Add/Sub/Mul/Div/IDiv/Mod/BAnd/BOr/BXor/Shl/Shr,
 //! `20..=25` = Lt/Le/Gt/Ge/Eq/Ne; unary `0` = Neg.
 
-use crate::obj::{alloc, err, obj, panic_err, NObj};
+use crate::obj::{alloc, err, obj, obj_from_value, panic_err, value_from_obj, NObj};
+use crate::value::Value128;
 
 const OP_ADD: i64 = 0;
 const OP_SUB: i64 = 1;
@@ -281,5 +282,41 @@ pub extern "C" fn unrt_dyn_un(op: i64, a: u64) -> u64 {
             "unsupported operand type(s) for -: '{}'",
             type_name(a)
         )),
+    }
+}
+
+/// Value128 dynamic binary operation. Operands are decoded to boxed handles
+/// only inside this call (D-110); the result is re-encoded as one word.
+#[no_mangle]
+pub extern "sysv64" fn unrt_dyn_bin_v128(
+    op: i64,
+    a: Value128,
+    b: Value128,
+) -> Value128 {
+    value_from_obj(unrt_dyn_bin(op, obj_from_value(a), obj_from_value(b)))
+}
+
+/// Value128 dynamic unary operation (Task 7 native-dispatch batch).
+#[no_mangle]
+pub extern "sysv64" fn unrt_dyn_un_v128(op: i64, a: Value128) -> Value128 {
+    value_from_obj(unrt_dyn_un(op, obj_from_value(a)))
+}
+
+#[cfg(test)]
+mod v128_tests {
+    use super::*;
+
+    #[test]
+    fn dyn_v128_matches_boxed_dispatch() {
+        let lhs = Value128::int(7);
+        let rhs = Value128::int(35);
+        let got = unrt_dyn_bin_v128(OP_ADD, lhs, rhs);
+        assert_eq!(got, value_from_obj(unrt_dyn_bin(OP_ADD, obj_from_value(lhs), obj_from_value(rhs))));
+        assert_eq!(got, Value128::int(42));
+        assert_eq!(unrt_dyn_un_v128(0, got), Value128::int(-42));
+        assert_eq!(
+            unrt_dyn_bin_v128(OP_EQ, unrt_dyn_un_v128(0, got), Value128::int(-42)),
+            Value128::boolean(true)
+        );
     }
 }

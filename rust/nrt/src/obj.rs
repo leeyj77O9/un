@@ -798,6 +798,66 @@ pub extern "C" fn unrt_type_is(value: u64, name_ptr: *const u8, name_len: usize)
     if matched { 1 } else { 0 }
 }
 
+// ---- Task 7 object/type probes --------------------------------------------
+//
+// Additive `_v128` siblings of the boxed scalar accessors, equality/type
+// probes and field reader. Each decodes an incoming word to a legacy handle
+// for the duration of the call only (D-110 borrow-only contract); NRT heap
+// objects are leaked, so a decoded handle cannot outlive its source word.
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_int_from_obj_v128(v: Value128) -> i64 {
+    unrt_int_from_obj(obj_from_value(v))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_float_from_obj_v128(v: Value128) -> f64 {
+    unrt_float_from_obj(obj_from_value(v))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_bool_from_obj_v128(v: Value128) -> i64 {
+    unrt_bool_from_obj(obj_from_value(v))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_eq_v128(a: Value128, b: Value128) -> i64 {
+    unrt_obj_eq(obj_from_value(a), obj_from_value(b))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_is_panic_v128(v: Value128) -> i64 {
+    unrt_obj_is_panic(obj_from_value(v))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_is_err_v128(v: Value128) -> i64 {
+    unrt_obj_is_err(obj_from_value(v))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_type_name_v128(
+    value: Value128,
+    name_ptr: *const u8,
+    name_len: usize,
+) -> i64 {
+    unrt_obj_type_name(obj_from_value(value), name_ptr, name_len)
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_field_at_v128(value: Value128, index: i64) -> Value128 {
+    value_from_obj(unrt_obj_field_at(obj_from_value(value), index))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_type_is_v128(
+    value: Value128,
+    name_ptr: *const u8,
+    name_len: usize,
+) -> i64 {
+    unrt_type_is(obj_from_value(value), name_ptr, name_len)
+}
+
 fn name_of_cstr(ptr: *const u8, len: usize) -> String {
     if ptr.is_null() || len == 0 {
         return String::new();
@@ -842,6 +902,42 @@ pub extern "C" fn unrt_make_math_expected_pos() -> u64 {
 #[no_mangle]
 pub extern "C" fn unrt_make_math_sqrt_neg() -> u64 {
     err("cannot compute sqrt of a negative number")
+}
+
+// ---- Task 7 error bridges --------------------------------------------------
+//
+// Errors remain heap objects (spec's error decision); the value word carries
+// only their handle. The borrowed word is decoded inside the call and never
+// persisted (D-110).
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_take_error_v128() -> Value128 {
+    value_from_obj(unrt_take_error())
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_write_error_v128(e: Value128) -> Value128 {
+    value_from_obj(unrt_write_error(obj_from_value(e)))
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_make_int_div_zero_v128() -> Value128 {
+    Value128::err(unrt_make_int_div_zero())
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_make_mod_zero_panic_v128() -> Value128 {
+    Value128::err(unrt_make_mod_zero_panic())
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_make_math_expected_pos_v128() -> Value128 {
+    Value128::err(unrt_make_math_expected_pos())
+}
+
+#[no_mangle]
+pub extern "sysv64" fn unrt_make_math_sqrt_neg_v128() -> Value128 {
+    Value128::err(unrt_make_math_sqrt_neg())
 }
 
 /// Replica of `collections::tup_get_item`: negative indices wrap once, then
@@ -1160,6 +1256,7 @@ mod tests {
 #[cfg(test)]
 mod type_is_tests {
     use super::{unrt_obj_bool, unrt_obj_int, unrt_type_is};
+    use crate::value::Value128;
 
     struct Fixture {
         child: u64,
@@ -1274,6 +1371,26 @@ mod type_is_tests {
         assert!(!matches(unrt_obj_int(0), "NrtUnrelated"));
         assert!(!matches(unrt_obj_bool(0), "NrtUnrelated"));
     }
+
+    /// Task 7 class batch: constructor and method-call argument arrays are
+    /// word arrays; the receiver/instance handle stays an opaque `u64`.
+    #[test]
+    fn task7_class_v128_bridges_roundtrip() {
+        let f = fixture();
+        let name = b"NrtCustomIs\0";
+        let no_args: [Value128; 0] = [];
+        let instance = crate::class::unrt_class_new_v128(name.as_ptr(), 11, no_args.as_ptr(), 0);
+        assert_eq!(instance.tag(), crate::value::TAG_PTR);
+        assert_eq!(unsafe { crate::obj::obj(instance.as_ptr()).tag }, 9);
+
+        let method = b"__is__\0";
+        assert_eq!(
+            crate::class::unrt_method_call_v128(
+                f.custom, method.as_ptr(), 6, no_args.as_ptr(), 0
+            ),
+            Value128::boolean(true)
+        );
+    }
 }
 
 /// W-2026-11-26-P02B: direct tests of the A-04/A-07 safe guard APIs. Values,
@@ -1350,5 +1467,72 @@ mod p02b_guard_tests {
         for t in threads {
             assert_eq!(t.join().unwrap(), ("(7, 8)".to_string(), 8, 2));
         }
+    }
+}
+
+/// Task 7 strings/object-probes batch: every probe must see the same value
+/// through a `Value128` word as through the untouched legacy `u64` handle.
+#[cfg(test)]
+mod task7_probe_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_probes_roundtrip_words() {
+        for v in [i64::MIN, -1, 0, 7, i64::MAX] {
+            let word = Value128::int(v);
+            assert_eq!(unrt_int_from_obj_v128(word), v);
+            // Boxed handles are freshly allocated outside the small-int cache;
+            // compare the decoded scalar, not the allocation address.
+            assert_eq!(int_of(unrt_obj_int_v128(word)), v);
+        }
+        for v in [-0.0f64, 1.5, f64::NAN] {
+            let word = Value128::float(v);
+            assert_eq!(unrt_float_from_obj_v128(word).to_bits(), v.to_bits());
+            assert_eq!(float_of(unrt_obj_float_v128(word)).to_bits(), v.to_bits());
+        }
+        assert_eq!(unrt_bool_from_obj_v128(Value128::boolean(true)), 1);
+        assert_eq!(unrt_bool_from_obj_v128(Value128::boolean(false)), 0);
+        assert_eq!(unrt_obj_eq_v128(Value128::int(7), Value128::int(7)), 1);
+        assert_eq!(unrt_obj_eq_v128(Value128::int(7), Value128::int(8)), 0);
+
+        let name = b"int\0";
+        assert_eq!(unrt_obj_type_name_v128(Value128::int(7), name.as_ptr(), 3), 1);
+        assert_eq!(unrt_type_is_v128(Value128::int(7), name.as_ptr(), 3), 1);
+        let is_err = unrt_obj_is_err_v128(Value128::err(err("boom")));
+        assert_eq!(is_err, 1);
+    }
+
+    #[test]
+    fn field_probe_returns_none_for_non_instance() {
+        assert_eq!(
+            unrt_obj_field_at_v128(Value128::int(7), 0),
+            Value128::ptr(0)
+        );
+    }
+
+    /// Task 7 error batch: the pending-error cell is task-local, so the test
+    /// clears it at the end just like the runtime's normal error gate.
+    #[test]
+    fn error_v128_bridges_roundtrip() {
+        let word = unrt_make_int_div_zero_v128();
+        assert_eq!(word.tag(), TAG_ERR);
+        assert_eq!(display(word.as_ptr()), "int division by zero");
+        assert_eq!(unrt_write_error_v128(word), Value128::ptr(0));
+
+        let taken = unrt_take_error_v128();
+        assert_eq!(taken.tag(), TAG_ERR);
+        assert_eq!(display(taken.as_ptr()), "int division by zero");
+        // A second take sees the reset cell.
+        assert_eq!(unrt_take_error_v128(), Value128::ptr(0));
+
+        for (word, expected) in [
+            (unrt_make_mod_zero_panic_v128(), "Attempted to divide by zero."),
+            (unrt_make_math_expected_pos_v128(), "expected value greater than 0"),
+            (unrt_make_math_sqrt_neg_v128(), "cannot compute sqrt of a negative number"),
+        ] {
+            assert_eq!(word.tag(), TAG_ERR);
+            assert_eq!(display(word.as_ptr()), expected);
+        }
+        unrt_take_error();
     }
 }

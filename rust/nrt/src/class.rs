@@ -5,7 +5,10 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::obj::{alloc, err, obj, stored_none, stored_ptr_from_obj, StoredValue, NObj};
+use crate::obj::{
+    alloc, err, obj, obj_from_value, stored_none, stored_ptr_from_obj, value_from_obj, StoredValue,
+    NObj,
+};
 use crate::value::Value128;
 
 // `std::env::var_os` on Windows performs an OS call; `unrt_class_new` sits on
@@ -675,6 +678,53 @@ pub extern "sysv64" fn unrt_member_set_v128(
     }
 }
 
+/// Value128 constructor call: the `*const u64` argument array becomes
+/// `*const Value128`, with handles decoded only for the duration of this call
+/// (D-110). The receiver/instance handle returned by the legacy bridge is
+/// re-encoded as a pointer-tagged word.
+#[no_mangle]
+pub extern "sysv64" fn unrt_class_new_v128(
+    name_ptr: *const u8,
+    name_len: usize,
+    args: *const Value128,
+    argc: usize,
+) -> Value128 {
+    let argc = if args.is_null() { 0 } else { argc };
+    let handles: Vec<u64> = if argc == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(args, argc) }
+            .iter()
+            .map(|w| obj_from_value(*w))
+            .collect()
+    };
+    value_from_obj(unrt_class_new(name_ptr, name_len, handles.as_ptr(), argc))
+}
+
+/// Value128 method call: argument words are decoded to the boxed handles the
+/// legacy method ABI expects; the result word is re-encoded from its handle.
+#[no_mangle]
+pub extern "sysv64" fn unrt_method_call_v128(
+    obj_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    args: *const Value128,
+    argc: usize,
+) -> Value128 {
+    let argc = if args.is_null() { 0 } else { argc };
+    let handles: Vec<u64> = if argc == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(args, argc) }
+            .iter()
+            .map(|w| obj_from_value(*w))
+            .collect()
+    };
+    value_from_obj(unrt_method_call(
+        obj_handle, name_ptr, name_len, handles.as_ptr(), argc,
+    ))
+}
+
 pub(crate) fn display_instance(p: u64) -> String {
     let classes = match classes() {
         Some(c) => c,
@@ -789,4 +839,5 @@ mod p02_tests {
             None,
         );
     }
+
 }

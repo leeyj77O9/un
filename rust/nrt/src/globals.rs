@@ -24,7 +24,8 @@
 
 use std::sync::Mutex;
 
-use crate::obj::{obj, NObj};
+use crate::obj::{obj, obj_from_value, value_from_obj, NObj};
+use crate::value::Value128;
 
 static GLOBALS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
@@ -65,6 +66,35 @@ pub extern "C" fn unrt_global_set(index: i64, value: u64) -> u64 {
         *slot = value;
     }
     value
+}
+
+/// Value128 global read; the A-10 table and its documented last-writer
+/// divergence are unchanged — only the value crossing the ABI is widened.
+#[no_mangle]
+pub extern "sysv64" fn unrt_global_get_v128(index: i64) -> Value128 {
+    value_from_obj(unrt_global_get(index))
+}
+
+/// Value128 global write; returns the same word that was stored.
+#[no_mangle]
+pub extern "sysv64" fn unrt_global_set_v128(index: i64, value: Value128) -> Value128 {
+    let handle = obj_from_value(value);
+    value_from_obj(unrt_global_set(index, handle))
+}
+
+#[cfg(test)]
+mod v128_tests {
+    use super::*;
+
+    #[test]
+    fn global_v128_roundtrip_preserves_i64_extremes() {
+        let idx = nrt_register_global(b"task7\0".as_ptr(), 5) as usize;
+        for v in [i64::MIN, -1, 0, 42, i64::MAX] {
+            let word = Value128::int(v);
+            assert_eq!(unrt_global_set_v128(idx as i64, word), word);
+            assert_eq!(unrt_global_get_v128(idx as i64), word);
+        }
+    }
 }
 
 /// Debug helper: verify a handle is a live object (used by generated init code).
