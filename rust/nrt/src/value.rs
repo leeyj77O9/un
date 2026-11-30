@@ -173,4 +173,43 @@ mod tests {
         assert_eq!(C_PTR.as_ptr(), 0x1234);
         assert_eq!(C_ERR.as_ptr(), 0x5678);
     }
+
+    /// Review Focus 1: the full `i64` range must survive the scalar bridge,
+    /// not just `Value128::int` itself. The `.un` side of this contract is
+    /// pinned by `test/unit/parser/const_fold.un:9-16`.
+    #[test]
+    fn int_extremes_round_trip() {
+        for v in [i64::MIN, i64::MAX] {
+            assert_eq!(Value128::int(v).as_i64(), v);
+            assert_eq!(crate::obj::unrt_int(v).as_i64(), v, "unrt_int({v})");
+        }
+    }
+
+    /// Review Focus 2: NaN payloads, `-0.0` and `±Inf` must keep their exact
+    /// bit patterns through the scalar bridge (no nanbox collision).
+    #[test]
+    fn float_bits_round_trip() {
+        for v in [f64::NAN, -0.0, f64::INFINITY, f64::NEG_INFINITY, 1.5] {
+            assert_eq!(Value128::float(v).as_f64().to_bits(), v.to_bits());
+            assert_eq!(
+                crate::obj::unrt_float(v).as_f64().to_bits(),
+                v.to_bits(),
+                "unrt_float({v:?})"
+            );
+        }
+    }
+
+    /// Pre-flight ruling for Task 2: pin the migrated `unrt_obj_int` bridge
+    /// itself, not only the `Value128` type. A `Value128` scalar handed to the
+    /// bridge must still decode to the exact `i64` through the legacy boxed
+    /// handle; the old `unrt_obj_int(i64) -> u64` alias must stay unchanged.
+    #[test]
+    fn obj_int_bridge_round_trip() {
+        for v in [i64::MIN, -1, 0, 1, 16_384, i64::MAX] {
+            let word = crate::obj::unrt_int(v);
+            let handle = crate::obj::unrt_obj_int_v128(word);
+            assert_eq!(crate::obj::unrt_int_from_obj(handle), v, "bridge({v})");
+            assert_eq!(crate::obj::unrt_int_from_obj(crate::obj::unrt_obj_int(v)), v);
+        }
+    }
 }

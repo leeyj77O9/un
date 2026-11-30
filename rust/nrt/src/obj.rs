@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::value::Value128;
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct NObj {
@@ -472,6 +474,50 @@ pub extern "C" fn unrt_init() {}
 pub extern "C" fn unrt_flush_stdout() {
     let _ = std::io::stdout().flush();
 }
+// ---- Value128 scalar bridges (Task 2) ------------------------------------
+//
+// Additive migration: these are the new two-lane scalar factories that carry
+// the canonical ABI names used after the old `u64` surface is removed in Task
+// 8. The `unrt_obj_*` functions below remain `#[no_mangle] extern "C"` with
+// their original signatures: one C symbol cannot carry two signatures, so
+// both cannot own the same name during the transition. The Value128-accepting
+// forms of the two scalar box converters therefore use distinct `_v128`
+// names until cutover. Callers on the generated-code side switch in Task 4.
+
+/// Full-range Int value word — no heap box and no overflow fallback.
+#[no_mangle]
+pub extern "sysv64" fn unrt_int(v: i64) -> Value128 {
+    Value128::int(v)
+}
+/// Float value word carrying the exact `f64` bit pattern (NaN / `-0.0` / ±Inf).
+#[no_mangle]
+pub extern "sysv64" fn unrt_float(v: f64) -> Value128 {
+    Value128::float(v)
+}
+/// Bool value word (`hi` is `0` or `1`, matching the old `unrt_obj_bool`).
+#[no_mangle]
+pub extern "sysv64" fn unrt_bool(v: i64) -> Value128 {
+    Value128::boolean(v != 0)
+}
+/// None value word; carries no payload.
+#[no_mangle]
+pub extern "sysv64" fn unrt_none() -> Value128 {
+    Value128::none()
+}
+/// Value128-accepting form of `unrt_obj_int`: converts the new word back into
+/// a legacy boxed handle for consumers not yet migrated. Errors stay heap
+/// objects; only the tag numbers move, so this only reads the Int payload.
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_int_v128(v: Value128) -> u64 {
+    unrt_obj_int(v.as_i64())
+}
+/// Value128-accepting form of `unrt_obj_float`; bit-exact, like its legacy
+/// counterpart.
+#[no_mangle]
+pub extern "sysv64" fn unrt_obj_float_v128(v: Value128) -> u64 {
+    unrt_obj_float(v.as_f64())
+}
+
 #[no_mangle]
 pub extern "C" fn unrt_obj_none() -> u64 {
     unsafe { alloc(NObj { tag: 4, a: 0, b: 0 }) }

@@ -12,7 +12,8 @@ use crate::parallel;
 use crate::scheduler::{FutureId, Task};
 
 use crate::obj::{
-    display, err, obj, unrt_obj_bool, unrt_obj_float, unrt_obj_int, unrt_obj_none, NObj,
+    display, err, obj, unrt_bool, unrt_float, unrt_int, unrt_obj_bool,
+    unrt_obj_float_v128, unrt_obj_int_v128, unrt_obj_none, NObj,
 };
 
 /// Format shared by `sys.version()` and `os.version()`. The VM builds these
@@ -49,14 +50,18 @@ fn as_number(p: u64) -> Option<f64> {
 fn as_str(p: u64) -> Option<String> {
     unsafe { if obj(p).tag == 6 { Some(crate::strings::str_of(p).clone()) } else { None } }
 }
+// Task 2: the scalar constructors now build a `Value128` word first and only
+// then hand it to the legacy box bridge. Signatures stay `u64` so the ~100
+// call sites in this module remain valid; Task 4 switches the generated-code
+// path to consume the word directly and Task 8 drops these aliases.
 fn int(v: i64) -> u64 {
-    unrt_obj_int(v)
+    unrt_obj_int_v128(unrt_int(v))
 }
 fn float(v: f64) -> u64 {
-    unrt_obj_float(v)
+    unrt_obj_float_v128(unrt_float(v))
 }
 fn boolean(v: bool) -> u64 {
-    unrt_obj_bool(v as i64)
+    unrt_obj_bool(unrt_bool(v as i64).as_i64())
 }
 fn string(v: &str) -> u64 {
     crate::strings::str_new(v.to_string())
