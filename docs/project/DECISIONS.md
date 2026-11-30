@@ -1733,3 +1733,40 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   bytecode JIT에 미치지 않는지 `differential 102/0` + strict 5/5로 검증.
 - **상태**: 제거 완료 (Phase 1~3 전부 통과, 2026-11-30). `un native` CLI, TIR JIT 캐시, natcode Vm-mode emission 제거. 테스트 484 유지(캐시 테스트를 bytecode JIT 검증으로 전환), 9게이트 green, strict 5/5, exe-diff 78/0, compile-check 42/0, edge-fuzz 7/0(embed 레인 대체), BENCHMARK.md Native 열 제거.
 - **관계**: D-099~D-104 본문은 수정하지 않고 append-only로 기록.
+
+## D-106 | 128-bit 값 ABI: Rust `extern "sysv64"` ↔ Cranelift `CallConv::SystemV` | Accepted
+
+- **배경**: 128-bit tagged value rollout의 Task 0 ABI spike에서
+  `stable-x86_64-pc-windows-gnu` 환경의 128-bit 왕복 경로를 검증했다.
+  설계 문서는 Windows GNU를 "two-register ABI"로 가정했고 정확한 signature/call conv는
+  builder 결정으로 위임했다.
+
+- **결정 (exact signature)**:
+  - Rust 측: 값을 운반하는 함수는 `#[no_mangle] pub extern "sysv64" fn(v: u128) -> u128`
+    형태로 선언한다. lo lane은 RDI, hi lane은 RSI로 들어오고 RAX/RDX로 나간다.
+    `Value128 { lo: u64, hi: u64 }`도 같은 두 레지스터로 매핑한다.
+  - Cranelift 측: `Signature { call_conv: ir::CallConv::SystemV,
+    params: [AbiParam(I64), AbiParam(I64)], returns: [AbiParam(I64), AbiParam(I64)] }`.
+    호출 심볼은 `Linkage::Import`로 선언하고 `JITBuilder::symbol(name, ptr)`로 주입한다.
+  - 심볼 이름은 unmangled다(스파이크에서는 `spike_echo` → `spike_echo`).
+
+- **왜 `extern "C"`가 아닌가 (측정 근거)**: `--emit=asm -C opt-level=3` 결과
+  `extern "C" fn(u128) -> u128`는 `movaps (%rcx), %xmm0; retq`로 컴파일된다 —
+  입력은 RCX가 가리키는 16-byte 슬롯(포인터), 출력은 XMM0이다. 두 정수 레지스터가 아니다.
+  같은 함수를 `extern "sysv64"`로 선언하면 `movq %rsi, %rdx; movq %rdi, %rax; retq`가 되어
+  두 레지스터 ABI가 된다. `extern "C"` + `CallConv::WindowsFastcall` 조합의 spike는
+  echo 왕복이 우연히 통과했지만(XMM0이 JIT shim을 그대로 통과), lane-identity 검사가
+  `0x0000...` 대신 `0xffff...`를 반환해 실패했다 → 두 I64 lane이 실제 값을 운반하지 않았다.
+
+- **검증 (Task 0, 스파이크는 삭제됨)**: `rust/nrt/src/value_spike.rs`의
+  `spike_echo_roundtrip`과 `spike_clif_roundtrip`이
+  `[0, 1, i64::MIN as u128, u64::MAX as u128, f64::NAN.to_bits() as u128]`에 대해
+  echo/identity 모두 bit-exact 통과. RED: identity lane = `0xffff...`;
+  GREEN: 다섯 입력 전부 동일. 임시 파일·hook·dev-dependency는 커밋 전 제거.
+
+- **영향 / 후속 주의**: 값을 운반하는 plain-build 심볼과 이를 호출하는 Cranelift 코드는
+  양쪽 모두 이 조합을 써야 한다. `un build --embed`가 VM 구현을 링크하는 경로도 같은
+  call conv로 맞춰야 하며, 스칼라 u64만 운반하는 심볼도 Cranelift 측 call conv가
+  SystemV로 바뀌면 함께 전환 대상이다. JIT hidden result pointer는 16-byte word로
+  widened되고 tag 2 bail 의미는 유지한다. `.unbc`/`Op`는 runtime 값을 인코딩하지
+  않으므로 변경이 없다.
