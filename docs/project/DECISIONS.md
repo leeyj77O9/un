@@ -1695,3 +1695,41 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   (b) V8 모노모픽 JIT와의 실행 모델 차이. 해소하려면 unboxed typed array
   표현이나 lock-free 읽기 경로 등 **언어 런타임 재설계**가 필요하며,
   본 최적화 예산/ABI 승인 범위를 넘는다.
+
+## D-105 | `un native` 완전 제거 검토 | Accepted (검토 단계)
+
+- **배경**: 벤치에서 Native가 JIT보다 느린 원인이 VM 위 실행 + TIR 호출 오버헤드임을 확인
+  (main.rs:379-387, jit_fast.rs:29-72). 사용자가 완전 제거 검토를 선택했다.
+
+- **대체 경로 확인 (제거 전제 충족)**:
+  - `scripts/exe-diff.ps1:100-118`가 `un run` vs `un build --embed`/plain exe를
+    stdout/stderr/exit **byte 비교**하며 현재 78/0. `un native`의 byte-identical
+    검증 역할은 이미 exe가 커버한다.
+  - `un check`(main.rs:424)가 typeck를 전담. `un build`/`un obj`가 TIR→natcode를 전담.
+  - TIR 자체(tir.rs/typeck)는 `un build`/`un obj`가 쓰므로 유지 대상.
+
+- **제거 대상 (호출자 근거)**:
+  1. `main.rs`의 `native()` 함수 + CLI/help 등록 (main.rs:66, 334-422).
+  2. `natcode::native_compile` (natcode.rs:208+) — 호출자는 main.rs:379 1곳뿐.
+  3. `jit_cache` TIR 맵: `TIR_FNS`, `has_tir_entries`, `register_tir_entry`,
+     `get_tir_entry`, clear/조회 경로 (jit_cache.rs:128,138,236,254,261,287,315,323).
+  4. `jit_fast::try_call_tir_entry` + `try_call_jit`의 TIR 우선 조회
+     (jit_fast.rs:29-72, 85, 96-99). bytecode JIT 경로는 유지.
+  5. 관련 테스트: vm/tests.rs:511-529, runtime/world/modules.rs:145-272.
+  6. 소비처: compile-check.ps1, compile-bench.ps1, bench.ps1(Native 레인),
+     .github/workflows/build.yml, README/ko, AGENTS.md, CLI/ko, COMPILED_LANGUAGE,
+     BENCHMARK_GUIDE, TEST_GUIDE, SESSION_ARCHITECTURE, ARCHITECTURE, BYTECODE,
+     TECHNICAL_DEBT, RFC_2026-11-27_TRAIT.md:161.
+
+- **마이그레이션 (expand → migrate → contract)**:
+  - Phase 1 (Expand): compile-check의 대체 기준을 `un run` vs `un build`로 확립하고
+    게이트 동치 확인(기존 exe-diff 78/0과 병행).
+  - Phase 2 (Migrate): 스크립트/CI/문서를 `un check` + `un build` 기준으로 전환,
+    `un native`에 deprecation notice.
+  - Phase 3 (Contract): CLI 커맨드 + TIR JIT 캐시 인프라 + natcode Vm-mode emission
+    경로를 한 번에 제거. bytecode JIT/differential/canary 무변경 확인.
+
+- **리스크**: 공개 CLI 제거(Hyrum)로 사용자 마이그레이션 필요. TIR 캐시 제거가
+  bytecode JIT에 미치지 않는지 `differential 102/0` + strict 5/5로 검증.
+- **상태**: 검토 완료. 실제 제거는 사용자 실행 승인 후 착수.
+- **관계**: D-099~D-104 본문은 수정하지 않고 append-only로 기록.
