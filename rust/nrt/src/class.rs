@@ -2,10 +2,11 @@
 //! driver (`nrt_register_*`), so no bytecode or VM class registry is needed.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::obj::{alloc, err, obj, NObj};
+use crate::obj::{alloc, err, obj, stored_none, stored_ptr_from_obj, StoredValue, NObj};
+use crate::value::Value128;
 
 // `std::env::var_os` on Windows performs an OS call; `unrt_class_new` sits on
 // the hot path of class benchmarks and must not pay for it per instance.
@@ -281,50 +282,112 @@ pub(crate) fn box_return(raw: u64, kind: u8) -> u64 {
 // registered parameter kinds. The former all-`u64` shim is intentionally gone:
 // it silently passed Float values in general-purpose registers.
 
-// Instance fields never need deallocation (plain executables are short-lived),
-// so they are packed into a bump arena instead of one heap allocation per
-// object. P02: the arena is a `Mutex<Vec<u64>>` with an `AtomicUsize` bump
-// cursor, and `NObj.b` stores the *offset* of the block's count word (an opaque
-// i64 handle at the C ABI), not a raw pointer. Indices stay stable when the
-// `Vec` grows, removing the old reallocation-dangling hazard, and no
-// `&'static mut` slice ever escapes the lock.
-static FIELD_ARENA: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-static FIELD_BUMP: AtomicUsize = AtomicUsize::new(0);
+// D-107: instance fields are packed into a bump arena of atomic cells. The
+// arena `Vec` is append-only (only a new instance grows it) and `NObj.b` stores
+// the block's offset, so indices stay stable across growth. Each field holds a
+// pointer to an immutable `StoredValue`, published with Release and read with
+// Acquire — no per-access lock, no torn 128-bit word. Published words are never
+// freed (existing leaked-object model), so an Acquire pointer cannot dangle.
+struct FieldCell {
+    value: AtomicPtr<StoredValue>,
+}
 
-/// Reserve `[count, field0, ...]` and return the block's arena offset.
-fn alloc_field_block(n: usize) -> usize {
-    let off = FIELD_BUMP.fetch_add(n + 1, Ordering::Relaxed);
-    let needed = off + n + 1;
-    let mut arena = FIELD_ARENA.lock().unwrap();
-    if needed > arena.len() {
-        arena.resize(needed, 0);
-    }
-    arena[off] = n as u64;
-    off
+/// One leaked, immutable-length block per instance. `NObj.b` carries a pointer
+/// to the block's `Vec` header; the buffer is never reallocated after creation,
+/// so every field address is stable and readers need no registry lock at all.
+type FieldBlock = Vec<Arc<FieldCell>>;
+
+fn new_field_block(n: usize) -> &'static FieldBlock {
+    let none = stored_none() as *const StoredValue as *mut StoredValue;
+    let cells: FieldBlock = (0..n)
+        .map(|_| Arc::new(FieldCell { value: AtomicPtr::new(none) }))
+        .collect();
+    Box::leak(Box::new(cells))
+}
+
+fn field_cells(p: u64) -> &'static FieldBlock {
+    let ptr = unsafe { obj(p).b as *const FieldBlock };
+    // SAFETY: `alloc(NObj { b: block_ptr })` is the only producer; the boxed
+    // header and its buffer are leaked and never mutated structurally.
+    unsafe { &*ptr }
+}
+
+fn field_ptr(cell: &FieldCell) -> &'static StoredValue {
+    let p = cell.value.load(Ordering::Acquire);
+    debug_assert!(!p.is_null(), "field read before publication");
+    // SAFETY: published with Release; never freed.
+    unsafe { &*p }
 }
 
 /// Fill a freshly reserved block. Used before the instance handle exists.
-fn fill_field_block(off: usize, n: usize, value: u64) {
-    let mut arena = FIELD_ARENA.lock().unwrap();
-    arena[off + 1..off + 1 + n].fill(value);
+fn fill_field_block(block: &'static FieldBlock, value: u64) {
+    let stored = stored_ptr_from_obj(value) as *const StoredValue as *mut StoredValue;
+    for cell in block {
+        cell.value.store(stored, Ordering::Release);
+    }
 }
 
-/// Snapshot an instance's field words. Read-only callers use this so the lock
-/// is released before any nested `display` / `eq_obj` call can re-enter.
+/// Snapshot an instance's legacy field handles. No lock is held, so nested
+/// `display` / `eq_obj` calls can re-enter freely.
 pub(crate) fn instance_fields(p: u64) -> Vec<u64> {
-    let off = unsafe { obj(p).b as usize };
-    let arena = FIELD_ARENA.lock().unwrap();
-    let len = arena[off] as usize;
-    arena[off + 1..off + 1 + len].to_vec()
+    field_cells(p).iter().map(|c| field_ptr(c).handle).collect()
 }
 
-/// Mutate an instance's field words under the arena lock. The closure cannot
-/// escape, so no `&'static mut` is exposed to callers.
-pub(crate) fn with_instance_fields<R>(p: u64, f: impl FnOnce(&mut [u64]) -> R) -> R {
-    let off = unsafe { obj(p).b as usize };
-    let mut arena = FIELD_ARENA.lock().unwrap();
-    let len = arena[off] as usize;
-    f(&mut arena[off + 1..off + 1 + len])
+/// Read one field's canonical 128-bit word from a single published cell.
+fn field_word(p: u64, index: usize) -> Value128 {
+    let cells = field_cells(p);
+    field_ptr(&cells[index]).word
+}
+
+/// Publish one field word with a Release CAS. A failed CAS retries from the
+/// latest published value; a concurrent writer never blocks this one.
+fn field_set_word(p: u64, index: usize, word: Value128) {
+    let cells = field_cells(p);
+    let cell = &cells[index];
+    let stored = crate::obj::stored_ptr_from_value(word) as *const StoredValue as *mut StoredValue;
+    loop {
+        let old = cell.value.load(Ordering::Acquire);
+        match cell.value.compare_exchange_weak(
+            old,
+            stored,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(_) => continue,
+        }
+    }
+}
+
+/// Mutate an instance's legacy field handles via CAS publication. The closure
+/// runs on a private snapshot and must be repeatable; a failed CAS re-runs it
+/// against the newest published values (D-107).
+pub(crate) fn with_instance_fields<R>(p: u64, f: impl Fn(&mut [u64]) -> R) -> R {
+    let cells = field_cells(p);
+    loop {
+        let handles: Vec<u64> = cells.iter().map(|c| field_ptr(c).handle).collect();
+        let mut next = handles.clone();
+        let out = f(&mut next);
+        let mut committed = true;
+        for (cell, (before, after)) in cells.iter().zip(handles.iter().zip(next.iter())) {
+            if before == after {
+                continue;
+            }
+            let old = cell.value.load(Ordering::Acquire);
+            let new = stored_ptr_from_obj(*after) as *const StoredValue as *mut StoredValue;
+            if cell
+                .value
+                .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                committed = false;
+                break;
+            }
+        }
+        if committed {
+            return out;
+        }
+    }
 }
 
 #[no_mangle]
@@ -350,15 +413,16 @@ pub extern "C" fn unrt_class_new(
     let Some(id) = id else {
         return err(&format!("class '{}' not registered", String::from_utf8_lossy(name)));
     };
-    // `none` is immutable; share one boxed object instead of allocating one
-    // per field per instance.
-    static NONE_OBJ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let none = *NONE_OBJ.get_or_init(|| crate::obj::unrt_obj_none());
+    // `none` is immutable; `new_field_block` pre-fills every field with the
+    // one shared canonical None word (D-107).
     let nfields = registry[id].fields.len();
-    let fields_off = alloc_field_block(nfields);
-    fill_field_block(fields_off, nfields, none);
-    // The arena owns the field words; `b` is the offset of the count header.
-    let instance = unsafe { alloc(NObj { tag: 9, a: id as i64, b: fields_off as i64 }) };
+    let fields = new_field_block(nfields);
+    let none = stored_none().handle;
+    fill_field_block(fields, none);
+    // The leaked block owns the atomic field cells; `b` is its header address.
+    let instance = unsafe {
+        alloc(NObj { tag: 9, a: id as i64, b: fields as *const FieldBlock as i64 })
+    };
 
     // Copy the descriptor out before calling: `__init__` writes fields via
     // `unrt_member_set`, which locks the same registry (Mutex is not reentrant).
@@ -543,6 +607,74 @@ pub extern "C" fn unrt_member_set(
     obj_handle
 }
 
+/// Resolve a field name for the Value128 bridges. Uses the same registry and
+/// name cache as `unrt_member_get`/`set`, so error strings and lookup order are
+/// identical; only the value word differs.
+fn member_field_index(
+    obj_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+) -> Result<usize, u64> {
+    let name = bytes_of(name_ptr, name_len);
+    if unsafe { obj(obj_handle).tag } != 9 {
+        return Err(err("unrt: member access on a non-instance"));
+    }
+    let id = unsafe { obj(obj_handle).a as usize };
+    let Some(registry) = classes() else {
+        return Err(err("class registry is not frozen"));
+    };
+    let idx = match fast_field_index(name) {
+        Some(i) if registry.get(id).map_or(false, |c| i < c.fields.len()) => Some(i),
+        Some(_) => None,
+        None => cached_index(
+            &FIELD_IDX_CACHE,
+            name,
+            name_ptr,
+            id,
+            |i| registry.get(id).map_or(false, |c| i < c.fields.len()),
+            || registry.get(id).and_then(|c| c.fields.iter().position(|f| f.as_bytes() == name)),
+        ),
+    };
+    idx.ok_or_else(|| {
+        err(&format!(
+            "class '{}' has no field '{}'",
+            registry.get(id).map(|c| c.name.as_str()).unwrap_or("?"),
+            String::from_utf8_lossy(name)
+        ))
+    })
+}
+
+/// Value128 class-field read: one Acquire load of the published field word.
+#[no_mangle]
+pub extern "sysv64" fn unrt_member_get_v128(
+    obj_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+) -> Value128 {
+    match member_field_index(obj_handle, name_ptr, name_len) {
+        Ok(i) => field_word(obj_handle, i),
+        Err(e) => Value128::err(e),
+    }
+}
+
+/// Value128 class-field write: CAS-published, so a stalled writer never blocks
+/// a reader or another writer (D-107).
+#[no_mangle]
+pub extern "sysv64" fn unrt_member_set_v128(
+    obj_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    value: Value128,
+) -> Value128 {
+    match member_field_index(obj_handle, name_ptr, name_len) {
+        Ok(i) => {
+            field_set_word(obj_handle, i, value);
+            Value128::ptr(obj_handle)
+        }
+        Err(e) => Value128::err(e),
+    }
+}
+
 pub(crate) fn display_instance(p: u64) -> String {
     let classes = match classes() {
         Some(c) => c,
@@ -586,21 +718,21 @@ pub(crate) fn display_instance(p: u64) -> String {
 mod p02_tests {
     use super::*;
 
-    /// Build a tag-9 handle directly over an arena offset. This keeps these
-    /// tests independent of the process-global class registry (which other
-    /// tests freeze), while exercising exactly the same field-block path as
+    /// Build a tag-9 handle directly over a leaked field block. This keeps
+    /// these tests independent of the process-global class registry (which
+    /// other tests freeze), while exercising exactly the same field path as
     /// `unrt_class_new` / `unrt_member_get` / `unrt_member_set`.
-    fn instance_at(off: usize) -> u64 {
-        unsafe { alloc(NObj { tag: 9, a: 0, b: off as i64 }) }
+    fn instance_at(block: &'static FieldBlock) -> u64 {
+        unsafe { alloc(NObj { tag: 9, a: 0, b: block as *const FieldBlock as i64 }) }
     }
 
     #[test]
     fn field_block_roundtrip_via_offset_handle() {
         let n = 3;
-        let off = alloc_field_block(n);
+        let block = new_field_block(n);
         let sentinel = crate::obj::unrt_obj_int(42);
-        fill_field_block(off, n, sentinel);
-        let p = instance_at(off);
+        fill_field_block(block, sentinel);
+        let p = instance_at(block);
         assert_eq!(instance_fields(p), vec![sentinel; n]);
 
         let other = crate::obj::unrt_obj_int(7);
@@ -610,15 +742,14 @@ mod p02_tests {
 
     #[test]
     fn field_handles_survive_arena_growth() {
-        // Grow the backing Vec well past its initial size. The old
-        // pointer-in-`b` representation dangled after a realloc; offset
-        // handles stay valid and must return the identical field words.
+        // Many independent blocks stand in for the old shared arena growth:
+        // every leaked block header stays valid and returns its own words.
         let mut handles = Vec::new();
         for i in 0..3000i64 {
-            let off = alloc_field_block(2);
+            let block = new_field_block(2);
             let v = crate::obj::unrt_obj_int(i);
-            fill_field_block(off, 2, v);
-            handles.push(instance_at(off));
+            fill_field_block(block, v);
+            handles.push(instance_at(block));
         }
         for (i, p) in handles.iter().enumerate() {
             let expected = crate::obj::unrt_obj_int(i as i64);

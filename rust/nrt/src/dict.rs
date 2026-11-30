@@ -2,10 +2,12 @@
 //! value-based hash index. Keys remain opaque object handles at the C ABI;
 //! the index only speeds up lookup, while `eq_obj` stays authoritative.
 
-use crate::obj::{alloc, eq_obj, err, obj, NObj};
+use crate::obj::{alloc, eq_obj, err, obj, obj_from_value, value_from_obj, NObj};
+use crate::value::Value128;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Arc;
 
 /// Deterministic, allocation-free hasher for the internal integer-keyed
 /// indexes. `RandomState`'s SipHash setup dominates short dict lookups; the
@@ -107,27 +109,126 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-// P01 A-06 (S2): the payload used to be aliased as `&'static mut` through a raw
-// pointer in `NObj.b`. It now lives in a handle-indexed table of
-// `Mutex<DictData>` cells; `with_data` hands out a lock-scoped `&mut` and no
-// `'static` alias escapes. `NObj.b` carries an opaque table index instead of a
-// pointer — every C ABI handle is still a `u64` and all values stay identical.
-static DICT_DATA: Mutex<Vec<Arc<Mutex<DictData>>>> = Mutex::new(Vec::new());
+// D-107: the per-cell `Mutex<DictData>` is gone. A dict's key/value pairs and
+// their indexes form one immutable published snapshot; writes clone, mutate a
+// private copy, and publish with a single Release CAS. Readers borrow the
+// snapshot directly (one Acquire load), so they never block and cannot see a
+// half-updated pair/index. `NObj.b` remains an opaque registry index so the C
+// ABI handle is unchanged.
+struct DictCell {
+    current: AtomicPtr<DictData>,
+}
+// Lock-free append-only registry, published as immutable snapshots like lists.
+struct DictRegistry {
+    cells: Vec<Arc<DictCell>>,
+}
+static DICT_REGISTRY: AtomicPtr<DictRegistry> = AtomicPtr::new(std::ptr::null_mut());
 
-fn with_data<R>(p: u64, f: impl FnOnce(&mut DictData) -> R) -> R {
+fn dict_registry() -> &'static DictRegistry {
+    loop {
+        let p = DICT_REGISTRY.load(Ordering::Acquire);
+        if !p.is_null() {
+            return unsafe { &*p };
+        }
+        let empty = Box::into_raw(Box::new(DictRegistry { cells: Vec::new() }));
+        if DICT_REGISTRY
+            .compare_exchange_weak(
+                std::ptr::null_mut(),
+                empty,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            return unsafe { &*empty };
+        }
+        unsafe { drop(Box::from_raw(empty)) };
+    }
+}
+
+fn dict_cell(p: u64) -> &'static DictCell {
     let idx = unsafe { obj(p).b as usize };
-    let cell = DICT_DATA.lock().unwrap()[idx].clone();
-    let mut guard = cell.lock().unwrap();
-    f(&mut guard)
+    let mut spins = 0usize;
+    let cell = loop {
+        if let Some(cell) = dict_registry().cells.get(idx) {
+            break cell.clone();
+        }
+        // Same bounded retry as list_cell: an invalid handle must not hang.
+        if spins >= 64 {
+            panic!("dict handle index out of bounds: {idx}");
+        }
+        spins += 1;
+        std::hint::spin_loop();
+    };
+    let ptr = Arc::as_ptr(&cell);
+    // SAFETY: the leaked registry holds the `Arc` for the process lifetime.
+    unsafe { &*ptr }
+}
+
+fn data(p: u64) -> &'static DictData {
+    let ptr = dict_cell(p).current.load(Ordering::Acquire);
+    debug_assert!(!ptr.is_null(), "dict cell without a published snapshot");
+    // SAFETY: snapshots are boxed, published once with Release, never freed.
+    unsafe { &*ptr }
+}
+
+fn publish(cell: &'static DictCell, old: &'static DictData, next: DictData) -> bool {
+    let new = Box::into_raw(Box::new(next));
+    let expected = old as *const DictData as *mut DictData;
+    match cell.current.compare_exchange(expected, new, Ordering::Release, Ordering::Relaxed) {
+        Ok(_) => true,
+        Err(_) => {
+            // SAFETY: this box was never published, so nobody can read it.
+            unsafe { drop(Box::from_raw(new)) };
+            false
+        }
+    }
+}
+
+fn clone_data(d: &DictData) -> DictData {
+    DictData {
+        pairs: d.pairs.clone(),
+        index: d.index.clone(),
+        class_counts: d.class_counts,
+        int_map: d.int_map.clone(),
+        int_only: d.int_only,
+    }
+}
+
+/// D-107 writer loop: every failed CAS restarts from the newest snapshot.
+fn update<R>(p: u64, f: impl Fn(&DictData) -> (DictData, R)) -> R {
+    let cell = dict_cell(p);
+    loop {
+        let old = data_of(cell);
+        let (next, out) = f(old);
+        if publish(cell, old, next) {
+            return out;
+        }
+    }
+}
+
+fn data_of(cell: &'static DictCell) -> &'static DictData {
+    let ptr = cell.current.load(Ordering::Acquire);
+    // SAFETY: same invariant as `data`.
+    unsafe { &*ptr }
+}
+
+fn with_data<R>(p: u64, f: impl Fn(&mut DictData) -> R) -> R {
+    update(p, |d| {
+        let mut next = clone_data(d);
+        let out = f(&mut next);
+        (next, out)
+    })
 }
 pub(crate) fn len(p: u64) -> i64 {
-    with_data(p, |d| d.pairs.len() as i64)
+    data(p).pairs.len() as i64
 }
 pub(crate) fn display_dict(p: u64) -> String {
-    // Snapshot under the lock, then release before `display` can re-enter a
+    // The snapshot is immutable; release it before `display` can re-enter a
     // nested dict handle.
-    let pairs = with_data(p, |d| d.pairs.clone());
-    let parts: Vec<String> = pairs
+    let d = data(p);
+    let parts: Vec<String> = d
+        .pairs
         .iter()
         .map(|(k, v)| format!("{}:{}", crate::obj::display(*k), crate::obj::display(*v)))
         .collect();
@@ -147,47 +248,61 @@ fn dict_new(pairs_vec: Vec<(u64, u64)>) -> u64 {
             int_only = false;
         }
     }
-    let idx = {
-        let mut table = DICT_DATA.lock().unwrap();
-        let idx = table.len();
-        table.push(Arc::new(Mutex::new(DictData {
+    let cell = Arc::new(DictCell {
+        current: AtomicPtr::new(Box::into_raw(Box::new(DictData {
             pairs: pairs_vec,
             index,
             class_counts,
             int_map,
             int_only,
-        })));
-        idx
+        }))),
+    });
+    let idx = loop {
+        let old = dict_registry();
+        let idx = old.cells.len();
+        let mut cells = old.cells.clone();
+        cells.push(cell.clone());
+        let new = Box::into_raw(Box::new(DictRegistry { cells }));
+        if DICT_REGISTRY
+            .compare_exchange(
+                old as *const DictRegistry as *mut DictRegistry,
+                new,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            break idx;
+        }
+        unsafe { drop(Box::from_raw(new)) };
     };
     unsafe { alloc(NObj { tag: 7, a: 0, b: idx as i64 }) }
 }
 
-/// Find the first entry matching `key`; returns (pair index, hash).
-/// The cell lock is released before returning; callers re-acquire it only for
-/// the value read, keeping the previous single-threaded read/write order.
-fn find(p: u64, key: u64) -> Option<(usize, u64)> {
+/// Find the first entry matching `key` inside one published snapshot; returns
+/// (pair index, hash). Callers read the value from that *same* snapshot, so a
+/// concurrent insert cannot invalidate the index between the two steps.
+fn find_in(d: &DictData, key: u64) -> Option<(usize, u64)> {
     let h = hash_obj(key);
-    with_data(p, |d| {
-        if let Some(candidates) = d.index.get(&h) {
-            for &i in candidates {
-                if eq_obj(d.pairs[i].0, key) {
-                    return Some((i, h));
-                }
+    if let Some(candidates) = d.index.get(&h) {
+        for &i in candidates {
+            if i < d.pairs.len() && eq_obj(d.pairs[i].0, key) {
+                return Some((i, h));
             }
         }
-        // `cmp_obj` treats cross-type keys as equal in several cases. Only pay
-        // for the linear fallback when the dict actually contains another key
-        // class; homogeneous dicts (the common case) stay O(1).
-        let cls = key_class(key);
-        if (0..3).any(|c| c != cls && d.class_counts[c] > 0) {
-            for (i, (k, _)) in d.pairs.iter().enumerate() {
-                if eq_obj(*k, key) {
-                    return Some((i, h));
-                }
+    }
+    // `cmp_obj` treats cross-type keys as equal in several cases. Only pay
+    // for the linear fallback when the dict actually contains another key
+    // class; homogeneous dicts (the common case) stay O(1).
+    let cls = key_class(key);
+    if (0..3).any(|c| c != cls && d.class_counts[c] > 0) {
+        for (i, (k, _)) in d.pairs.iter().enumerate() {
+            if eq_obj(*k, key) {
+                return Some((i, h));
             }
         }
-        None
-    })
+    }
+    None
 }
 
 #[no_mangle]
@@ -206,28 +321,51 @@ pub extern "C" fn unrt_dict_from_pairs(ptr: *const u64, len: i64) -> u64 {
     dict_new(out)
 }
 
-#[no_mangle]
-pub extern "C" fn unrt_dict_get(dict: u64, key: u64) -> u64 {
+/// Single-snapshot lookup shared by the `u64` and `Value128` bridges. Error
+/// handles and messages are unchanged from the original implementation.
+fn dict_get_impl(dict: u64, key: u64) -> Result<u64, u64> {
     unsafe {
         if obj(dict).tag != 7 {
-            return err("unrt: dict argument is not a dict");
+            return Err(err("unrt: dict argument is not a dict"));
         }
         if key == 0 {
-            return err("unrt: dict key is not an object");
+            return Err(err("unrt: dict key is not an object"));
         }
-        if with_data(dict, |d| d.int_only) && obj(key).tag == 0 {
-            return match with_data(dict, |d| d.int_map.get(&obj(key).a).copied()) {
-                Some((v, _)) => crate::obj::unrt_obj_int(v),
-                None => err(&format!("key '{}' not found in dictionary", crate::obj::display(key))),
+        let d = data(dict);
+        if d.int_only && obj(key).tag == 0 {
+            return match d.int_map.get(&obj(key).a).copied() {
+                Some((v, _)) => Ok(crate::obj::unrt_obj_int(v)),
+                None => Err(err(&format!(
+                    "key '{}' not found in dictionary",
+                    crate::obj::display(key)
+                ))),
             };
         }
-        match find(dict, key) {
-            Some((i, _)) => with_data(dict, |d| d.pairs[i].1),
-            None => err(&format!(
+        match find_in(d, key) {
+            Some((i, _)) => Ok(d.pairs[i].1),
+            None => Err(err(&format!(
                 "key '{}' not found in dictionary",
                 crate::obj::display(key)
-            )),
+            ))),
         }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn unrt_dict_get(dict: u64, key: u64) -> u64 {
+    match dict_get_impl(dict, key) {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// Value128 dict read: key and result are two-lane words (`extern "sysv64"`).
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_get_v128(dict: u64, key: Value128) -> Value128 {
+    let key_handle = obj_from_value(key);
+    match dict_get_impl(dict, key_handle) {
+        Ok(v) => value_from_obj(v),
+        Err(e) => Value128::err(e),
     }
 }
 
@@ -248,11 +386,13 @@ pub extern "C" fn unrt_dict_get_int(dict: u64, key: i64, err_out: *mut u64) -> i
         }
         // Same handle the boxed path receives from `wrap_as_obj(Int)`, so
         // `display()` produces a byte-identical message for missing keys.
+        // One snapshot serves both the index probe and the value read.
         let key_h = crate::obj::unrt_obj_int(key);
-        let found = if with_data(dict, |d| d.int_only) {
-            with_data(dict, |d| d.int_map.get(&key).copied().map(|(v, _)| v))
+        let d = data(dict);
+        let found = if d.int_only {
+            d.int_map.get(&key).copied().map(|(v, _)| v)
         } else {
-            find(dict, key_h).map(|(i, _)| with_data(dict, |d| crate::obj::int_of(d.pairs[i].1)))
+            find_in(d, key_h).map(|(i, _)| crate::obj::int_of(d.pairs[i].1))
         };
         match found {
             Some(v) => {
@@ -280,7 +420,9 @@ pub extern "C" fn unrt_dict_get_int(dict: u64, key: i64, err_out: *mut u64) -> i
 /// produces an error object (the generated call site relies on this contract).
 #[no_mangle]
 pub extern "C" fn unrt_dict_set_int(dict: u64, key: i64, value: i64) -> u64 {
-    if with_data(dict, |d| d.int_only) {
+    if data(dict).int_only {
+        // One published snapshot: the `int_only` probe and the mutation must
+        // not come from different writes (D-107).
         with_data(dict, |d| {
             if let Some(&(_, i)) = d.int_map.get(&key) {
                 d.pairs[i].1 = crate::obj::unrt_obj_int(value);
@@ -296,7 +438,11 @@ pub extern "C" fn unrt_dict_set_int(dict: u64, key: i64, value: i64) -> u64 {
             }
         });
     } else {
-        unrt_dict_set(dict, crate::obj::unrt_obj_int(key), crate::obj::unrt_obj_int(value));
+        let _ = dict_set_impl(
+            dict,
+            crate::obj::unrt_obj_int(key),
+            crate::obj::unrt_obj_int(value),
+        );
     }
     dict
 }
@@ -309,7 +455,7 @@ pub extern "C" fn unrt_dict_keys(dict: u64) -> u64 {
         if obj(dict).tag != 7 {
             return err("unrt: keys target is not a dict");
         }
-        let keys: Vec<u64> = with_data(dict, |d| d.pairs.iter().map(|(k, _)| *k).collect());
+        let keys: Vec<u64> = data(dict).pairs.iter().map(|(k, _)| *k).collect();
         crate::list::unrt_list_from_elems(keys.as_ptr(), keys.len() as i64)
     }
 }
@@ -322,7 +468,7 @@ pub extern "C" fn unrt_dict_values(dict: u64) -> u64 {
         if obj(dict).tag != 7 {
             return err("unrt: values target is not a dict");
         }
-        let values: Vec<u64> = with_data(dict, |d| d.pairs.iter().map(|(_, v)| *v).collect());
+        let values: Vec<u64> = data(dict).pairs.iter().map(|(_, v)| *v).collect();
         crate::list::unrt_list_from_elems(values.as_ptr(), values.len() as i64)
     }
 }
@@ -347,39 +493,55 @@ pub extern "C" fn unrt_dict_clear(dict: u64) -> u64 {
     dict
 }
 
-#[no_mangle]
-pub extern "C" fn unrt_dict_set(dict: u64, key: u64, value: u64) -> u64 {
+fn dict_set_impl(dict: u64, key: u64, value: u64) -> Result<(), u64> {
     unsafe {
         if obj(dict).tag != 7 {
-            return err("unrt: dict argument is not a dict");
+            return Err(err("unrt: dict argument is not a dict"));
         }
         if key == 0 || value == 0 {
-            return err("unrt: dict key or value is not an object");
+            return Err(err("unrt: dict key or value is not an object"));
         }
-        if let Some((i, _)) = find(dict, key) {
-            with_data(dict, |d| d.pairs[i].1 = value);
-        } else {
-            with_data(dict, |d| {
+        // Find, insert and refresh `int_map` in one private copy, then publish
+        // once: no reader can observe a pair without its matching index entry.
+        with_data(dict, |d| {
+            if let Some((i, _)) = find_in(d, key) {
+                d.pairs[i].1 = value;
+            } else {
                 let idx = d.pairs.len();
                 let h = hash_obj(key);
                 d.pairs.push((key, value));
                 d.index.entry(h).or_default().push(idx);
                 d.class_counts[key_class(key)] += 1;
-            });
-        }
-        if with_data(dict, |d| d.int_only) && obj(key).tag == 0 && obj(value).tag == 0 {
-            let idx = with_data(dict, |d| d.pairs.len() - 1);
-            with_data(dict, |d| {
+            }
+            if d.int_only && obj(key).tag == 0 && obj(value).tag == 0 {
+                let idx = d.pairs.len() - 1;
                 d.int_map.insert(obj(key).a, (obj(value).a, idx));
-            });
-        }
+            }
+        });
     }
-    dict
+    Ok(())
 }
 
-/// W-2026-11-26-P02B A-06: direct tests of the `with_data` guard. The lock
-/// protects `pairs`/`index`/`int_map` without exposing a `&'static mut`, and
-/// every ABI-visible value stays byte-identical.
+#[no_mangle]
+pub extern "C" fn unrt_dict_set(dict: u64, key: u64, value: u64) -> u64 {
+    match dict_set_impl(dict, key, value) {
+        Ok(()) => dict,
+        Err(e) => e,
+    }
+}
+
+/// Value128 dict write: both key and value are two-lane words.
+#[no_mangle]
+pub extern "sysv64" fn unrt_dict_set_v128(dict: u64, key: Value128, value: Value128) -> Value128 {
+    match dict_set_impl(dict, obj_from_value(key), obj_from_value(value)) {
+        Ok(()) => Value128::ptr(dict),
+        Err(e) => Value128::err(e),
+    }
+}
+
+/// W-2026-11-26-P02B A-06 / D-107: direct tests of the `with_data` snapshot
+/// update. No `&'static mut` escapes, and every ABI-visible value stays
+/// byte-identical.
 #[cfg(test)]
 mod p02b_tests {
     use super::*;
@@ -416,6 +578,26 @@ mod p02b_tests {
         assert_eq!(len(d), 0);
         assert_eq!(display(d), "{}");
         with_data(d, |data| assert!(data.index.is_empty() && data.int_map.is_empty()));
+    }
+
+    #[test]
+    fn v128_dict_bridges_roundtrip_and_keep_u64_alias() {
+        let d = empty_dict();
+        assert_eq!(
+            unrt_dict_set_v128(d, Value128::int(1), Value128::int(42)),
+            Value128::ptr(d)
+        );
+        assert_eq!(unrt_dict_get_v128(d, Value128::int(1)), Value128::int(42));
+        assert_eq!(
+            unrt_dict_set_v128(d, Value128::int(1), Value128::int(43)),
+            Value128::ptr(d)
+        );
+        assert_eq!(unrt_dict_get_v128(d, Value128::int(1)), Value128::int(43));
+        // The legacy u64 symbol sees the same boxed value.
+        assert_eq!(display(unrt_dict_get(d, unrt_obj_int(1))), "43");
+        let missing = unrt_dict_get_v128(d, Value128::int(2));
+        assert_eq!(missing.tag(), crate::value::TAG_ERR);
+        assert_eq!(display(missing.as_ptr()), "key '2' not found in dictionary");
     }
 
     #[test]

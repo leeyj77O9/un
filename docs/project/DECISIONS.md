@@ -1780,3 +1780,23 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   깨진다. 따라서 엔트리 심볼과 드라이버의 calling convention도 **명시적으로 결정**해야
   하며(전환하든 유지하든 그 이유를 기록), 미결정 상태로 값 ABI 전환을 승격하지 않는다.
   Task 4/7/8은 이 결정을 각자 게이트에 반영한다.
+
+## D-107 | NRT 공유 컬렉션 lock-free 동기화 계약 | Accepted
+
+- **배경**: 사용자가 lock-free 전면 재설계를 선택했다(설계 문서 "Concurrency — lock-free").
+  D-101이 plain build의 기본을 실제 스레드 `go`/`wait`로 만들었고, D-104는 FFI 횟수만
+  줄이는 실험이 ~0%였음을 기록했다. 문제는 per-cell `Mutex` 자체이므로, 값 단어와
+  저장소를 함께 바꾼다. 잘못된 규칙은 속도 저하가 아니라 데이터 레이스를 만든다.
+
+- **결정 (동기화 규칙, verbatim)**:
+  > 공유 컬렉션(list/dict/class field)의 각 원소·필드는 발행 후 불변(immutable-after-publication)인 128-bit `Value128` 단어다. 기록자는 새 단어를 만든 뒤 원자적 스냅샷 포인터에 `Release`로 발행하고, 독자는 단 한 번의 `Acquire` 로드로 그 단어를 얻는다. 독자는 어떤 뮤텍스도 획득하지 않고 기록자의 임계 구간에서 block되지 않으며, 따라서 관찰값은 커밋된 이전 단어 전체 또는 커밋된 새 단어 전체이다 — 두 64-bit lane이 섞인 torn read는 불가능하다. 기록자는 CAS 재시도 루프로만 직렬화되고(잠금 없음), CAS 실패 시 최신 스냅샷을 다시 읽어 연산을 재실행한다. 순서·길이를 바꾸는 구조 연산은 새 스냅샷을 구성한 뒤 단일 `Release` CAS로 발행한다. 같은 핸들에 대한 임의 수의 reader/writer 동시 접근은 합법이고, 관찰 결과는 커밋된 writer들의 어떤 직렬 순서(linearization)와도 일치한다. 단, 원소 여러 개를 읽는 연산은 단일 스냅샷 내부에서만 원자적이며 서로 다른 시점의 스냅샷을 비교해 일관성을 가정하지 않는다. `NObj.a`/`NObj.b` 길이 미러는 힌트일 뿐이며 구조 변경과 동시에 읽히면 최신 스냅샷보다 뒤처질 수 있다; 경계 검사는 읽은 스냅샷의 길이를 쓴다. 발행된 스냅샷과 단어는 회수하지 않고 프로세스 수명 동안 유지한다(기존 leaked-object 모델) → `Acquire` 포인터는 절대 dangling되지 않는다.
+
+- **D-101 호환**: writer의 커밋 지점은 CAS 성공 시점 하나다. concurrent push/set은
+  CAS 재시도로 모든 갱신을 보존하므로 lost update가 없고, reader는 커밋된 스냅샷만
+  본다. `go`/`wait` 결과를 공유 리스트에 모으는 `flow.pool.map` 류가 이 규칙에 의존한다.
+- **검증 핀**: `rust/nrt/src/list.rs::tests::concurrent_snapshot` — N reader가 writer의
+  (인위적으로 지연된) 갱신 구간에서 이전/이후 단어만 관찰하는지와 block되지 않는지를
+  검사한다. 구현 전에는 per-cell mutex 때문에 reader가 timeout으로 실패해야 한다.
+- **한계 / 후속**: 구조 연산은 스냅샷 전체를 복사하므로 O(n)이다(잠금 비용 제거가 우선).
+  스냅샷을 회수하지 않아 메모리는 프로세스 수명 동안 단조 증가한다. 엔트리 심볼 call
+  conv(D-106 미결정 항목)와 generated-code Value128 전환(Task 4~8)은 이 결정과 독립이다.

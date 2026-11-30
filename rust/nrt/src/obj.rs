@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use crate::value::Value128;
+use crate::value::{Value128, TAG_BOOL, TAG_ERR, TAG_FLOAT, TAG_INT, TAG_NONE, TAG_PTR};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -474,6 +474,109 @@ pub extern "C" fn unrt_init() {}
 pub extern "C" fn unrt_flush_stdout() {
     let _ = std::io::stdout().flush();
 }
+
+// ---- Stored collection values (Task 3) -----------------------------------
+//
+// A published collection element carries both representations: the canonical
+// 128-bit word used by the new `_v128` ABI and the legacy boxed handle used by
+// the still-live `u64` ABI (and by generated code until Task 8). Both fields are
+// immutable after publication, so an `Acquire` load of the containing snapshot
+// yields a word that cannot mix lanes from two writes (D-107).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoredValue {
+    pub(crate) word: Value128,
+    pub(crate) handle: u64,
+}
+
+/// Canonical word for a boxed handle. Scalars are decoded from the immutable
+/// boxed object; heap handles are carried verbatim in a pointer-tagged word.
+pub(crate) fn value_from_obj(p: u64) -> Value128 {
+    if p == 0 {
+        return Value128::ptr(0);
+    }
+    unsafe {
+        match obj(p).tag {
+            0 => Value128::int(obj(p).a),
+            1 => Value128::float(f64::from_bits(obj(p).a as u64)),
+            2 => Value128::boolean(obj(p).a != 0),
+            4 => Value128::none(),
+            // Errors (and uncatchable panics) stay heap objects; only the tag
+            // moves into the word, matching the spec's error decision.
+            5 | 10 => Value128::err(p),
+            _ => Value128::ptr(p),
+        }
+    }
+}
+
+/// Boxed handle for a canonical word; inverse of `value_from_obj` up to
+/// allocation identity (small ints are interned by `unrt_obj_int`).
+pub(crate) fn obj_from_value(v: Value128) -> u64 {
+    match v.tag() {
+        TAG_INT => unrt_obj_int(v.as_i64()),
+        TAG_FLOAT => unrt_obj_float(v.as_f64()),
+        TAG_BOOL => unrt_obj_bool(v.as_i64()),
+        TAG_NONE => unrt_obj_none(),
+        TAG_PTR | TAG_ERR => v.as_ptr(),
+        _ => 0,
+    }
+}
+
+pub(crate) fn stored_from_obj(p: u64) -> StoredValue {
+    StoredValue { word: value_from_obj(p), handle: p }
+}
+
+pub(crate) fn stored_from_value(v: Value128) -> StoredValue {
+    StoredValue { word: v, handle: obj_from_value(v) }
+}
+
+/// Shared immutable None word for class fields that have not been written.
+pub(crate) fn stored_none() -> &'static StoredValue {
+    static S: OnceLock<StoredValue> = OnceLock::new();
+    S.get_or_init(|| stored_from_obj(unrt_obj_none()))
+}
+
+// Field/element slots store an atomic pointer to an immutable `StoredValue`.
+// Hot loop bodies write small ints constantly; share pre-built words so a
+// store does not need an allocation (mirrors `SMALL_INT_OBJS` above).
+static STORED_SMALL_INTS: OnceLock<Vec<StoredValue>> = OnceLock::new();
+fn small_stored(v: i64) -> &'static StoredValue {
+    // Pointer-to-integer casts are not allowed in const eval, so the table is
+    // initialised once at runtime from the immutable small-int object array.
+    let table = STORED_SMALL_INTS.get_or_init(|| {
+        (0..SMALL_INTS)
+            .map(|i| StoredValue {
+                word: Value128::int(i),
+                handle: std::ptr::addr_of!(SMALL_INT_OBJS[i as usize]) as u64,
+            })
+            .collect()
+    });
+    &table[v as usize]
+}
+
+/// Pointer to an immutable stored value derived from a legacy handle.
+pub(crate) fn stored_ptr_from_obj(p: u64) -> &'static StoredValue {
+    let v = value_from_obj(p);
+    if v.tag() == TAG_INT && (0..SMALL_INTS).contains(&v.as_i64()) {
+        return small_stored(v.as_i64());
+    }
+    if v == Value128::none() {
+        return stored_none();
+    }
+    Box::leak(Box::new(StoredValue { word: v, handle: p }))
+}
+
+/// Pointer to an immutable stored value derived from a canonical word.
+pub(crate) fn stored_ptr_from_value(v: Value128) -> &'static StoredValue {
+    if v.tag() == TAG_INT && (0..SMALL_INTS).contains(&v.as_i64()) {
+        return small_stored(v.as_i64());
+    }
+    if v == Value128::none() {
+        return stored_none();
+    }
+    Box::leak(Box::new(stored_from_value(v)))
+}
+
 // ---- Value128 scalar bridges (Task 2) ------------------------------------
 //
 // Additive migration: these are the new two-lane scalar factories that carry
