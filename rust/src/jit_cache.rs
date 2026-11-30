@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const TAG_INT: i64 = 0;
 pub const TAG_FLOAT: i64 = 1;
@@ -119,26 +118,6 @@ pub(crate) fn stash_module(program_id: u64, module: JITModule) {
 static JIT_FNS: LazyLock<Mutex<HashMap<u64, HashMap<u32, JitEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Compile-Mode TIR entries (registered by `natcode`). Kept in a **separate**
-/// map from `JIT_FNS`: both use `JitEntry` and the same `(program_id, proto)`
-/// key, so sharing one map made `get_tir_entry()` return bytecode entries and
-/// silently route every call after the first one through `try_call_tir_entry`
-/// (whose empty `arg_kinds` rejects argument-taking protos) into the
-/// interpreter. See AUDIT-001.
-static TIR_FNS: LazyLock<Mutex<HashMap<u64, HashMap<u32, JitEntry>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Cheap lock-free mirror of "is TIR_FNS non-empty?". Compile-Mode entries
-/// deliberately bypass `UV_JIT`, so `try_call_jit` may only skip the cache
-/// lookups entirely when the bytecode JIT is off *and* no TIR entry exists.
-/// Set before insertion and cleared only when the map is actually empty, so a
-/// registered TIR entry is never missed on the call path.
-static TIR_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn has_tir_entries() -> bool {
-    TIR_REGISTERED.load(Ordering::Acquire)
-}
-
 /// Number of native JIT invocations that actually reached `vm::jit_call`.
 /// Used by regression tests to prove the JIT is really executing, not merely
 /// registering a stub that always falls back to the interpreter.
@@ -233,17 +212,6 @@ pub fn register_jit_entry(program_id: u64, proto_index: u32, entry: JitEntry) {
         .insert(proto_index, entry);
 }
 
-pub fn register_tir_entry(program_id: u64, proto_index: u32, entry: JitEntry) {
-    // Publish first so the call path can never miss a registered TIR entry.
-    TIR_REGISTERED.store(true, Ordering::Release);
-    TIR_FNS
-        .lock()
-        .expect("jit_cache")
-        .entry(program_id)
-        .or_default()
-        .insert(proto_index, entry);
-}
-
 pub fn get_jit_entry(program_id: u64, proto_index: u32) -> Option<JitEntry> {
     if !jit_enabled() {
         return None;
@@ -251,22 +219,14 @@ pub fn get_jit_entry(program_id: u64, proto_index: u32) -> Option<JitEntry> {
     JIT_FNS.lock().ok()?.get(&program_id)?.get(&proto_index).cloned()
 }
 
-pub fn get_tir_entry(program_id: u64, proto_index: u32) -> Option<JitEntry> {
-    TIR_FNS.lock().ok()?.get(&program_id)?.get(&proto_index).cloned()
-}
-
 pub fn clear_program(program_id: u64) -> usize {
-    let (entries, modules, has_tir) = {
+    let (entries, modules) = {
         let mut fns = JIT_FNS.lock().expect("jit_cache");
-        let mut tirs = TIR_FNS.lock().expect("jit_cache");
         let mut modules = JIT_MODULES.lock().expect("jit_cache");
         let entries = fns.remove(&program_id).map(|m| m.len()).unwrap_or(0);
-        tirs.remove(&program_id);
-        let has_tir = tirs.values().any(|m| !m.is_empty());
         let modules = modules.remove(&program_id).unwrap_or_default();
-        (entries, modules, has_tir)
+        (entries, modules)
     };
-    TIR_REGISTERED.store(has_tir, Ordering::Release);
     JIT_LAZY_ATTEMPTED
         .lock()
         .expect("jit_cache")
@@ -284,8 +244,6 @@ pub fn clear() {
     crate::runtime::int_class::clear();
     JIT_LAZY_ATTEMPTED.lock().expect("jit_cache").clear();
     JIT_FNS.lock().expect("jit_cache").clear();
-    TIR_FNS.lock().expect("jit_cache").clear();
-    TIR_REGISTERED.store(false, Ordering::Release);
     for (_id, modules) in modules.into_iter() {
         for module in modules {
             unsafe { module.free_memory() };
@@ -298,35 +256,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bytecode_and_tir_entries_live_in_separate_maps() {
+    fn bytecode_entries_register_and_clear() {
         // Use a key that cannot collide with a real program id.
         let id = u64::MAX - 4242;
-        let mk = |kinds| JitEntry {
+        let entry = JitEntry {
             ptr: std::ptr::null(),
             arity: 1,
-            arg_kinds: kinds,
+            arg_kinds: Vec::new(),
         };
-        JIT_FNS
-            .lock()
-            .expect("jit_cache")
-            .entry(id)
-            .or_default()
-            .insert(0, mk(Vec::new()));
-        TIR_FNS
-            .lock()
-            .expect("jit_cache")
-            .entry(id)
-            .or_default()
-            .insert(1, mk(vec![ArgKind::Int]));
-
-        let jit = JIT_FNS.lock().expect("jit_cache");
-        let tir = TIR_FNS.lock().expect("jit_cache");
-        assert!(jit.get(&id).unwrap().contains_key(&0));
-        assert!(tir.get(&id).unwrap().contains_key(&1));
-        assert!(!tir.get(&id).unwrap().contains_key(&0));
-        assert!(!jit.get(&id).unwrap().contains_key(&1));
-        drop(jit);
-        drop(tir);
-        clear_program(id);
+        register_jit_entry(id, 0, entry);
+        assert!(get_jit_entry(id, 0).is_some());
+        assert_eq!(clear_program(id), 1);
+        assert!(get_jit_entry(id, 0).is_none());
     }
 }

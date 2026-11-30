@@ -8,7 +8,7 @@ use crate::runtime::scope::{self, Scope};
 /// `exports` is the symbol table produced by the module top level and is
 /// cloned on every `use` (the existing hot path). `program_id` is the
 /// `bytecode::Program::id` of the program that produced those exports, so an
-/// opt-in unload can release the JIT/TIR entries registered under that id
+/// opt-in unload can release the JIT entries registered under that id
 /// (D-094 §3). Directory modules execute more than one file; their additional
 /// program ids live in `extra_program_ids` so every compiled file is covered.
 /// `class_names` holds the class names that first appeared in the global class
@@ -35,7 +35,7 @@ pub fn module_cache_get(key: &str) -> Option<CachedModule> {
 pub fn module_cache_set(key: &str, entry: CachedModule) {
     WORLD.with(|w| w.borrow_mut().module_cache.insert(key.to_owned(), entry));
 }
-/// Remove one module from the cache and release the JIT/TIR code compiled for
+/// Remove one module from the cache and release the JIT code compiled for
 /// its program(s) via `jit_cache::clear_program`, the translated plans via
 /// `vm::clear_plan_cache`, and the class/layout registry entries this module
 /// introduced via `unregister_class`.
@@ -58,7 +58,7 @@ pub fn module_cache_remove(key: &str) -> bool {
         false
     }
 }
-/// Remove every cached module and release all of their JIT/TIR code, plans
+/// Remove every cached module and release all of their JIT code, plans
 /// and module-owned class/layout registrations.
 ///
 /// Returns the number of removed cache entries. The same contract as
@@ -142,7 +142,7 @@ pub fn native_module_names() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jit_cache::{get_tir_entry, register_tir_entry, JitEntry};
+    use crate::jit_cache::{get_jit_entry, register_jit_entry, JitEntry};
     use crate::runtime::obj;
     use crate::runtime::world::{self, get_class};
 
@@ -155,7 +155,7 @@ mod tests {
         }
     }
 
-    fn tir_stub() -> JitEntry {
+    fn jit_stub() -> JitEntry {
         JitEntry {
             ptr: std::ptr::null(),
             arity: 0,
@@ -169,13 +169,13 @@ mod tests {
         // Ids far above the monotonic allocator range cannot collide with a
         // program compiled by another test in this process.
         let id = u64::MAX - 9100;
-        register_tir_entry(id, 0, tir_stub());
+        register_jit_entry(id, 0, jit_stub());
         module_cache_set("unload.remove", cached(vec![("x".into(), crate::runtime::obj::int(1))], id));
-        assert!(get_tir_entry(id, 0).is_some());
+        assert!(get_jit_entry(id, 0).is_some());
 
         assert!(module_cache_remove("unload.remove"));
         assert!(module_cache_get("unload.remove").is_none());
-        assert!(get_tir_entry(id, 0).is_none());
+        assert!(get_jit_entry(id, 0).is_none());
         assert!(!module_cache_remove("unload.remove"));
     }
 
@@ -184,14 +184,14 @@ mod tests {
         crate::runtime::world::reset();
         let ids = [u64::MAX - 9200, u64::MAX - 9201];
         for (i, id) in ids.iter().enumerate() {
-            register_tir_entry(*id, 0, tir_stub());
+            register_jit_entry(*id, 0, jit_stub());
             module_cache_set(&format!("unload.clear.{i}"), cached(Vec::new(), *id));
         }
         assert_eq!(module_cache_clear(), ids.len());
         assert!(module_cache_get("unload.clear.0").is_none());
         assert!(module_cache_get("unload.clear.1").is_none());
         for id in ids {
-            assert!(get_tir_entry(id, 0).is_none());
+            assert!(get_jit_entry(id, 0).is_none());
         }
     }
 
@@ -265,11 +265,11 @@ mod tests {
         assert_eq!(entry.extra_program_ids.len(), 1);
         // Both compiled files' JIT entries must be released on unload.
         for id in &ids {
-            register_tir_entry(*id, 0, tir_stub());
+            register_jit_entry(*id, 0, jit_stub());
         }
         assert!(module_cache_remove(&key));
         for id in ids {
-            assert!(get_tir_entry(id, 0).is_none());
+            assert!(get_jit_entry(id, 0).is_none());
         }
 
         let _ = std::fs::remove_dir_all(&dir);

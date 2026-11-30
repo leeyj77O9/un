@@ -1731,5 +1731,5 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
 
 - **리스크**: 공개 CLI 제거(Hyrum)로 사용자 마이그레이션 필요. TIR 캐시 제거가
   bytecode JIT에 미치지 않는지 `differential 102/0` + strict 5/5로 검증.
-- **상태**: 검토 완료. 실제 제거는 사용자 실행 승인 후 착수.
+- **상태**: 제거 완료 (Phase 1~3 전부 통과, 2026-11-30). `un native` CLI, TIR JIT 캐시, natcode Vm-mode emission 제거. 테스트 484 유지(캐시 테스트를 bytecode JIT 검증으로 전환), 9게이트 green, strict 5/5, exe-diff 78/0, compile-check 42/0, edge-fuzz 7/0(embed 레인 대체), BENCHMARK.md Native 열 제거.
 - **관계**: D-099~D-104 본문은 수정하지 않고 append-only로 기록.

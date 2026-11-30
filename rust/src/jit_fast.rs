@@ -7,10 +7,9 @@ use crate::runtime::obj::{self, Obj};
 
 /// Convert the scalar tags of a `(value, tag)` JIT result into an `Obj`.
 ///
-/// `TAG_INTLIST` is delegated to `on_intlist`: the `.unbc` path must snapshot
-/// and free the returned handle (and may reuse a borrowed argument's identity),
-/// while the TIR path has no list handles at all. Keeping that policy in the
-/// caller is what lets both paths share this conversion.
+/// `TAG_INTLIST` is delegated to `on_intlist`: the caller decides whether to
+/// snapshot and free the returned handle (and may reuse a borrowed argument's
+/// identity). Keeping that policy in the caller keeps this conversion reusable.
 fn jit_result_to_obj(
     res: crate::vm::UnJitResult,
     on_intlist: impl FnOnce(i64) -> Option<Obj>,
@@ -26,63 +25,17 @@ fn jit_result_to_obj(
     }
 }
 
-fn try_call_tir_entry(
-    entry: crate::jit_cache::JitEntry,
-    args: &Args,
-    proto_index: usize,
-    program: &Rc<Program>,
-) -> Option<Obj> {
-    if proto_index >= program.protos.len() {
-        return None;
-    }
-    if !args.names.iter().all(|n| n.is_empty()) {
-        return None;
-    }
-    if entry.arg_kinds.len() != args.values.len() {
-        return None;
-    }
-    let mut ints = Vec::with_capacity(args.values.len());
-    let mut param_tags = 0i64;
-    for (pos, (kind, arg)) in entry.arg_kinds.iter().zip(&args.values).enumerate() {
-        match (kind, obj::payload(arg)) {
-            (crate::jit_cache::ArgKind::Int, crate::runtime::obj::Payload::Int(v)) => {
-                ints.push(v);
-            }
-            (crate::jit_cache::ArgKind::Float, crate::runtime::obj::Payload::Float(v)) => {
-                param_tags |= 1i64 << (crate::jit_cache::PARAM_MASK_FLOAT_BASE + pos);
-                ints.push(v.to_bits() as i64);
-            }
-            (crate::jit_cache::ArgKind::Float, crate::runtime::obj::Payload::Int(v)) => {
-                param_tags |= 1i64 << (crate::jit_cache::PARAM_MASK_FLOAT_BASE + pos);
-                ints.push((v as f64).to_bits() as i64);
-            }
-            (crate::jit_cache::ArgKind::Bool, crate::runtime::obj::Payload::Bool(b)) => {
-                param_tags |= 1i64 << (crate::jit_cache::PARAM_MASK_BOOL_BASE + pos);
-                ints.push(if b { 1 } else { 0 });
-            }
-            _ => return None,
-        }
-    }
-    if ints.len() != entry.arity as usize {
-        return None;
-    }
-    let res = crate::vm::jit_call(entry, &ints, param_tags);
-    // TIR entries never return an IntList handle, so there is nothing to free.
-    jit_result_to_obj(res, |_| None)
-}
-
 pub(crate) fn try_call_jit(
     program: &Rc<Program>,
     proto_index: usize,
     args: &Args,
     bound_receiver: Option<Obj>,
 ) -> Option<Obj> {
-    // Fastest possible opt-out: with the bytecode JIT disabled and no
-    // Compile-Mode TIR entry registered, no native path can serve this call.
-    // Return before touching the `get_tir_entry` / `jit_lazy_attempted`
-    // mutexes (which used to be locked on every proto call under UV_JIT=0).
-    // TIR entries intentionally bypass UV_JIT, so they keep their lookup.
-    if !crate::jit_cache::jit_enabled() && !crate::jit_cache::has_tir_entries() {
+    // Fastest possible opt-out: with the bytecode JIT disabled there is no
+    // native path that can serve this call. Return before touching the
+    // `jit_lazy_attempted` mutex, which used to be locked on every proto call
+    // under UV_JIT=0.
+    if !crate::jit_cache::jit_enabled() {
         return None;
     }
     if !args.names.iter().all(|n| n.is_empty()) {
@@ -93,10 +46,6 @@ pub(crate) fn try_call_jit(
         .get(proto_index)
         .and_then(|p| p.ext_type)
         .is_some();
-    let tir_entry = crate::jit_cache::get_tir_entry(program.id, proto_index as u32);
-    if let Some(entry) = tir_entry {
-        return try_call_tir_entry(entry, args, proto_index, program);
-    }
     let entry = match crate::jit_cache::get_jit_entry(program.id, proto_index as u32) {
         Some(entry) => Some(entry),
         None => {
@@ -114,8 +63,8 @@ pub(crate) fn try_call_jit(
     // Low bits `1 << pos` mark handle-valued (unsafe) parameters and are read
     // by `jit_bc`'s unsafe-param mask. For class methods `pos` already includes
     // the receiver slot (`PARAM_MASK_UNSAFE_SHIFT`). Float/Bool tags occupy the
-    // disjoint high-bit space (`PARAM_MASK_FLOAT_BASE` / `_BOOL_BASE`) set in
-    // `try_call_tir_entry`; never conflate the two ranges.
+    // disjoint high-bit space (`PARAM_MASK_FLOAT_BASE` / `_BOOL_BASE`); never
+    // conflate the two ranges.
     let mut param_tags: i64 = 0;
     let mut list_args: Vec<(Obj, i64)> = Vec::new();
     fn drain(list_args: Vec<(Obj, i64)>) {

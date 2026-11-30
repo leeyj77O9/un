@@ -13,10 +13,10 @@ standalone exe, Python, and Node.js:
 - Node.js: `bench/node/<name>.mjs` — validated with `node:assert/strict`, prints `=== Verify: ok ===`
 - Python: `bench/python/<name>.py` — validated with plain `assert`, prints `=== Verify: ok ===`
 
-Two extra compile-mode lanes are measured for the typed self-timed fixtures
-(`bench/native_<name>.un`): `un native` (**deprecated**, D-105 — removal planned
-in Phase 3; `un check` + `un build` are the replacements) and a standalone exe
-built with `un build`. Those fixtures print bare millisecond values instead of
+One extra compile-mode lane is measured for the typed self-timed fixtures
+(`bench/native_<name>.un`): a standalone exe built with `un build`. The former
+`un native` lane was removed in D-105 Phase 3 (`un check` + `un build` are the
+replacements). Those fixtures print bare millisecond values instead of
 `BENCH|` lines and skip assertion validation; dynamic/untyped workloads show
 `N/A` in the compile columns (they are outside the compile-mode subset).
 Three workloads still have no compile variant: `rle1994` (character indexing),
@@ -37,7 +37,7 @@ not a 28th independent workload.
 # All lanes (Un VM + Un JIT + Compile Mode + standalone exe + Python + Node), save under bench/results/<timestamp>/
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1
 
-# Compile-mode lanes only (deprecated un native + plain un build exe; native lane removed in Phase 3)
+# Compile-mode lane only (plain un build exe; the un native lane was removed in D-105 Phase 3; native/unnative are aliases)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group native
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group unnative
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1 -Group unbuild
@@ -127,8 +127,8 @@ All three harnesses follow the same rules, so numbers are comparable:
 
 1. **Warmup**: `warmup = 2` runs are executed before timing (JIT/interpreter
    cache, allocation pools, string interning). This applies to the three language
-   harnesses; the extra lanes differ — deprecated `un native` self-timed fixtures contribute
-   one value per run (`reps=1` in the artifacts), and the standalone-exe lane uses
+   harnesses; the extra lane differs — self-timed exe fixtures contribute one
+   value per run (`reps=1` in the artifacts), and the standalone-exe lane uses
    1 warmup run plus 7 process runs. Do not read every column as a 7-sample median.
 2. **Repeated runs**: `reps = 7` timed runs. Each run is timed individually,
    so the distribution is visible (min/median/avg/max/stddev).
@@ -268,8 +268,8 @@ Rules:
 ## Compile-mode reproduction
 
 `scripts/compile-bench.ps1` is a focused, independent check of `bench/native_fib.un`
-across `un run` (VM+JIT), `un run` with `UV_JIT=0`, deprecated `un native`, and a plain
-`un build` executable (the native lane is removed in D-105 Phase 3). Both scripts currently use the same self-timed fixture
+across `un run` (VM+JIT), `un run` with `UV_JIT=0`, and a plain `un build`
+executable (the former `un native` lane was removed in D-105 Phase 3). Both scripts currently use the same self-timed fixture
 (`bench/native_fib_exe.un`: 700 in-process `fib(24)` calls, ms per call) and a
 median of 7 process runs, so their fib rows share a unit. They are still separate
 runs on different dates/machine states — never merge their numbers into one

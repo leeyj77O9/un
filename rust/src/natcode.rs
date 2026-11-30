@@ -1,6 +1,6 @@
 
-use crate::jit_cache::{self, ArgKind, JitEntry, TAG_BAIL, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NONE};
-use crate::bytecode::Program;
+#[cfg(test)]
+use crate::jit_cache::ArgKind;
 use crate::objify::EmitOutcome;
 use crate::tir::{abi_kind, elem_of_tir, seq_elem_tir, tir_is_ref, tir_of_elem, TirBinOp, TirCmp, TirExpr, TirFn, TirMatchArm, TirPattern, TirProgram, TirStmt, TirTy, TirUnOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -11,7 +11,6 @@ use cranelift_codegen::settings::{self, Configurable};
 use std::path::Path;
 
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use cranelift_native;
@@ -23,6 +22,7 @@ pub enum NativeMode {
     Obj,
 }
 
+#[cfg(test)]
 impl ArgKind {
     /// Derive the JIT parameter class from the single `TirTy` ABI table.
     /// Object-handle kinds are passed as i64 bits, exactly like Int.
@@ -205,237 +205,6 @@ fn compute_error_free(tir: &TirProgram) -> (Vec<bool>, bool) {
     (pure, closure_calls_frame_free)
 }
 
-pub fn native_compile(program_id: u64, program: &Program, tir: &TirProgram) -> Vec<String> {
-    let debug_trace = std::env::var_os("UV_TIR_DEBUG").is_some();
-    if tir.functions.is_empty() {
-        if debug_trace {
-            eprintln!("TIRDBG no core functions found");
-        }
-        return Vec::new();
-    }
-    let mut failed: Vec<String> = Vec::new();
-    let native = match cranelift_native::builder() {
-        Ok(n) => n,
-        Err(_) => return failed,
-    };
-    let mut flag_builder = settings::builder();
-    let _ = flag_builder.set("is_pic", "false");
-    let isa = match native.finish(settings::Flags::new(flag_builder)) {
-        Ok(isa) => isa,
-        Err(_) => return failed,
-    };
-    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-    builder.symbol(
-        "un_jit_depth_enter",
-        jit_cache::un_jit_depth_enter as *const u8,
-    );
-    builder.symbol(
-        "un_jit_depth_exit",
-        jit_cache::un_jit_depth_exit as *const u8,
-    );
-    builder.symbol("un_math_sin", crate::native::math::un_math_sin as *const u8);
-    builder.symbol("un_math_cos", crate::native::math::un_math_cos as *const u8);
-    builder.symbol("un_math_tan", crate::native::math::un_math_tan as *const u8);
-    builder.symbol("un_math_asin", crate::native::math::un_math_asin as *const u8);
-    builder.symbol("un_math_acos", crate::native::math::un_math_acos as *const u8);
-    builder.symbol("un_math_atan", crate::native::math::un_math_atan as *const u8);
-    builder.symbol("un_math_sqrt", crate::native::math::un_math_sqrt as *const u8);
-    builder.symbol("un_math_cbrt", crate::native::math::un_math_cbrt as *const u8);
-    builder.symbol("un_math_exp", crate::native::math::un_math_exp as *const u8);
-    builder.symbol("un_math_ln", crate::native::math::un_math_ln as *const u8);
-    builder.symbol("un_math_log2", crate::native::math::un_math_log2 as *const u8);
-    builder.symbol("un_math_log10", crate::native::math::un_math_log10 as *const u8);
-    builder.symbol("un_math_floor", crate::native::math::un_math_floor as *const u8);
-    builder.symbol("un_math_ceil", crate::native::math::un_math_ceil as *const u8);
-    builder.symbol("un_math_powf", crate::native::math::un_math_powf as *const u8);
-    builder.symbol("un_math_log", crate::native::math::un_math_log as *const u8);
-    builder.symbol("un_math_trunc", crate::native::math::un_math_trunc as *const u8);
-    builder.symbol("un_math_abs", crate::native::math::un_math_abs as *const u8);
-    let mut module = JITModule::new(builder);
-
-    let mut internal_fids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
-    let mut ffi_fids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
-    for f in &tir.functions {
-        let internal_sig = internal_signature(&module, f, NativeMode::Vm, false);
-        match module.declare_function(
-            &format!("tir_core_{}", f.index),
-            Linkage::Export,
-            &internal_sig,
-        ) {
-            Ok(fid) => {
-                internal_fids.insert(f.index, fid);
-            }
-            Err(_) => {
-                failed.push(f.name.clone());
-                continue;
-            }
-        }
-        let ffi_sig = ffi_signature(&module, f);
-        match module.declare_function(&format!("tir_entry_{}", f.index), Linkage::Export, &ffi_sig) {
-            Ok(fid) => {
-                ffi_fids.insert(f.index, fid);
-            }
-            Err(_) => {
-                failed.push(f.name.clone());
-            }
-        }
-    }
-
-    for f in &tir.functions {
-        let heap = crate::tir::fn_uses_heap(f);
-        let native_call = crate::tir::fn_uses_native_call(f);
-        if crate::tir::fn_uses_str(f)
-            || heap
-            || native_call
-            || crate::tir::fn_uses_dynamic(f)
-            // Vm-mode TIR values are raw scalars, so there is no boxed handle
-            // for `unrt_type_is`. Keep the function on the interpreter path.
-            || crate::tir::fn_uses_type_pattern(f)
-        {
-            // Both Str-only and heap-using functions are expected to run in the
-            // interpreter in Vm mode; a bail stub is enough, no user-facing
-            // warning (it would also break run/native output equivalence).
-            if let (Some(_), Some(ffi)) = (internal_fids.get(&f.index), ffi_fids.get(&f.index)) {
-                let ffi_sig = ffi_signature(&module, f);
-                emit_bail_ffi(&mut module, *ffi, &ffi_sig);
-                let internal_sig = internal_signature(&module, f, NativeMode::Vm, false);
-                let internal_fid = *internal_fids.get(&f.index).unwrap();
-                let _ = emit_internal_bail(&mut module, f, internal_fid, &internal_sig);
-            }
-            continue;
-        }
-        let (Some(internal), Some(ffi)) = (internal_fids.get(&f.index), ffi_fids.get(&f.index)) else {
-            continue;
-        };
-        let internal_sig = internal_signature(&module, f, NativeMode::Vm, false);
-        let ffi_sig = ffi_signature(&module, f);
-        let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &internal_fids, *internal, &internal_sig, &tir.functions, &tir.class_field_order, NativeMode::Vm, true, false, false, &HashSet::new(), false, &HashSet::new())
-        }));
-        if std::env::var_os("UV_TIR_DEBUG").is_some() {
-            match &guard {
-                Ok(Ok(())) => eprintln!("TIRDBG emit_internal OK {}", f.name),
-                Ok(Err(())) => eprintln!("TIRDBG emit_internal Err {}", f.name),
-                Err(payload) => {
-                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                        s.to_string()
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "<non-string panic payload>".to_string()
-                    };
-                    eprintln!("TIRDBG emit_internal PANIC {}: {}", f.name, msg);
-                }
-            }
-        }
-        let internal_ok = matches!(&guard, Ok(Ok(())));
-        if !internal_ok {
-            if !failed.iter().any(|n| n == &f.name) {
-                failed.push(f.name.clone());
-            }
-            emit_bail_ffi(&mut module, *ffi, &ffi_sig);
-            let _ = emit_internal_bail(&mut module, f, *internal, &internal_sig);
-            continue;
-        }
-        let ffi_guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_ffi(f, &mut module, *internal, *ffi, &ffi_sig)
-        }));
-        if std::env::var_os("UV_TIR_DEBUG").is_some() {
-            match &ffi_guard {
-                Ok(Ok(())) => eprintln!("TIRDBG emit_ffi     OK {}", f.name),
-                Ok(Err(())) => eprintln!("TIRDBG emit_ffi     Err {}", f.name),
-                Err(payload) => {
-                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                        s.to_string()
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "<non-string panic payload>".to_string()
-                    };
-                    eprintln!("TIRDBG emit_ffi     PANIC {}: {}", f.name, msg);
-                }
-            }
-        }
-        let ffi_guard_ok = matches!(&ffi_guard, Ok(Ok(())));
-        if !ffi_guard_ok {
-            if !failed.iter().any(|n| n == &f.name) {
-                failed.push(f.name.clone());
-            }
-            emit_bail_ffi(&mut module, *ffi, &ffi_sig);
-        }
-    }
-
-    if module.finalize_definitions().is_err() {
-        return failed;
-    }
-    let mut ffi_ptrs: HashMap<usize, *const u8> = HashMap::new();
-    for (index, fid) in &ffi_fids {
-        let ptr = module.get_finalized_function(*fid) as *const u8;
-        ffi_ptrs.insert(*index, ptr);
-    }
-    jit_cache::stash_module(program_id, module);
-    let mut proto_index_of: HashMap<(usize, usize), u32> = HashMap::new();
-    for (index, proto) in program.protos.iter().enumerate() {
-        if let Some(span) = proto.fn_span {
-            if debug_trace {
-                eprintln!("TIRDBG proto[{}] fn_span={:?}", index, span);
-            }
-            proto_index_of.insert(span, index as u32);
-        } else if debug_trace {
-            eprintln!("TIRDBG proto[{}] has NO fn_span", index);
-        }
-    }
-    // Monomorphized instances share the source function's proto span, but the
-    // JIT cache is keyed by proto index. Registering more than one instance for
-    // the same proto would make dispatch non-deterministic (HashMap overwrite),
-    // so skip JIT registration for shared protos and let the VM interpret them.
-    let mut proto_users: HashMap<u32, usize> = HashMap::new();
-    for f in &tir.functions {
-        if let Some(&proto_index) = proto_index_of.get(&f.proto_span) {
-            *proto_users.entry(proto_index).or_default() += 1;
-        }
-    }
-    for f in &tir.functions {
-        if debug_trace {
-            eprintln!("TIRDBG tirfn {} span={:?}", f.name, f.proto_span);
-        }
-        let Some(&ptr) = ffi_ptrs.get(&f.index) else {
-            continue;
-        };
-        let Some(&proto_index) = proto_index_of.get(&f.proto_span) else {
-            if debug_trace {
-                eprintln!("TIRDBG SKIP proto=? {}: no matching proto for span {:?}", f.name, f.proto_span);
-            }
-            continue;
-        };
-        if proto_users.get(&proto_index).copied().unwrap_or(0) > 1 {
-            if debug_trace {
-                eprintln!("TIRDBG SKIP JIT proto={} {} (shared by {} instances)", proto_index, f.name, proto_users[&proto_index]);
-            }
-            continue;
-        }
-        let failed_here = failed.iter().any(|n| n == &f.name);
-        if debug_trace {
-            if failed_here {
-                eprintln!("TIRDBG FAIL proto={} {} (interpreter will run it)", proto_index, f.name);
-            } else {
-                eprintln!("TIRDBG OK   proto={} {}", proto_index, f.name);
-            }
-        }
-        let arg_kinds: Vec<ArgKind> = f.params.iter().copied().map(ArgKind::from_tir).collect();
-        jit_cache::register_tir_entry(
-            program_id,
-            proto_index,
-            JitEntry {
-                ptr,
-                arity: f.params.len() as u32,
-                arg_kinds,
-            },
-        );
-    }
-    failed
-}
-
 fn emit_trap_stub(
     module: &mut ObjectModule,
     f: &TirFn,
@@ -457,49 +226,9 @@ fn emit_trap_stub(
     module.define_function(fid, &mut ctx).map_err(|e| format!("trap stub: {e:?}"))
 }
 
-fn emit_internal_bail<M: Module>(
-    module: &mut M,
-    f: &TirFn,
-    fid: cranelift_module::FuncId,
-    sig: &cranelift_codegen::ir::Signature,
-) -> Result<(), String> {
-    let mut ctx = module.make_context();
-    ctx.func.signature = sig.clone();
-    ctx.func.name = UserFuncName::user(0, fid.as_u32());
-    let mut bctx = FunctionBuilderContext::new();
-    let mut b = FunctionBuilder::new(&mut ctx.func, &mut bctx);
-    let blk = b.create_block();
-    b.append_block_params_for_function_params(blk);
-    b.switch_to_block(blk);
-    let zero_i64 = b.ins().iconst(types::I64, 0);
-    let zero_f64 = b.ins().f64const(0.0);
-    let zero_i8 = b.ins().iconst(types::I8, 0);
-    let one_i8 = b.ins().iconst(types::I8, 1);
-    match &f.ret {
-        Some(TirTy::Int) => {
-            b.ins().return_(&[zero_i64, one_i8]);
-        }
-        Some(TirTy::Float) => {
-            b.ins().return_(&[zero_f64, one_i8]);
-        }
-        Some(TirTy::Bool) => {
-            b.ins().return_(&[zero_i8, one_i8]);
-        }
-        Some(TirTy::Bytes) | Some(TirTy::Str) | Some(TirTy::ListInt | TirTy::ListFloat | TirTy::ListClass(_) | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt | TirTy::Class(_) | TirTy::ErrorObj | TirTy::Lambda(_) | TirTy::ListLambda | TirTy::Obj | TirTy::ListGen(_) | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_)) => {
-            b.ins().return_(&[zero_i64, one_i8]);
-        }
-        None => {
-            b.ins().return_(&[one_i8]);
-        }
-    }
-    b.seal_all_blocks();
-    b.finalize(module.target_config());
-    module.define_function(fid, &mut ctx).map_err(|e| format!("internal bail: {e:?}"))
-}
-
 /// True only when the plain no-VM lowering actually produced parallel `go`/`wait`
-/// nodes. Used to gate the three `unrt_*` imports so a VM-mode object emits
-/// exactly the same code as before.
+/// nodes. Used to gate the three `unrt_*` imports so programs without parallel
+/// ops emit exactly the same code as before.
 fn tir_has_parallel_ops(tir: &TirProgram) -> bool {
     fn expr_has(e: &TirExpr) -> bool {
         match e {
@@ -903,31 +632,12 @@ fn internal_signature<M: Module>(module: &M, f: &TirFn, mode: NativeMode, propag
             }
         }
     }
-    if mode == NativeMode::Vm {
-        sig.returns.push(AbiParam::new(types::I8));
-    } else if propagate_error {
+    if propagate_error {
         // Internal Obj-mode convention: a trailing i64 flag lets a compiled
         // caller route a callee's error to its own catch handler. The public
         // `un_main` symbol and NRT-called lambdas/methods never take this path.
         sig.returns.push(AbiParam::new(types::I64));
     }
-    sig
-}
-
-fn ffi_signature<M: Module>(module: &M, f: &TirFn) -> cranelift_codegen::ir::Signature {
-    let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(types::I64));    sig.params.push(AbiParam::new(types::I64));    for _ in 0..f.params.len() {
-        sig.params.push(AbiParam::new(types::I64));
-    }
-    sig
-}
-
-
-
-
-fn depth_sig<M: Module>(module: &M) -> cranelift_codegen::ir::Signature {
-    let mut sig = module.make_signature();
-    sig.returns.push(AbiParam::new(types::I64));
     sig
 }
 
@@ -1079,8 +789,8 @@ struct FnEmit<'a> {
     unrt_obj_closure: Option<cranelift_module::FuncId>,
     unrt_call_obj: Option<cranelift_module::FuncId>,
     /// Plain no-VM build symbols: declared when the TIR actually contains a
-    /// parallel `go`/`wait`; `None` everywhere else so the VM-mode object stream
-    /// is unchanged.
+    /// parallel `go`/`wait`; `None` everywhere else so the plain-build object
+    /// stream is unchanged.
     unrt_go: Option<cranelift_module::FuncId>,
     unrt_wait: Option<cranelift_module::FuncId>,
     /// Mirrors `emit_internal`'s flag; gates the two emission branches.
@@ -1210,24 +920,10 @@ fn emit_internal<M: Module>(
     parallel: bool,
     callobj_targets: &HashSet<usize>,
 ) -> Result<(), ()> {
-    let fid_enter = if mode == NativeMode::Vm {
-        Some(
-            module
-                .declare_function("un_jit_depth_enter", Linkage::Import, &depth_sig(module))
-                .map_err(|_| ())?,
-        )
-    } else {
-        None
-    };
-    let fid_exit = if mode == NativeMode::Vm {
-        Some(
-            module
-                .declare_function("un_jit_depth_exit", Linkage::Import, &depth_sig(module))
-                .map_err(|_| ())?,
-        )
-    } else {
-        None
-    };
+    // The JIT depth guards belong to the removed `un native` Vm path; Obj
+    // mode (plain `un build` / `un obj`) never acquires them.
+    let fid_enter: Option<cranelift_module::FuncId> = None;
+    let fid_exit: Option<cranelift_module::FuncId> = None;
     let mut func_ctx = module.make_context();
     let mut builder_ctx = FunctionBuilderContext::new();
     func_ctx.func.signature = sig.clone();
@@ -1478,7 +1174,7 @@ fn emit_internal<M: Module>(
     } else { None };
     // W-2026-11-27-P06-CMP: the scheduler C ABI. `uintptr_t` is I64 on the
     // single supported target (x86_64). Declared only for the plain-build
-    // parallel path; VM-mode objects never reference these symbols.
+    // parallel path; programs without parallel ops never reference these symbols.
     let unrt_go = if mode == NativeMode::Obj && parallel {
         Some(declare_import(
             module,
@@ -1996,7 +1692,7 @@ fn emit_internal_return<M: Module>(
     fid_exit: Option<cranelift_module::FuncId>,
     acquired: Variable,
     result: Option<cranelift_codegen::ir::Value>,
-    bail: bool,
+    _bail: bool,
     mode: NativeMode,
     propagate_error: bool,
     error_flag: Option<cranelift_codegen::ir::Value>,
@@ -2033,14 +1729,7 @@ fn emit_internal_return<M: Module>(
             }
         }
     }
-    if mode == NativeMode::Vm {
-        let bail_v = if bail {
-            builder.ins().iconst(types::I8, 1)
-        } else {
-            builder.ins().iconst(types::I8, 0)
-        };
-        returns.push(bail_v);
-    } else if propagate_error {
+    if propagate_error {
         let flag = error_flag.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
         returns.push(flag);
     }
@@ -2158,13 +1847,6 @@ fn emit_no_match_case<M: Module>(
     module: &mut M,
     f: &TirFn,
 ) {
-    if emitter.mode == NativeMode::Vm {
-        // The NRT error bridge is not registered in Vm mode; let the VM
-        // reproduce the error (and re-run the function) instead of panicking.
-        builder.ins().jump(emitter.bail_blk, &[]);
-        emitter.terminated = true;
-        return;
-    }
     let prev = emitter.current_span;
     emitter.current_span = Some(span);
     let msg = TirExpr::Str("no match case".to_string());
@@ -5733,7 +5415,7 @@ fn as_str_literal(expr: &TirExpr) -> Option<&str> {
 /// Any other tag falls back to `unrt_obj_eq`, so cross-type / bytes / UTF-16
 /// behavior and error strings stay byte-identical. This path is only emitted
 /// in `NativeMode::Obj`, whose objects are always NRT NObj handles: `--embed`
-/// bypasses natcode and `NativeMode::Vm` bails on every Str-using function.
+/// bypasses natcode entirely.
 fn emit_cmp_str_ascii1<M: Module>(
     op: TirCmp,
     value: cranelift_codegen::ir::Value,
@@ -5813,130 +5495,6 @@ fn float_cmp(op: TirCmp) -> FloatCC {
         TirCmp::Eq => FloatCC::Equal,
         TirCmp::Ne => FloatCC::NotEqual,
     }
-}
-
-fn emit_ffi(
-    f: &TirFn,
-    module: &mut JITModule,
-    internal_fid: cranelift_module::FuncId,
-    ffi_fid: cranelift_module::FuncId,
-    ffi_sig: &cranelift_codegen::ir::Signature,
-) -> Result<(), ()> {
-    let mut func_ctx = module.make_context();
-    let mut builder_ctx = FunctionBuilderContext::new();
-    func_ctx.func.signature = ffi_sig.clone();
-    func_ctx.func.name = UserFuncName::user(0, ffi_fid.as_u32());
-    let mut builder = FunctionBuilder::new(&mut func_ctx.func, &mut builder_ctx);
-
-    let entry = builder.create_block(); 
-    builder.append_block_params_for_function_params(entry);
-    let incoming = builder.block_params(entry).to_vec();
-    let hp = incoming[0];
-    builder.switch_to_block(entry);
-
-    let internal_ref = module.declare_func_in_func(internal_fid, builder.func);
-    let args: Vec<cranelift_codegen::ir::Value> = f
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let v = incoming[2 + i];
-            match t {
-                TirTy::Int => v,
-                TirTy::Float => builder.ins().bitcast(types::F64, MemFlagsData::new(), v),
-                TirTy::Bool => builder.ins().ireduce(types::I8, v),
-                TirTy::Bytes | TirTy::Str => v,
-                TirTy::ListInt | TirTy::ListFloat | TirTy::ListClass(_) | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt | TirTy::Class(_) | TirTy::ErrorObj | TirTy::Lambda(_) | TirTy::ListLambda | TirTy::Obj | TirTy::ListGen(_) | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_) => v,
-            }
-        })
-        .collect();
-    let call = builder.ins().call(internal_ref, &args);
-    let results = builder.inst_results(call).to_vec();
-    let bail = results[results.len() - 1];
-    let zero_i8 = builder.ins().iconst(types::I8, 0);
-    let not_bailed = builder.ins().icmp(IntCC::Equal, bail, zero_i8);
-    let ok_blk = builder.create_block();
-    let bail_blk = builder.create_block(); 
-    builder.ins().brif(not_bailed, ok_blk, &[], bail_blk, &[]);
-    builder.seal_block(bail_blk);
-    builder.seal_block(ok_blk);
-
-    builder.switch_to_block(bail_blk);
-    let zero = builder.ins().iconst(types::I64, 0);
-    let two = builder.ins().iconst(types::I64, TAG_BAIL);
-    builder.ins().store(MemFlagsData::new(), zero, hp, 0);
-    builder.ins().store(MemFlagsData::new(), two, hp, 8);
-    builder.ins().return_(&[]);
-
-    builder.switch_to_block(ok_blk);
-    match &f.ret {
-        Some(TirTy::Int) => {
-            let bits = results[0];
-            builder.ins().store(MemFlagsData::new(), bits, hp, 0);
-            let tag_v = builder.ins().iconst(types::I64, TAG_INT);
-            builder.ins().store(MemFlagsData::new(), tag_v, hp, 8);
-        }
-        Some(TirTy::Bytes) | Some(TirTy::Str) => {
-            let zero = builder.ins().iconst(types::I64, 0);
-            let two = builder.ins().iconst(types::I64, TAG_BAIL);
-            builder.ins().store(MemFlagsData::new(), zero, hp, 0);
-            builder.ins().store(MemFlagsData::new(), two, hp, 8);
-        }
-        Some(TirTy::ListInt | TirTy::ListFloat | TirTy::ListClass(_) | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt | TirTy::Class(_) | TirTy::ErrorObj | TirTy::Lambda(_) | TirTy::ListLambda | TirTy::Obj | TirTy::ListGen(_) | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_)) => {
-            let zero = builder.ins().iconst(types::I64, 0);
-            let two = builder.ins().iconst(types::I64, TAG_BAIL);
-            builder.ins().store(MemFlagsData::new(), zero, hp, 0);
-            builder.ins().store(MemFlagsData::new(), two, hp, 8);
-        }
-        Some(TirTy::Float) => {
-            let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), results[0]);
-            builder.ins().store(MemFlagsData::new(), bits, hp, 0);
-            let tag_v = builder.ins().iconst(types::I64, TAG_FLOAT);
-            builder.ins().store(MemFlagsData::new(), tag_v, hp, 8);
-        }
-        Some(TirTy::Bool) => {
-            let bits = builder.ins().uextend(types::I64, results[0]);
-            builder.ins().store(MemFlagsData::new(), bits, hp, 0);
-            let tag_v = builder.ins().iconst(types::I64, TAG_BOOL);
-            builder.ins().store(MemFlagsData::new(), tag_v, hp, 8);
-        }
-        None => {
-            let zero = builder.ins().iconst(types::I64, 0);
-            builder.ins().store(MemFlagsData::new(), zero, hp, 0);
-            let tag_v = builder.ins().iconst(types::I64, TAG_NONE);
-            builder.ins().store(MemFlagsData::new(), tag_v, hp, 8);
-        }
-    }
-    builder.ins().return_(&[]);
-
-    builder.seal_all_blocks();
-    builder.finalize(module.target_config());
-    module.define_function(ffi_fid, &mut func_ctx).map_err(|_| ())
-}
-
-fn emit_bail_ffi(
-    module: &mut JITModule,
-    ffi_fid: cranelift_module::FuncId,
-    ffi_sig: &cranelift_codegen::ir::Signature,
-) {
-    let mut func_ctx = module.make_context();
-    let mut builder_ctx = FunctionBuilderContext::new();
-    func_ctx.func.signature = ffi_sig.clone();
-    func_ctx.func.name = UserFuncName::user(0, ffi_fid.as_u32());
-    let mut builder = FunctionBuilder::new(&mut func_ctx.func, &mut builder_ctx);
-    let entry = builder.create_block(); 
-    builder.append_block_params_for_function_params(entry);
-    let incoming = builder.block_params(entry).to_vec();
-    let hp = incoming[0];
-    builder.switch_to_block(entry);
-    let zero = builder.ins().iconst(types::I64, 0);
-    let two = builder.ins().iconst(types::I64, TAG_BAIL);
-    builder.ins().store(MemFlagsData::new(), zero, hp, 0);
-    builder.ins().store(MemFlagsData::new(), two, hp, 8);
-    builder.ins().return_(&[]);
-    builder.seal_all_blocks();
-    builder.finalize(module.target_config());
-    let _ = module.define_function(ffi_fid, &mut func_ctx);
 }
 
 #[cfg(test)]

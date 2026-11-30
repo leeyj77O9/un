@@ -30,7 +30,6 @@ Windows(GNU 툴체인)에서는 `rust\target\release\un.exe`가 생성됩니다.
 | `un run <file.unbc>` | 미리 컴파일된 바이트코드 실행 (예: `un run hello.un.unbc`) |
 | `un compile <file.un>` | 스크립트를 `<file.un>.unbc`로 컴파일 |
 | `un check <file.un>` | **실험적**: 정적 타입 분석만 (compile mode) |
-| `un native <file.un>` | **지원 중단 예정(D-105, 3단계 제거)**: 정적 분석 + native 실행 (compile mode). 현재는 여전히 동작하며 stderr 경고를 출력한다. 대신 `un check` + `un build` 사용 |
 | `un obj <file.un|file.unbc> [-o out.obj] [--entry name]` | **실험적**: 소스/바이트코드를 재배치 가능한 오브젝트 파일(Windows/GNU는 COFF .obj)로 번역; `.unbc`는 core Int 부분집합만, 소스 경로는 Str/리스트/딕트/클래스/예외까지 네이티브 지원 |
 | `un build <file.un> [-o out.exe] [--embed] [--allow-dynamic] [--opt-level N] [--parallel]` | **실험적**: 소스를 재배치 가능한 오브젝트로 컴파일해 독립 실행형으로 링크 (rustup self-contained mingw gcc 경유); `--embed`는 .unbc와 VM 런타임을 실행형에 구워 임의의 Un 프로그램을 단일 exe로; `N=0|1|2|3|s|z`는 생성 드라이버의 rustc opt-level(기본 0); `--parallel`은 plain 전용(실제 `go`/`wait` 병렬, thread-backed `flow`/`atomic`)이며 `--embed`와 함께 쓰면 exit 2 |
 | `un dis <file.un>` | 라인 번호와 함께 스택 바이트코드 덤프 |
@@ -220,7 +219,7 @@ fold 하므로 단순한 프로그램은 영향이 없습니다.)
 | (없음) | 기본값: 적격 Int/Float 부분집합에 임베디드 Cranelift JIT 활성화 |
 | `UV_JIT=0` | 인터프리터만 사용 (`scripts/differential.ps1`이 JIT on/off를 바이트 단위로 비교할 때 사용) |
 | `UV_JIT=2` | strict canary: JIT 적격 proto가 하나라도 인터프리터로 fallback 되면 프로세스가 종료 코드 2로 죽는다 (CI의 JIT 회귀 감지용) |
-| `UN_PARALLEL=1` | plain `un build` 실행형이 생성 드라이버에서 `un_main` 호출 전에 설정한다. `flow`/`pool`/`atomic` 핸들을 thread-backed로 전환한다. plain build는 D-101부터 `go`/`wait`를 기본 병렬로 실행하므로 이 플래그는 `go`/`wait`에 불필요하다. `un run`/`un native`(deprecated)/`un obj`/`--embed` 경로에서는 설정되지 않으며 deferred cooperative로 동작 |
+| `UN_PARALLEL=1` | plain `un build` 실행형이 생성 드라이버에서 `un_main` 호출 전에 설정한다. `flow`/`pool`/`atomic` 핸들을 thread-backed로 전환한다. plain build는 D-101부터 `go`/`wait`를 기본 병렬로 실행하므로 이 플래그는 `go`/`wait`에 불필요하다. `un run`/`un obj`/`--embed` 경로에서는 설정되지 않으며 deferred cooperative로 동작 |
 | `UV_TIR_SSA=1` | opt-in TIR 정리 pass(`rust/src/ir_opt.rs`): 도달 불가·dead-store 정리와 상수 전파. 기본 off이며 `Op`/`.unbc` 변경·성능 주장 없음 |
 
 ## 실험적 (개발 중, 변경될 수 있음)
@@ -241,21 +240,12 @@ fold 하므로 단순한 프로그램은 영향이 없습니다.)
     ...
     un: 3 compile-mode error(s)
 
-### `un native <file.un>` — 지원 중단 예정
+### `un native <file.un>` — 제거됨 (D-105 Phase 3)
 
-> **지원 중단 예정(D-105, 3단계 중 2단계).** `un native`는 현재도 동작하지만
-> deprecated이며 3단계에서 제거됩니다. 정적 타입 검사는 `un check`, 네이티브 실행은
-> `un build`(plain/`--embed`)를 대신 사용하세요. 호출할 때마다 **stderr**에 아래
-> 한 줄 경고를 출력합니다(stdout·exit code는 변하지 않습니다):
->
-> ```text
-> un native is deprecated and will be removed; use 'un check' (typecheck) and 'un build' (native exe) instead
-> ```
-
-정적 분석 + native 실행 (compile mode의 `un run`에 해당). `un check`와 동일하게
-어노테이션 요구사항이 적용됩니다. core에 들어가는 함수는 TIR → Cranelift 엔트리로
-`jit_cache::TIR_FNS`에 등록하고 나머지는 VM에서 실행하는데, 이 TIR→VM JIT 경로도
-명령과 함께 deprecated입니다.
+> **제거됨(D-105 Phase 3).** 이 명령과 in-process TIR→VM JIT 경로
+> (`typeck → tir → natcode::native_compile → jit_cache::TIR_FNS → VM`)는 더 이상
+> 존재하지 않습니다. 정적 타입 검사는 `un check`, 네이티브 실행은 `un build`
+> (plain/`--embed`)를 사용하세요. `.obj`/no-VM 코드젠 경로는 영향받지 않습니다.
 
 ### `un obj <file.un|file.unbc> [-o out.obj] [--entry name]`
 
@@ -281,7 +271,7 @@ VM을 전혀 포함하지 않습니다**: `libnrt.a`(독립 네이티브 런타�
 traceback을 네이티브로 실행합니다. 동적 `Any`/Union, 시간 기반 `random`, 모듈
 최상위 부수 효과가 있는 프로그램은 `--embed`를 쓰라는 안내와 함께 거부됩니다.
 
-**진입점의 동작.** plain native exe는 Un `main` 함수만 실행합니다(진입 proto를 `un_main`으로 export). 모듈 최상위 문장은 실행되지 않으며, 프로세스 종료 코드는 `main()`의 반환값입니다. 진입 로직은 `fn main()` 안에 써야 합니다. 이에 반해 `un run` / `un native`(deprecated) / `--embed`는 인터프리터 의미론입니다 — 모듈 최상위 문장이 한 번 실행되고, `main()`은 파일이 직접 호출할 때만 실행됩니다.
+**진입점의 동작.** plain native exe는 Un `main` 함수만 실행합니다(진입 proto를 `un_main`으로 export). 모듈 최상위 문장은 실행되지 않으며, 프로세스 종료 코드는 `main()`의 반환값입니다. 진입 로직은 `fn main()` 안에 써야 합니다. 이에 반해 `un run` / `--embed`는 인터프리터 의미론입니다 — 모듈 최상위 문장이 한 번 실행되고, `main()`은 파일이 직접 호출할 때만 실행됩니다.
 
 `--embed`를 쓰면 같은 명령으로 프로그램의 `.unbc` 이미지를 드라이버에 구워
 `libunvm.a`(전체 VM 런타임, 정적 링크)와 함께 링크합니다. embed 모드는
@@ -293,7 +283,7 @@ traceback을 네이티브로 실행합니다. 동적 `Any`/Union, 시간 기반 
 `e95c693`(D-101)부터 `go`/`wait`를 **기본적으로** 실제 워커 스레드에서 실행합니다.
 플래그는 여전히 생성 드라이버에서 `UN_PARALLEL=1`을 설정하지만 이제 `flow`/`pool`/`atomic`
 핸들을 `RefCell` shim 대신 thread-backed로 전환하는 데만 쓰이며 **`go`/`wait`에는
-필요하지 않습니다**. `un run`, `un native`(deprecated), `un obj`, `--embed`는 deferred cooperative
+필요하지 않습니다**. `un run`, `un obj`, `--embed`는 deferred cooperative
 의미론을 유지합니다. `--embed`와의 상호배제는 유지되어 함께 쓰면
 `un build: --parallel requires a plain build; drop --embed` 메시지를 출력하고 exit 2로
 끝납니다. 기존 opt-in 전용 서술은 D-099 historical 문구입니다.

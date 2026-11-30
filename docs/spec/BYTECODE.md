@@ -244,19 +244,13 @@ proto table   : count u32 + protos
 ## 8. JIT와의 관계
 
 - `FusedIntMulAdd`(0x7F)는 Int-JIT가 누적기 패턴을 인식하기 위한 융합 opcode다.
-- bytecode JIT 엔트리(`jit_bc.rs`)와 Compile Mode TIR 엔트리(`natcode.rs`)는
-  `jit_cache.rs`에서 **별도 맵**(`JIT_FNS` / `TIR_FNS`)에 저장된다(2026-11-20 수정).
-  두 종류가 같은 맵을 공유하면 인자 있는 proto의 2회차 호출이 인터프리터로 조용히
-  퇴화한다(AUDIT-001).
+- bytecode JIT 엔트리(`jit_bc.rs`)는 `jit_cache.rs`의 `JIT_FNS`에 저장된다.
+  예전에는 Compile Mode TIR 엔트리를 별도 맵(`TIR_FNS`)에 저장해 두 종류가 같은
+  맵을 공유할 때 인자 있는 proto의 2회차 호출이 조용히 퇴화하던 문제(AUDIT-001)를
+  막았지만, TIR 맵과 우선 조회는 D-105 Phase 3에서 제거됐다(`un check` + `un build` 대체).
 - proto의 `declared_ret`는 flags bit 1로 표시되는 name 인덱스 직렬화이며 JIT
-  엔트리 등록 입력은 아니다(함수 타입 표시용 메타데이터). TIR 엔트리는
-  `jit_cache::get_tir_entry`로 조회되고 `UV_JIT` 설정을 우회한다 —
-  `try_call_jit`가 TIR 맵을 최우선 조회하므로 `UV_JIT=0`에서도 TIR 네이티브
-  경로가 유지된다. 바이트코드 JIT 엔트리만 `UV_JIT`에 따라 켜지고 꺼진다.
-- **Deprecated 경로(D-105, 제거 3단계 예정):** 위 `TIR_FNS` 등록/`get_tir_entry`
-  조회는 `un native`의 in-process TIR→VM JIT 경로다. 현재도 동작하지만 명령과 함께
-  deprecated이며, 대체는 `un check` + `un build`(plain/`--embed`)다. `.unbc`
-  포맷·opcode·바이트코드 JIT(`JIT_FNS`)는 변경되지 않는다.
+  엔트리 등록 입력은 아니다(함수 타입 표시용 메타데이터). 바이트코드 JIT 엔트리는
+  `UV_JIT`에 따라 켜지고 꺼진다. `.unbc` 포맷·opcode·`JIT_FNS`는 변경되지 않는다.
 
 ## 9. 확장 예약 영역
 

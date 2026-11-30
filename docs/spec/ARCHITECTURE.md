@@ -21,7 +21,7 @@ and `docs/project/REFACTOR_LOG.md` records what landed.
                                                         native::* (io, fs, re, math, ...)
 ```
 
-On the interpreter path (`un run`, deprecated `un native`, also `un obj` and `un build --embed`)
+On the interpreter path (`un run`, also `un obj` and `un build --embed`)
 the runtime is single-threaded and cooperative: `go`/`wait`, `pool` and `lock` all
 execute on the calling thread (historical basis: `docs/project/DECISIONS.md`
 D-012, D-054). **As of D-101 (`e95c693`) the default plain no-VM `un build` is the
@@ -43,7 +43,7 @@ exception**: its TIR `MakeClosure`/`Await` carries `parallel = true` and calls
 | execute | `rust/src/vm/mod.rs` | register VM; `match` dispatch on `Op` |
 | typeck | `rust/src/typeck.rs` | Compile Mode: static checks, inference and diagnostics (`un check`) |
 | tir | `rust/src/tir.rs` | Compile Mode: typed IR, core eligibility, generic monomorphization |
-| natcode | `rust/src/natcode.rs` | Compile Mode: Cranelift native codegen; in-process entries in `jit_cache::TIR_FNS` (**deprecated** TIR→VM JIT path, D-105 — removal planned in Phase 3; `un obj`/`un build` codegen is unaffected) |
+| natcode | `rust/src/natcode.rs` | Compile Mode: Cranelift native codegen for `un obj`/`un build`; the former in-process `jit_cache::TIR_FNS` entries were removed in D-105 Phase 3 |
 | objify | `rust/src/objify.rs` | `.unbc` → relocatable `.obj` (Int core subset) |
 | debug | `rust/src/dap.rs` | opt-in `un dap` stdio DAP (bytecode-only phase 1); `.unbc` source_map → source-line 검증, 기본 경로 무변경 |
 | abi | `rust/src/unrt.rs`, `rust/nrt/` | `unrt_*`/`nrt_*` C ABI; `libnrt.a` is the no-VM runtime behind plain `un build` |
@@ -53,12 +53,11 @@ Compile Mode's `parse → optimize → typeck → tir → natcode` pipeline and 
 [`COMPILE_DESIGN.md`](../compile/COMPILE_DESIGN.md) and
 [`OBJ_MILESTONES.md`](../compile/OBJ_MILESTONES.md).
 
-**Deprecation notice (D-105, Phase 2 of 3):** the `un native` command and its
-in-process TIR→VM-JIT route (`typeck → tir → natcode::native_compile →
-jit_cache::TIR_FNS → VM`) still work today but are deprecated and will be removed
-in Phase 3. `un check` (typecheck) and `un build` (plain or `--embed`, native exe)
-are the replacements. The `.obj`/no-VM codegen path (`natcode::obj_compile`,
-`objify`, `unrt_*`/`nrt_*` ABI) is **not** deprecated.
+**Removed (D-105, Phase 3):** the `un native` command and its in-process
+TIR→VM-JIT route (`typeck → tir → natcode::native_compile → jit_cache::TIR_FNS →
+VM`) no longer exist. `un check` (typecheck) and `un build` (plain or `--embed`,
+native exe) are the replacements. The `.obj`/no-VM codegen path
+(`natcode::obj_compile`, `objify`, `unrt_*`/`nrt_*` ABI) is unaffected.
 
 ## 3. Object model
 

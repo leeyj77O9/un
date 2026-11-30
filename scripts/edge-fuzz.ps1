@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Un 엣지 케이스 퍼저. VM(JIT off) / JIT(default) / Compile Mode / Python / Node에서
+    Un 엣지 케이스 퍼저. VM(JIT off) / JIT(default) / Compile Mode(un build --embed exe) / Python / Node에서
     같은 입력·같은 검증 스크립트를 실행하고 결과를 바이트 단위로 비교한다.
 
 .DESCRIPTION
@@ -77,17 +77,32 @@ foreach ($c in $cases) {
     $lanes = @{}
     $lanes["vm"]    = Invoke-WithTimeout $Exe @("run", $c.FullName) @{ UV_JIT = "0" }
     $lanes["jit"]   = Invoke-WithTimeout $Exe @("run", $c.FullName) @{}
-    $lanes["native"]= Invoke-WithTimeout $Exe @("native", $c.FullName) @{}
+    # Compile Mode 레인: 어노테이션이 없는 fixture도 실행되도록 embed exe로 비교한다.
+    # (compile-check.ps1과 같은 --embed --allow-dynamic 패턴)
+    $embedExe = Join-Path $env:TEMP ("edge_fuzz_" + $base + "_" + [guid]::NewGuid().ToString("N") + ".exe")
+    try {
+        $build = Invoke-WithTimeout $Exe @("build", "--embed", "--allow-dynamic", $c.FullName, "-o", $embedExe) @{}
+        if ($build.code -eq 0 -and (Test-Path $embedExe)) {
+            $lanes["embed"] = Invoke-WithTimeout $embedExe @() @{}
+        } elseif ($build.code -ne 0) {
+            # 빌드 실패는 레인 결과로 남기고, 아래 compile-error skip에서만 제외한다.
+            $lanes["embed"] = $build
+        } else {
+            $lanes["embed"] = @{ code = -1; text = "build produced no exe" }
+        }
+    } finally {
+        if (Test-Path $embedExe) { Remove-Item $embedExe -Force -ErrorAction SilentlyContinue }
+    }
     if (Test-Path $nodeScript) { $lanes["node"] = Invoke-WithTimeout "node" @($nodeScript) @{} }
     if (Test-Path $pyScript)   { $lanes["python"] = Invoke-WithTimeout "python" @($pyScript) @{} }
     $total++
 
     $codes = @($lanes.Values | ForEach-Object { $_.code } | Sort-Object -Unique)
     $problems = @()
-    # Compile Mode는 어노테이션/str 메서드 제한으로 의도적으로 거부될 수 있다 → 해당 레인 제외
+    # Compile Mode embed 빌드는 정적 제한으로 의도적으로 거부될 수 있다 → 해당 레인만 제외
     $effective = @{}
     foreach ($k in $lanes.Keys) {
-        if ($k -eq "native" -and $lanes[$k].code -ne 0 -and $lanes[$k].text -match "compile error:") { continue }
+        if ($k -eq "embed" -and $lanes[$k].code -ne 0 -and $lanes[$k].text -match "compile error:") { continue }
         $effective[$k] = $lanes[$k]
     }
     $codes = @($effective.Values | ForEach-Object { $_.code } | Sort-Object -Unique)

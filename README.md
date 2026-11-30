@@ -60,7 +60,7 @@ Design goals:
 - **Type patterns**: in a `match`, a bare type name (`int`, `float`, `str`, a class, or a
   type alias such as `Id`) is a real runtime type check using the same semantics as
   `is`. Aliases expand to `Or(Type…)`; local variables with the same name still win.
-  Works in `un run`, deprecated `un native` and plain `un build`
+  Works in `un run` and plain `un build`
 - **Generics**: `fn identity[T](x: T) -> T`, `class Box[T]` — type arguments are inferred at call
   sites; explicit `identity[int](42)` is also supported. Bounds such as `[T: int | float]` can be specified.
 - Annotations are currently used for readability and gradual checking; strict runtime enforcement is being strengthened
@@ -298,14 +298,13 @@ same language. Compile Mode type-checks a program ahead of time and compiles
 a subset of functions to Cranelift-native code; anything outside the subset
 runs in the interpreter with identical semantics.
 
-> **`un native` is deprecated (D-105, Phase 2 of 3).** It still works today but
-> will be removed in Phase 3. Use `un check` for static analysis and `un build`
-> (plain or `--embed`) for native execution instead. Every call prints a one-line
-> warning to stderr; stdout and exit codes are unchanged.
+> **`un native` was removed (D-105, Phase 3).** Use `un check` for static analysis
+> and `un build` (plain or `--embed`) for native execution instead. The old
+> deprecation warning is gone — the command no longer exists.
 
 ```bash
 .\rust\target\release\un.exe check path/to/file.un   # static analysis only
-.\rust\target\release\un.exe native path/to/file.un  # deprecated: analysis + native execution (use un build)
+.\rust\target\release\un.exe build --embed path/to/file.un   # native executable
 ```
 
 - `un check` exits 0 when the program type-checks and 1 otherwise, printing up
@@ -313,12 +312,10 @@ runs in the interpreter with identical semantics.
 - Compile Mode is stricter: **every function parameter and return type must be
   annotated** (`fn add(a: int, b: int) -> int`). Interpreter-mode programs that
   omit annotations are rejected in compile mode by design.
-- `un native` (deprecated) is a superset of `un run`: core-eligible functions
-  (int/float/bool params, locals and returns, direct calls) are compiled to
-  native code through the register VM's call path; every other function falls
-  back to the interpreter transparently. A bail never produces a wrong answer —
-  the VM re-runs the call in the interpreter. This TIR-to-VM-JIT path is being
-  retired together with the command; `un check` + `un build` are the replacement.
+- `un check` is the static-analysis entry point and `un build` the native-execution
+  one. The former TIR-to-VM-JIT fast path (registered via `get_tir_entry`, bypassing
+  `UV_JIT`) was removed together with the command; `un obj`/`un build` codegen is
+  unaffected.
 - `un run` and `un compile` are unchanged. Compile Mode is documented in
   `docs/compile/COMPILE_DESIGN.md`; cross-check it with
   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\compile-check.ps1`.
@@ -331,7 +328,7 @@ runs in the interpreter with identical semantics.
   object into a standalone executable (via rustup's self-contained mingw gcc).
   **A plain exe runs only `fn main`** — the module's top-level statements are
   not executed and the process exit code is `main()`'s return value. By
-  comparison, `un run` / deprecated `un native` / `--embed` execute the top-level
+  comparison, `un run` / `--embed` execute the top-level
   statements, and `main()` runs only when the file calls it explicitly.
 - `un build --embed <file.un> [-o out.exe]` instead bakes the program's
   `.unbc` image into a tiny generated driver and links it against `libunvm.a`
@@ -353,8 +350,8 @@ runs in the interpreter with identical semantics.
   keep their element kind as `ObjElem::List { depth, leaf }`, so `xs[0][1]`
   read/write is lowered for plain exes as well (`docs/compile/OBJ_MILESTONES.md`).
 - **Plain `un build` now runs `go`/`wait` on real worker threads by default**
-   (`e95c693`, D-101). `un run` (VM) and `un native` (Vm mode, deprecated) keep the deferred
-   cooperative semantics; `un obj` and `un build --embed` are likewise unchanged.
+   (`e95c693`, D-101). `un run` (VM) keeps the deferred cooperative semantics;
+   `un obj` and `un build --embed` are likewise unchanged.
    `--parallel` is retained and still sets `UN_PARALLEL=1` in the generated driver,
    but it is **no longer needed for `go`/`wait`** — it only switches
    `flow`/`pool`/`atomic` to thread-backed handles. Combining `--parallel` with
@@ -366,7 +363,7 @@ runs in the interpreter with identical semantics.
   untyped lambda parameters are rejected with a diagnostic — use
   `func(..) -> ..` for callable parameters instead. Use `--allow-dynamic` to
   restore the previous dynamic behaviour. `un run` stays dynamically typed,
-  and `un check` / deprecated `un native` / `un obj` / the LSP / the playground are
+  and `un check` / `un obj` / the LSP / the playground are
   unchanged. Time-seeded `random` and module-level side effects beyond simple
   assignments still require `un build --embed`.
 - `un lsp` runs a Language Server Protocol server over stdin/stdout. It reports
@@ -676,7 +673,7 @@ a = go slow(5)
 io.write(wait a)    # 10
 ```
 
-`flow.spawn(n)` creates a pool handle. On the interpreter path (`un run` / deprecated `un native`)
+`flow.spawn(n)` creates a pool handle. On the interpreter path (`un run`)
 Un is a cooperative single-thread runtime: `pool.map` produces one result per argument,
 and `pool.submit` hands back a `Future`; no OS threads are created on that path.
 For shared state that must not race,
@@ -686,7 +683,7 @@ use `atomic.int`/`atomic.bool`
 `atomic.add`/`inc`/`dec` wrap i64 the same way Un's Int arithmetic does (they will not
 panic in debug builds). Compare-and-swap is a flat compare-then-write on that cell.
 
-On the `un run` / deprecated `un native` path this is still a single-thread cooperative model, not
+On the `un run` path this is still a single-thread cooperative model, not
 preemptive multithreading — `pool.map` runs inline with the caller and no background worker
 does parallel work. **Plain `un build` executables are the default exception** (`e95c693`,
 D-101): `go`/`wait` run on real worker threads with no flag, and `flow`/`pool`/`atomic`
@@ -748,7 +745,7 @@ work()    # start done
 
 | Module | Main API |
 |---|---|
-| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` create `atomic_int`/`atomic_bool`. Methods: `get`/`set`/`add` (int only)/`inc`/`dec` (int only)/`exchange`/`compare_and_swap`. Backed by `RefCell` on the `un run`/deprecated `un native` cooperative path; plain builds switch to thread-backed under `--parallel`/`UN_PARALLEL=1` |
+| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` create `atomic_int`/`atomic_bool`. Methods: `get`/`set`/`add` (int only)/`inc`/`dec` (int only)/`exchange`/`compare_and_swap`. Backed by `RefCell` on the `un run` cooperative path; plain builds switch to thread-backed under `--parallel`/`UN_PARALLEL=1` |
 | `io` | `write`, `read`, `open`, `clear` |
 | `fs` | `read`/`write`/`append`/`touch`, `exists`/`file`/`dir`, `list`/`files`/`dirs`/`walk`, `copy`/`move`/`rename`/`delete`, `mkdir`/`rmdir`, `size`/`created`/`modified`/`accessed`, `join`/`parent`/`name`/`stem`/`ext`, `absolute`/`relative`/`normalize`, `cwd`/`chdir`, `temp`/`home`/`exe`/`app` |
 | `re` | `test`/`match`/`search`, `find_all`/`groups`, `replace`/`replace_all`/`split`/`escape` |
@@ -760,7 +757,7 @@ work()    # start done
 | `os` | `env`/`setenv`/`unsetenv`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`/`cpuCount`/`is64bit`/`hostname`/`username`, `args`/`exit`/`exec`, `sep`/`pathsep`/`linesep`/`tickCount` |
 | `sys` | `env`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`, `getcalldepth`/`setcalldepth`/`getrecursionlimit`/`setrecursionlimit` |
 | `time` | `sleep` (int=ms, float=s)/`now`/`utc_now`/`epoch`/`epoch_ms`/`from_epoch`/`from_epoch_ms`/`monotonic`/`monotonic_ms`/`stopwatch` (with read-only `ms`/`ns` properties) |
-| `flow` | `spawn` (pool handle: inline on the `un run`/deprecated `un native` cooperative path; thread-backed in plain `un build` under `--parallel`/`UN_PARALLEL=1`) and `lock` |
+| `flow` | `spawn` (pool handle: inline on the `un run` cooperative path; thread-backed in plain `un build` under `--parallel`/`UN_PARALLEL=1`) and `lock` |
 | `http`/`ws` | `http.connect().get`/`post`/`put`/`patch`/`delete`/`head`/`options`, `ws.connect().send`/`receive`/`close`/`is_open` |
 | `inspect` | `attr`/`global`/`getattr`/`hasattr`/`setattr`/`delattr`/`meta` |
 | `types` | `u8`/`u16`/`u32`/`u64`, `i8`/`i16`/`i32`/`i64`, `f32`/`f64` — fixed-width integer/float constructors. Range checks happen at conversion time only; out-of-range values raise the uncatchable error panic (printed as `error: <message>`). Afterwards they behave like ordinary `int`/`float` (and `u64` is capped at `i64::MAX` because Un ints are signed 64-bit). `use types` is required — in a module without the import, all fixed-width names (including `u32` etc.) are unknown type annotations |
@@ -945,7 +942,7 @@ Implemented:
 - Type aliases (`type Id = int | str`), guarded/or-patterns, nested destructuring, and `is`-based narrowing in `match` / `un check` (annotated dotted class-field paths also feed branch-local narrowing facts; declared field types and runtime semantics are unchanged)
 - Byte literals (`b"..."`), the 12-function `bytes` module, and `fs.read_bytes` / `fs.write_bytes` for binary file I/O — now native in plain `un build`
 - Data-carrying enum variants (`Test.a(42)`) with `match` destructuring
-- Compile Mode (`un check` / deprecated `un native`) and standalone `un build`/`un obj` (libnrt.a, no VM)
+- Compile Mode (`un check`) and standalone `un build`/`un obj` (libnrt.a, no VM)
 - Completed compiler-language work tracked in `docs/project/COMPILER_LANGUAGE_ROADMAP.md`:
   class/variant pattern AOT with named field/spread, `func(..)` return types, and the
   CLI build cache (now keyed by per-module fragment digests); plain `un build` runs real
@@ -959,8 +956,8 @@ Implemented:
 - Runtime object model and type system
 - Standard library modules
 - Asynchronous execution and worker pools
-- Real `go`/`wait` parallelism by default in plain `un build` (D-101); `un run`/deprecated `un native`
-  keep deferred cooperative semantics. `--parallel`/`UN_PARALLEL=1` remain for the
+- Real `go`/`wait` parallelism by default in plain `un build` (D-101); `un run`
+  keeps deferred cooperative semantics. `--parallel`/`UN_PARALLEL=1` remain for the
   thread-backed `flow`/`atomic` handles
 - Const generic parameters `[N: const int]` with explicit or inferred integer arguments
   (no-VM builds only; the VM path is unsupported)

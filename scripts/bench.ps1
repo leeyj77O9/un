@@ -26,7 +26,7 @@
     un       = Un JIT만 (하위 호환)
     unvm     = Un VM만 (UV_JIT=0)
     unjit    = Un JIT만 (기본 런타임)
-    unnative = 하위 호환 별칭 — `unbuild`로 리다이렉트 (`un native` 커맨드 제거)
+    unnative = 하위 호환 별칭 — `unbuild`로 리다이렉트 (D-105 Phase 3에서 Compile Mode 커맨드 제거)
     unbuild  = standalone native exe (`un build`)만 — 빌드 가능한 벤치만 해당
     native   = unbuild와 동일 (하위 호환)
     node     = Node만
@@ -316,7 +316,7 @@ foreach ($g in ($Group -split ',' | ForEach-Object { $_.Trim().ToLower() })) {
         "un"    { $eachMode += "unjit" }   # 하위 호환: un == unjit
         "unvm"  { $eachMode += "unvm" }
         "unjit" { $eachMode += "unjit" }
-        # 하위 호환: `un native` 커맨드가 제거되어 unnative는 unbuild로 리다이렉트한다.
+        # 하위 호환: D-105 Phase 3에서 Compile Mode 커맨드가 제거되어 unnative는 unbuild로 리다이렉트한다.
         "unnative" { $eachMode += "unbuild" }
         "unbuild"  { $eachMode += "unbuild" }
         "native"   { $eachMode += "unbuild" }

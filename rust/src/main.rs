@@ -44,7 +44,6 @@ fn dispatch() {
         Some("run") => run(&args[1..]),
         Some("compile") => compile(&args[1..]),
         Some("check") => check(&args[1..]),
-        Some("native") => native(&args[1..]),
         Some("obj") => obj_cmd(&args[1..]),
         Some("build") => build_cmd(&args[1..]),
         Some("help") => print_help(),
@@ -63,7 +62,6 @@ fn print_help() {
     print!("  un run <file.un>{}", nl());
     print!("  un compile <file.un>  (emits .unbc bytecode){}", nl());
     print!("  un check <file.un>    (compile mode: static type analysis only){}", nl());
-    print!("  un native <file.un>   (compile mode: static analysis + native execution){}", nl());
     print!("  un obj <file.un|file.unbc> [-o out.obj] [--entry name]  (emit a relocatable object file){}", nl());
     print!("  un build <file.un> [-o out.exe] [--embed] [--allow-dynamic] [--opt-level N] [--parallel]  (N=0|1|2|3|s|z; fully typed by default; --parallel is plain-build only){}", nl());
     print!("  un lsp                (run the language server over stdio for the VS Code extension){}", nl());
@@ -331,103 +329,6 @@ fn run(args: &[String]) {
         }
     }
 }
-fn native(args: &[String]) {
-    // D-105 Phase 2: deprecation notice only. The command still runs for now and
-    // is removed in Phase 3. stdout and exit codes stay unchanged; the warning is
-    // stderr-only. Gates that merge stderr into their byte comparison (notably
-    // scripts/compile-check.ps1) need updating in the Phase 2 script/CI migration.
-    eprintln!(
-        "un native is deprecated and will be removed; use 'un check' (typecheck) and 'un build' (native exe) instead"
-    );
-    if args.is_empty() {
-        eprintln!("usage: un native <file>");
-        exit(2);
-    }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    native::init(cwd.to_str().unwrap_or("."));
-    let (source, node) = parse_file(&args[0]);
-    let root = match optimize(&node) {
-        Ok(result) => result.root,
-        Err(panic) => {
-            eprintln!("{}", panic.display());
-            exit(1);
-        }
-    };
-    let checked = match typeck::check_program(&source, &root) {
-        Ok(checked) => checked,
-        Err(errors) => {
-            for error in &errors {
-                print!("{}{}", error.display(&source), nl());
-            }
-            exit(1);
-        }
-    };
-    let lowered = match unvm::tir::TirProgram::lower(&source, &root, &checked, &[]) {
-        Ok(program) => program,
-        Err(error) => {
-            eprintln!("tir: {error}");
-            exit(1);
-        }
-    };
-    let program = match runner::compile_source(&source) {
-        Ok(program) => program,
-        Err(runner::RunError::Parse(error)) => {
-            print!("{}{}", error.display(&source), nl());
-            exit(1);
-        }
-        Err(runner::RunError::Panic(panic)) => {
-            eprintln!("{}", panic.display());
-            exit(1);
-        }
-    };
-    // Falling back to the interpreter is normal in Vm mode (Str/heap/native
-    // calls are not emitted there). Stay silent so `un run` and `un native`
-    // produce byte-identical output.
-    let _failed = unvm::natcode::native_compile(program.id, &program, &lowered);
-    let mut vm = match VM::new(Rc::new(program), source.clone()) {
-        Ok(vm) => vm,
-        Err(message) => {
-            eprintln!("vm: {message}");
-            exit(1);
-        }
-    };
-    match vm.run() {
-        Outcome::Value(_) => {
-            world::flush_stdout();
-            exit(0);
-        }
-        Outcome::Error(e) => {
-            world::flush_stdout();
-            let root = Some((
-                e.source.clone().unwrap_or_else(|| source.clone()),
-                e.start,
-            ));
-            report(&vm.ctx, e.display(&source), root);
-        }
-        Outcome::Propagate(err, start, length) => {
-            world::flush_stdout();
-            let e = LangError::new(start, length, err_message(&err)).with_header(err_header(&err));
-            report(&vm.ctx, e.display(&source), Some((source.clone(), start)));
-        }
-        Outcome::Return(_, start, length) => {
-            world::flush_stdout();
-            report(&vm.ctx, LangError::new(start, length, "'->' outside function").display(&source), Some((source.clone(), start)));
-        }
-        Outcome::Break(start, length) => {
-            world::flush_stdout();
-            report(&vm.ctx, LangError::new(start, length, "'break' outside loop").display(&source), Some((source.clone(), start)));
-        }
-        Outcome::Skip(start, length) => {
-            world::flush_stdout();
-            report(&vm.ctx, LangError::new(start, length, "'skip' outside loop").display(&source), Some((source.clone(), start)));
-        }
-        Outcome::Panic(o) => {
-            world::flush_stdout();
-            report(&vm.ctx, panic_display(&o), None);
-        }
-    }
-}
-
 fn check(args: &[String]) {
     if args.is_empty() {
         eprintln!("usage: un check <file>");
@@ -1736,8 +1637,8 @@ fn build_cmd(args: &[String]) {
     // recorded in TIR, but the driver deliberately does NOT call
     // `nrt_register_class_parent`. Measured on `class Child: Base`, the VM's
     // type-name pattern goes through `is_obj` -> `Types::accepts` (exact name),
-    // so `match c { Base -> .. }` falls through to `_` in `un run` and
-    // `un native`. NRT's `unrt_type_is` instead walks registered parents via
+    // so `match c { Base -> .. }` falls through to `_` in `un run`. NRT's
+    // `unrt_type_is` instead walks registered parents via
     // `class_chain_accepts`; emitting the edges would make a plain exe match
     // `Base` and break byte-identical parity. Wire them only together with a
     // VM semantics change (and renewed 3-lane evidence).
