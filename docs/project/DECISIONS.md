@@ -1744,7 +1744,11 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
 - **결정 (exact signature)**:
   - Rust 측: 값을 운반하는 함수는 `#[no_mangle] pub extern "sysv64" fn(v: u128) -> u128`
     형태로 선언한다. lo lane은 RDI, hi lane은 RSI로 들어오고 RAX/RDX로 나간다.
-    `Value128 { lo: u64, hi: u64 }`도 같은 두 레지스터로 매핑한다.
+    구조체 형태는 반드시 `#[repr(C)] pub struct Value128 { lo: u64, hi: u64 }`로 선언한다
+    (`repr(Rust)`에서는 필드 순서가 보장되지 않아 lo/hi가 뒤바뀔 수 있다). 자연 정렬
+    (8-byte alignment, 총 16 bytes)이며 `lo`가 첫 8-byte lane, `hi`가 두 번째 lane이다.
+    이 전제 하에서만 `u128`과 동일하게 두 레지스터로 매핑된다(스파이크의 `--emit=asm`
+    검증도 `#[repr(C)]` 구조체로 수행했다).
   - Cranelift 측: `Signature { call_conv: ir::CallConv::SystemV,
     params: [AbiParam(I64), AbiParam(I64)], returns: [AbiParam(I64), AbiParam(I64)] }`.
     호출 심볼은 `Linkage::Import`로 선언하고 `JITBuilder::symbol(name, ptr)`로 주입한다.
@@ -1770,3 +1774,9 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   SystemV로 바뀌면 함께 전환 대상이다. JIT hidden result pointer는 16-byte word로
   widened되고 tag 2 bail 의미는 유지한다. `.unbc`/`Op`는 runtime 값을 인코딩하지
   않으므로 변경이 없다.
+- **plain-build 엔트리 심볼 / standalone 드라이버 (별도 명시 결정 필요)**: `un_main` 등
+  plain-build 엔트리 심볼과 이를 호출하는 standalone 드라이버는 현재 Windows fastcall
+  경로에 있다. 값 운반 심볼만 SystemV로 바꾸고 엔트리는 그대로 두면 call conv가 섞여
+  깨진다. 따라서 엔트리 심볼과 드라이버의 calling convention도 **명시적으로 결정**해야
+  하며(전환하든 유지하든 그 이유를 기록), 미결정 상태로 값 ABI 전환을 승격하지 않는다.
+  Task 4/7/8은 이 결정을 각자 게이트에 반영한다.
