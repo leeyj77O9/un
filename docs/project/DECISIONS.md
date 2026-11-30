@@ -1847,3 +1847,51 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   `cargo test --release --workspace` 전부 통과, `scripts/exe-diff.ps1` 78/0
   (클래스·클로저·모듈·예외 포함 plain exe가 `un run`과 byte-identical),
   `scripts/obj-demo.ps1`의 `un obj` → 링크 → 실행이 `fib = 55`로 통과.
+
+## D-109 | 바이트코드 JIT 호출 경계의 128비트 인자·결과와 태그 재유도 | Accepted
+
+- **배경**: Task 5에서 host→JIT 인자와 hidden result slot을 모두 128비트로
+  넓힌다. `jit_cache.rs`는 `TAG_NONE=5`였으나 NRT `Value128`는 `TAG_NONE=4`,
+  `TAG_ERR=5`를 이미 쓰고 tag 2는 JIT bail 전용으로 생성자가 없다. 두 표가
+  조용히 충돌하면 bail이 사용자 가시 오류로 바뀌는 correctness 결함이다.
+  Task 5 brief의 "import from `nrt::value`" 지시와 pre-flight ruling이
+  충돌하므로 controller ruling을 우선한다.
+
+- **결정 (verbatim)**:
+  > `unvm`의 `jit_cache.rs`는 `nrt::value`에서 상수를 import하지 않고 **`i64`
+  > 값을 복제**한다. `nrt`는 staticlib이고 `unvm`은 그에 대한 Rust 의존성이
+  > 없어 import는 컴파일되지 않으며 새 crate 추가도 금지된다. 양쪽 파일에
+  > 상호 참조 주석을 두고,
+  > `jit_cache::jit_tag_table_matches_value128_and_reserves_bail` 테스트가
+  > 모든 값과 reserved slot을 high-fix한다. brief의 "import from
+  > `nrt::value`" 문구는 이 ruling으로 대체한다.
+  >
+  > 태그 매핑 (JIT `jit_cache.rs` ↔ NRT `value.rs`):
+  >
+  > | tag | JIT | NRT | payload |
+  > |---|---|---|---|
+  > | 0 | `TAG_INT` | `TAG_INT` | 전체 `i64` |
+  > | 1 | `TAG_FLOAT` | `TAG_FLOAT` | `f64` 비트 그대로 |
+  > | 2 | `TAG_BAIL` (예약, 생성자 없음) | 예약 | 없음 — 인터프리터 재실행 신호 |
+  > | 3 | `TAG_BOOL` | `TAG_BOOL` | 0 / 1 |
+  > | 4 | `TAG_NONE` (기존 5에서 변경) | `TAG_NONE` | 없음 |
+  > | 5 | `TAG_ERR` (신규, JIT 결과 아님) | `TAG_ERR` | 힙 에러 핸들 |
+  > | 6 | `TAG_INTLIST` = `TAG_PTR` | `TAG_PTR` | IntVec 핸들 / 클래스 receiver |
+  > | 7 | 예약 | 예약 | — |
+  >
+  > hidden result slot은 `[tag @ 0, payload @ 8]`의 16바이트 `JitResultWord`
+  > 한 단어다 (기존 `[value @ 0, tag @ 8]`와 lane 순서가 반대). host→JIT
+  > 인자도 각각 2개의 I64 lane `(tag, payload)`이며 `ArgKind::tag_lane`이
+  > tag lane을 유도한다(Unsafe 핸들/`Unbc` → `TAG_PTR`). 호출 규약은
+  > `extern "sysv64"` / `CallConv::SystemV`다. `param_tags`의 두 비트 공간
+  > (unsafe mask low bits, Float/Bool high bits), `MAX_ARITY`, eligibility와
+  > bail 의미는 그대로 유지한다.
+
+- **bail 불변식**: tag 2는 여전히 "전체 proto를 pristine 인자로 인터프리터에서
+  다시 실행"을 뜻하며 사용자 가시 오류로 바뀌지 않는다. `jit_cache::clear()`는
+  기존 네 실행 경계에서만 호출한다.
+
+- **검증 (Task 5)**: `vm::tests` 2건(16바이트 slot + 강제 tag 2 결과의
+  byte-identical 재실행), `differential` 102/0, `UV_JIT=2` strict canary 5/5
+  exit 0, `unbc-roundtrip -IncludeNegative` 51/51 + 42 identical,
+  `cargo test --release --workspace` 498 passed, build 0 errors/0 warnings.

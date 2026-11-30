@@ -6,18 +6,69 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-pub const TAG_INT: i64 = 0;
-pub const TAG_FLOAT: i64 = 1;
-pub const TAG_BAIL: i64 = 2;
-pub const TAG_BOOL: i64 = 3;
-pub const TAG_NONE: i64 = 5;
-pub const TAG_INTLIST: i64 = 6;
+/// JIT view of the `Value128` tag table. These values are intentionally
+/// duplicated from `rust/nrt/src/value.rs`: `nrt` is a `staticlib` and `unvm`
+/// has no Rust dependency on it (D-109 in `docs/project/DECISIONS.md`). Keep
+/// both tables in lockstep by hand. Tag 2 is reserved here and has no
+/// `Value128` constructor: it means "bail -> re-run in the interpreter", never
+/// a materialized value and never a user-visible error.
+pub const TAG_INT: i64 = 0;     // Value128::int      — payload: full i64
+pub const TAG_FLOAT: i64 = 1;   // Value128::float    — payload: exact f64 bits
+pub const TAG_BAIL: i64 = 2;    // reserved JIT-only sentinel
+pub const TAG_BOOL: i64 = 3;    // Value128::boolean  — payload: 0 / 1
+pub const TAG_NONE: i64 = 4;    // Value128::none     — was 5; collided with TAG_ERR
+pub const TAG_ERR: i64 = 5;     // Value128::err      — heap error handle, never a JIT result
+pub const TAG_INTLIST: i64 = 6; // Value128::ptr      — IntVec handle (NRT TAG_PTR)
+pub const TAG_PTR: i64 = TAG_INTLIST;
 
-/// Layout of the 16-byte hidden-pointer result slot every JIT entry writes:
-/// `[ value @ RESULT_VALUE_OFFSET, tag @ RESULT_TAG_OFFSET ]`.
-/// Kept in lockstep with `vm::jit_call`'s `[i64; 2]` out buffer.
-pub const RESULT_VALUE_OFFSET: i32 = 0;
-pub const RESULT_TAG_OFFSET: i32 = 8;
+/// One 128-bit word written through the hidden result pointer and one 128-bit
+/// host -> JIT argument. `lo` is the tag lane, `hi` the 64-bit payload, in the
+/// same order as `Value128` (D-106: two I64 lanes, RDI/RSI under SystemV).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JitResultWord {
+    pub lo: i64,
+    pub hi: i64,
+}
+
+impl JitResultWord {
+    pub const fn new(tag: i64, payload: i64) -> Self {
+        Self { lo: tag, hi: payload }
+    }
+
+    /// The canonical forced-bail result: tag 2 with a zero payload.
+    pub const fn bail() -> Self {
+        Self::new(TAG_BAIL, 0)
+    }
+
+    pub const fn tag(&self) -> i64 {
+        self.lo
+    }
+
+    pub const fn payload(&self) -> i64 {
+        self.hi
+    }
+}
+
+/// One 128-bit host -> JIT argument; the lane order matches [`JitResultWord`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JitArg {
+    pub tag: i64,
+    pub payload: i64,
+}
+
+impl JitArg {
+    /// Encode an argument's payload lane using its statically known kind.
+    pub const fn from_kind(kind: ArgKind, payload: i64) -> Self {
+        Self { tag: kind.tag_lane(), payload }
+    }
+}
+
+/// Byte offsets into the 16-byte hidden result slot. Kept in lockstep with
+/// `vm::jit_call`'s `[i64; 2]` out buffer and every JIT-side store.
+pub const RESULT_TAG_OFFSET: i32 = 0;
+pub const RESULT_VALUE_OFFSET: i32 = 8; // the payload lane
 
 /// Return-kind *bits* used by `jit_bc::ret_kinds` to describe which runtime
 /// tags a callee may produce. These are bit flags, not tags: a proto that can
@@ -65,6 +116,20 @@ pub enum ArgKind {
     Int,
     Float,
     Bool,
+}
+
+impl ArgKind {
+    /// Tag lane for a 128-bit argument of this kind. `Unbc` is the bytecode
+    /// JIT's opaque handle (an IntVec handle or a class-method receiver), so
+    /// it travels as a heap pointer just like NRT `Value128::ptr`.
+    pub const fn tag_lane(self) -> i64 {
+        match self {
+            ArgKind::Unbc => TAG_PTR,
+            ArgKind::Int => TAG_INT,
+            ArgKind::Float => TAG_FLOAT,
+            ArgKind::Bool => TAG_BOOL,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -254,6 +319,30 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-109: the duplicated JIT tag table must stay collision-free with
+    /// `rust/nrt/src/value.rs`. Pin every value and the reserved bail slot so
+    /// a silent renumbering cannot corrupt bail semantics.
+    #[test]
+    fn jit_tag_table_matches_value128_and_reserves_bail() {
+        assert_eq!(
+            (TAG_INT, TAG_FLOAT, TAG_BAIL, TAG_BOOL, TAG_NONE, TAG_ERR, TAG_PTR),
+            (0, 1, 2, 3, 4, 5, 6)
+        );
+        let materialized = [TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_NONE, TAG_ERR, TAG_PTR];
+        for (i, a) in materialized.iter().enumerate() {
+            assert!(*a >= 0 && *a < 8, "tag {a} does not fit the 3-bit field");
+            for b in materialized.iter().skip(i + 1) {
+                assert_ne!(a, b, "two constructors share a tag");
+            }
+            assert_ne!(*a, TAG_BAIL, "bail must never be a materialized tag");
+        }
+        assert_eq!(std::mem::size_of::<JitResultWord>(), 16);
+        assert_eq!(std::mem::size_of::<JitArg>(), 16);
+        assert_eq!(JitResultWord::bail().tag(), TAG_BAIL);
+        assert_eq!(ArgKind::Int.tag_lane(), TAG_INT);
+        assert_eq!(ArgKind::Unbc.tag_lane(), TAG_PTR);
+    }
 
     #[test]
     fn bytecode_entries_register_and_clear() {

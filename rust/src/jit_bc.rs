@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::ir::{AbiParam, BlockArg, InstBuilder, Value, types};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::ir::Block;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -534,10 +535,15 @@ fn register_eligible_inner(program: &Program, program_id: u64) {
             None => continue,
         };
         let mut sig = module.make_signature();
-        sig.params.push(AbiParam::new(types::I64));
-        sig.params.push(AbiParam::new(types::I64));
+        // Host <-> bytecode-JIT boundary (D-106/D-109): two I64 lanes per
+        // argument (tag, payload), SystemV so `vm::jit_call`'s
+        // `extern "sysv64"` fn pointers agree with generated code.
+        sig.call_conv = CallConv::SystemV;
+        sig.params.push(AbiParam::new(types::I64)); // hidden result pointer
+        sig.params.push(AbiParam::new(types::I64)); // param_tags (unsafe mask)
         for _ in 0..arity {
-            sig.params.push(AbiParam::new(types::I64));
+            sig.params.push(AbiParam::new(types::I64)); // tag lane
+            sig.params.push(AbiParam::new(types::I64)); // payload lane
         }
         sigs.insert(idx, sig);
         match module.declare_function(
@@ -676,11 +682,11 @@ fn register_eligible_inner(program: &Program, program_id: u64) {
 }
 
 /// Mismatch-path style used by [`Tr::emit_check_callee_result`].
-/// The two call sites historically wrote `TAG_BAIL` through different (but
+/// The two call sites historically wrote the bail word through different (but
 /// equivalent) helpers; keep the distinction so each site stays recognizable.
 #[derive(Clone, Copy)]
 enum CalleeBail {
-    /// Write the `(0, TAG_BAIL)` pair via `emit_return_pair` (user-call site).
+    /// Write the `(TAG_BAIL, 0)` word via `emit_return_pair` (user-call site).
     ReturnPair,
     /// Write it via `emit_bail_exit` (class-method-call site).
     BailExit,
@@ -875,19 +881,27 @@ impl<'a> Tr<'a> {
         }
         let hp = builder.use_var(self.hp_var);
         let mut tags = builder.ins().iconst(types::I64, 0);
+        let int_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_INT);
+        let ptr_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_PTR);
+        let mut tag_lanes: Vec<Value> = Vec::with_capacity(argc);
+        let mut payloads: Vec<Value> = Vec::with_capacity(argc);
         for k in 0..argc {
             let r = callee_reg + 1 + k;
             if self.intlist_regs.contains_key(&r) || self.param_idx.contains_key(&r) {
                 let bit = builder.ins().iconst(types::I64, 1i64 << k);
                 tags = builder.ins().bor(tags, bit);
+                tag_lanes.push(ptr_tag);
+            } else {
+                tag_lanes.push(int_tag);
             }
+            payloads.push(builder.use_var(self.rv_i64(r)));
         }
-        let mut arg_vals: Vec<Value> = Vec::with_capacity(argc + 2);
+        let mut arg_vals: Vec<Value> = Vec::with_capacity(argc * 2 + 2);
         arg_vals.push(hp);
         arg_vals.push(tags);
         for k in 0..argc {
-            let r = callee_reg + 1 + k;
-            arg_vals.push(builder.use_var(self.rv_i64(r)));
+            arg_vals.push(tag_lanes[k]);
+            arg_vals.push(payloads[k]);
         }
         let func_id = *self.decls.get(&proto_index)?;
         let callee_kind = self.ret_kinds.get(&proto_index).copied().unwrap_or(RET_INT);
@@ -1027,6 +1041,14 @@ impl<'a> Tr<'a> {
         let hp = builder.use_var(self.hp_var);
         let recv = builder.use_var(self.rv_i64(recv_reg));
         let mut tags = builder.ins().iconst(types::I64, 0);
+        let int_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_INT);
+        let ptr_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_PTR);
+        // Slot 0 is the receiver: a raw instance pointer, so its tag lane
+        // is TAG_PTR and its payload is the existing receiver register.
+        let mut tag_lanes: Vec<Value> = Vec::with_capacity(argc + 1);
+        let mut payloads: Vec<Value> = Vec::with_capacity(argc + 1);
+        tag_lanes.push(ptr_tag);
+        payloads.push(recv);
         for k in 0..argc {
             let r = ins.b as usize + 1 + k;
             if self.intlist_regs.contains_key(&r) || self.param_idx.contains_key(&r) {
@@ -1036,14 +1058,18 @@ impl<'a> Tr<'a> {
                     1i64 << (k + PARAM_MASK_UNSAFE_SHIFT),
                 );
                 tags = builder.ins().bor(tags, bit);
+                tag_lanes.push(ptr_tag);
+            } else {
+                tag_lanes.push(int_tag);
             }
+            payloads.push(builder.use_var(self.rv_i64(r)));
         }
-        let mut arg_vals: Vec<Value> = Vec::with_capacity(argc + 3);
+        let mut arg_vals: Vec<Value> = Vec::with_capacity(argc * 2 + 3);
         arg_vals.push(hp);
         arg_vals.push(tags);
-        arg_vals.push(recv);
-        for k in 0..argc {
-            arg_vals.push(builder.use_var(self.rv_i64(ins.b as usize + 1 + k)));
+        for k in 0..=argc {
+            arg_vals.push(tag_lanes[k]);
+            arg_vals.push(payloads[k]);
         }
         builder.ins().call(func_ref, &arg_vals);
         let pure_kind = callee_kind & (RET_INT | RET_FLOAT | RET_BOOL | RET_INTLIST);
@@ -1417,10 +1443,12 @@ impl<'a> Tr<'a> {
     /// Validate a callee's hidden-pointer result against its static `RET_*`
     /// kind, branch to a bail path on mismatch, and return the loaded value.
     ///
-    /// This is the single home for the `.tag` match + hidden-pointer loads +
-    /// bail branch formerly duplicated at the user-call and class-method-call
-    /// sites. `callee_kind` is still consumed by each caller for post-call
-    /// register metadata; only the *validation* is shared here.
+    /// This is the single home for the `.tag` lane match + hidden-pointer
+    /// loads + bail branch formerly duplicated at the user-call and
+    /// class-method-call sites. The hidden slot is one 128-bit word: tag at
+    /// `RESULT_TAG_OFFSET` (lane 0), payload at `RESULT_VALUE_OFFSET` (lane 1).
+    /// `callee_kind` is still consumed by each caller for post-call register
+    /// metadata; only the *validation* is shared here.
     fn emit_check_callee_result(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -1436,17 +1464,17 @@ impl<'a> Tr<'a> {
             }
             return None;
         };
-        let val = builder.ins().load(
-            types::I64,
-            cranelift_codegen::ir::MemFlagsData::new(),
-            hp,
-            RESULT_VALUE_OFFSET,
-        );
         let tag = builder.ins().load(
             types::I64,
             cranelift_codegen::ir::MemFlagsData::new(),
             hp,
             RESULT_TAG_OFFSET,
+        );
+        let val = builder.ins().load(
+            types::I64,
+            cranelift_codegen::ir::MemFlagsData::new(),
+            hp,
+            RESULT_VALUE_OFFSET,
         );
         let is_expected = if int_or_vec {
             let int_tag_v = builder.ins().iconst(types::I64, crate::jit_cache::TAG_INT);
@@ -1489,8 +1517,8 @@ impl<'a> Tr<'a> {
         let hp = builder.use_var(self.hp_var);
         let zero = builder.ins().iconst(types::I64, 0);
         let two = builder.ins().iconst(types::I64, crate::jit_cache::TAG_BAIL);
-        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero, hp, RESULT_VALUE_OFFSET);
         builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), two, hp, RESULT_TAG_OFFSET);
+        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero, hp, RESULT_VALUE_OFFSET);
         builder.ins().return_(&[]);
         self.terminated = true;
     }
@@ -1520,8 +1548,8 @@ impl<'a> Tr<'a> {
         }
         self.emit_int_cleanup(builder, keep_all_intlist);
         let hp = builder.use_var(self.hp_var);
-        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), bits, hp, RESULT_VALUE_OFFSET);
         builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), tag, hp, RESULT_TAG_OFFSET);
+        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), bits, hp, RESULT_VALUE_OFFSET);
         builder.ins().return_(&[]);
          self.terminated = true;
     }
@@ -1661,8 +1689,8 @@ impl<'a> Tr<'a> {
             let hp = builder.use_var(self.hp_var);
             let zero = builder.ins().iconst(types::I64, 0);
             let two = builder.ins().iconst(types::I64, crate::jit_cache::TAG_BAIL);
-            builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero, hp, RESULT_VALUE_OFFSET);
             builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), two, hp, RESULT_TAG_OFFSET);
+            builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero, hp, RESULT_VALUE_OFFSET);
             builder.ins().return_(&[]);
             self.terminated = true;
         }
@@ -4018,8 +4046,8 @@ pub fn emit_fallback_stub_in_module(
     builder.seal_block(entry);
     let zero = builder.ins().iconst(types::I64, 0);
     let two = builder.ins().iconst(types::I64, crate::jit_cache::TAG_BAIL);
-    builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero, hp_in, RESULT_VALUE_OFFSET);
     builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), two, hp_in, RESULT_TAG_OFFSET);
+    builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero, hp_in, RESULT_VALUE_OFFSET);
     builder.ins().return_(&[]);
     builder.seal_all_blocks();
     builder.finalize(module.target_config());
@@ -4184,8 +4212,46 @@ fn emit_fn_in_module(
     builder.def_var(hp_var, hidden_ptr);
     let tags_var = builder.declare_var(types::I64);
     builder.def_var(tags_var, incoming_tags);
-    for (i, v) in incoming.iter().enumerate().skip(2) {
-        builder.def_var(vars[i - 2], *v);
+    // Two I64 lanes per argument: [2 + 2*k] is the tag, [3 + 2*k] the
+    // payload. Only the payload enters the existing I64 register vars.
+    for k in 0..arity {
+        builder.def_var(vars[k], incoming[3 + 2 * k]);
+    }
+    // Re-derived arg contract: a handle argument (unsafe bit set, or the
+    // class-method receiver in slot 0) must carry TAG_PTR; every other
+    // argument must carry TAG_INT. A mismatch bails to the interpreter on
+    // pristine arguments — it is never surfaced as a user error.
+    {
+        let t = builder.use_var(tags_var);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let ptr_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_PTR);
+        let int_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_INT);
+        let mut invalid = builder.ins().icmp(IntCC::Equal, zero, zero); // I8 false
+        for k in 0..arity {
+            if is_class && k == 0 {
+                let bad = builder.ins().icmp(IntCC::NotEqual, incoming[2], ptr_tag);
+                invalid = builder.ins().bor(invalid, bad);
+                continue;
+            }
+            let bit = builder.ins().iconst(types::I64, 1i64 << k);
+            let flagged = builder.ins().band(t, bit);
+            let is_ptr = builder.ins().icmp(IntCC::NotEqual, flagged, zero);
+            let expected = builder.ins().select(is_ptr, ptr_tag, int_tag);
+            let bad = builder.ins().icmp(IntCC::NotEqual, incoming[2 + 2 * k], expected);
+            invalid = builder.ins().bor(invalid, bad);
+        }
+        let bail_blk = builder.create_block();
+        let cont_blk = builder.create_block();
+        builder.ins().brif(invalid, bail_blk, &[], cont_blk, &[]);
+        builder.seal_block(bail_blk);
+        builder.seal_block(cont_blk);
+        builder.switch_to_block(bail_blk);
+        let bail_tag = builder.ins().iconst(types::I64, crate::jit_cache::TAG_BAIL);
+        let bail_payload = builder.ins().iconst(types::I64, 0);
+        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), bail_tag, hidden_ptr, RESULT_TAG_OFFSET);
+        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), bail_payload, hidden_ptr, RESULT_VALUE_OFFSET);
+        builder.ins().return_(&[]);
+        builder.switch_to_block(cont_blk);
     }
     if unsafe_param_mask != 0 {
         let t = builder.use_var(tags_var);
@@ -4201,15 +4267,16 @@ fn emit_fn_in_module(
         builder.switch_to_block(bail_blk);
         let zero2 = builder.ins().iconst(types::I64, 0);
         let two = builder.ins().iconst(types::I64, crate::jit_cache::TAG_BAIL);
-        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero2, hidden_ptr, RESULT_VALUE_OFFSET);
         builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), two, hidden_ptr, RESULT_TAG_OFFSET);
+        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero2, hidden_ptr, RESULT_VALUE_OFFSET);
         builder.ins().return_(&[]);
         builder.switch_to_block(cont_blk);
     }
     let zero = builder.ins().iconst(types::I64, 0);
     for i in arity..vars.len() {
         if is_class && i == arity {
-            builder.def_var(vars[i], incoming[2]);
+            // Receiver payload lane (the tag lane is incoming[2]).
+            builder.def_var(vars[i], incoming[3]);
             continue;
         }
         builder.def_var(vars[i], zero);
@@ -4253,8 +4320,8 @@ fn emit_fn_in_module(
         builder.switch_to_block(bail_entry_blk);
         let zero_e = builder.ins().iconst(types::I64, 0);
         let two_e = builder.ins().iconst(types::I64, crate::jit_cache::TAG_BAIL);
-        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero_e, hidden_ptr, RESULT_VALUE_OFFSET);
         builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), two_e, hidden_ptr, RESULT_TAG_OFFSET);
+        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), zero_e, hidden_ptr, RESULT_VALUE_OFFSET);
         builder.ins().return_(&[]);
         entry_blk = cont_entry_blk;
     } else {

@@ -2470,51 +2470,70 @@ impl VM {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnJitResult {
     pub(crate) value: i64,
     pub(crate) tag: i64,
 }
 
+impl UnJitResult {
+    /// Decode the 16-byte hidden result word: tag in lane 0, payload in lane 1.
+    pub(crate) fn from_word(word: crate::jit_cache::JitResultWord) -> Self {
+        Self { tag: word.tag(), value: word.payload() }
+    }
+
+    /// Tag 2 is a control-flow signal: the caller re-runs the whole proto in
+    /// the interpreter on pristine arguments. It is never a user-visible
+    /// error and never a materialized value (D-109).
+    pub(crate) fn is_bail(&self) -> bool {
+        self.tag == crate::jit_cache::TAG_BAIL
+    }
+}
+
+/// Call a bytecode-JIT entry with 128-bit arguments and a 128-bit hidden
+/// result word. On `x86_64-pc-windows-gnu` this boundary is
+/// `extern "sysv64"` / Cranelift `CallConv::SystemV` (D-106): every
+/// [`crate::jit_cache::JitArg`] occupies two I64 lanes `(tag, payload)` and
+/// the hidden pointer addresses a 16-byte word with the same lane order.
 pub(crate) fn jit_call(
     entry: crate::jit_cache::JitEntry,
-    ints: &[i64],
+    args: &[crate::jit_cache::JitArg],
     param_tags: i64,
 ) -> UnJitResult {
-    assert!(ints.len() == entry.arity as usize);
+    assert!(args.len() == entry.arity as usize);
     crate::jit_cache::JIT_NATIVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp_mark = crate::runtime::int_class::temp_mark();
-    type F0 = unsafe extern "C" fn(*mut i64, i64);
-    type F1 = unsafe extern "C" fn(*mut i64, i64, i64);
-    type F2 = unsafe extern "C" fn(*mut i64, i64, i64, i64);
-    type F3 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64);
-    type F4 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64);
-    type F5 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64);
-    type F6 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64);
-    type F7 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64);
-    type F8 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
-    type F9 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
-    type F10 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    type F0 = unsafe extern "sysv64" fn(*mut i64, i64);
+    type F1 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64);
+    type F2 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64);
+    type F3 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64);
+    type F4 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    type F5 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    type F6 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    type F7 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    type F8 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    type F9 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    type F10 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
     let mut out = [0i64; 2];
     let ptr = out.as_mut_ptr();
     unsafe {
-        match ints.len() {
+        match args.len() {
             0 => std::mem::transmute::<*const u8, F0>(entry.ptr)(ptr, param_tags),
-            1 => std::mem::transmute::<*const u8, F1>(entry.ptr)(ptr, param_tags, ints[0]),
-            2 => std::mem::transmute::<*const u8, F2>(entry.ptr)(ptr, param_tags, ints[0], ints[1]),
-            3 => std::mem::transmute::<*const u8, F3>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2]),
-            4 => std::mem::transmute::<*const u8, F4>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2], ints[3]),
-            5 => std::mem::transmute::<*const u8, F5>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2], ints[3], ints[4]),
-            6 => std::mem::transmute::<*const u8, F6>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2], ints[3], ints[4], ints[5]),
-            7 => std::mem::transmute::<*const u8, F7>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6]),
-            8 => std::mem::transmute::<*const u8, F8>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7]),
-            9 => std::mem::transmute::<*const u8, F9>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7], ints[8]),
-            10 => std::mem::transmute::<*const u8, F10>(entry.ptr)(ptr, param_tags, ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7], ints[8], ints[9]),
+            1 => std::mem::transmute::<*const u8, F1>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload),
+            2 => std::mem::transmute::<*const u8, F2>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload),
+            3 => std::mem::transmute::<*const u8, F3>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload),
+            4 => std::mem::transmute::<*const u8, F4>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload, args[3].tag, args[3].payload),
+            5 => std::mem::transmute::<*const u8, F5>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload, args[3].tag, args[3].payload, args[4].tag, args[4].payload),
+            6 => std::mem::transmute::<*const u8, F6>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload, args[3].tag, args[3].payload, args[4].tag, args[4].payload, args[5].tag, args[5].payload),
+            7 => std::mem::transmute::<*const u8, F7>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload, args[3].tag, args[3].payload, args[4].tag, args[4].payload, args[5].tag, args[5].payload, args[6].tag, args[6].payload),
+            8 => std::mem::transmute::<*const u8, F8>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload, args[3].tag, args[3].payload, args[4].tag, args[4].payload, args[5].tag, args[5].payload, args[6].tag, args[6].payload, args[7].tag, args[7].payload),
+            9 => std::mem::transmute::<*const u8, F9>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload, args[3].tag, args[3].payload, args[4].tag, args[4].payload, args[5].tag, args[5].payload, args[6].tag, args[6].payload, args[7].tag, args[7].payload, args[8].tag, args[8].payload),
+            10 => std::mem::transmute::<*const u8, F10>(entry.ptr)(ptr, param_tags, args[0].tag, args[0].payload, args[1].tag, args[1].payload, args[2].tag, args[2].payload, args[3].tag, args[3].payload, args[4].tag, args[4].payload, args[5].tag, args[5].payload, args[6].tag, args[6].payload, args[7].tag, args[7].payload, args[8].tag, args[8].payload, args[9].tag, args[9].payload),
             _ => unreachable!("jit_call with more than 10 args"),
         }
     }
     crate::runtime::int_class::temp_truncate(temp_mark);
-    UnJitResult { value: out[0], tag: out[1] }
+    UnJitResult::from_word(crate::jit_cache::JitResultWord { lo: out[0], hi: out[1] })
 }
 
 thread_local! {

@@ -5,7 +5,9 @@ use crate::bytecode::Program;
 use crate::runtime::function::Args;
 use crate::runtime::obj::{self, Obj};
 
-/// Convert the scalar tags of a `(value, tag)` JIT result into an `Obj`.
+/// Decode the 128-bit hidden result word (`tag` lane, `payload` lane) into an
+/// `Obj`. `TAG_BAIL` and unknown tags return `None`, which tells the caller to
+/// re-run the whole proto in the interpreter — never a user-visible error.
 ///
 /// `TAG_INTLIST` is delegated to `on_intlist`: the caller decides whether to
 /// snapshot and free the returned handle (and may reuse a borrowed argument's
@@ -59,7 +61,10 @@ pub(crate) fn try_call_jit(
         }
     };
     let entry = entry?;
-    let mut ints = Vec::with_capacity(args.values.len() + if is_class_method { 1 } else { 0 });
+    // Every argument crosses host -> JIT as one 128-bit word (tag lane,
+    // payload lane). `ArgKind` derives the tag lane; the payload is the same
+    // i64 the interpreter used to pass as a bare scalar.
+    let mut jit_args = Vec::with_capacity(args.values.len() + if is_class_method { 1 } else { 0 });
     // Low bits `1 << pos` mark handle-valued (unsafe) parameters and are read
     // by `jit_bc`'s unsafe-param mask. For class methods `pos` already includes
     // the receiver slot (`PARAM_MASK_UNSAFE_SHIFT`). Float/Bool tags occupy the
@@ -76,29 +81,41 @@ pub(crate) fn try_call_jit(
         let Some(receiver) = bound_receiver else {
             return None;
         };
-        ints.push(Rc::as_ptr(&receiver) as i64);
+        jit_args.push(crate::jit_cache::JitArg::from_kind(
+            crate::jit_cache::ArgKind::Unbc,
+            Rc::as_ptr(&receiver) as i64,
+        ));
     }
     for arg in &args.values {
-        let pos = ints.len();
+        let pos = jit_args.len();
         match obj::payload(arg) {
             crate::runtime::obj::Payload::Int(v) => {
                 if v >= crate::runtime::int_list::id_base() {
                     return None;
                 }
-                ints.push(v);
+                jit_args.push(crate::jit_cache::JitArg::from_kind(
+                    crate::jit_cache::ArgKind::Int,
+                    v,
+                ));
             }
             crate::runtime::obj::Payload::List(_) => {
                 match crate::runtime::int_list::materialize_nested(arg) {
                     Some(handle) => {
                         param_tags |= 1i64 << pos;
                         list_args.push((arg.clone(), handle));
-                        ints.push(handle);
+                        jit_args.push(crate::jit_cache::JitArg::from_kind(
+                            crate::jit_cache::ArgKind::Unbc,
+                            handle,
+                        ));
                     }
                     None => match crate::runtime::int_list::materialize(arg) {
                         Some(handle) => {
                             param_tags |= 1i64 << pos;
                             list_args.push((arg.clone(), handle));
-                            ints.push(handle);
+                            jit_args.push(crate::jit_cache::JitArg::from_kind(
+                                crate::jit_cache::ArgKind::Unbc,
+                                handle,
+                            ));
                         }
                         None => {
                             drain(list_args);
@@ -113,14 +130,14 @@ pub(crate) fn try_call_jit(
             }
         }
     }
-    if ints.len() != entry.arity as usize {
+    if jit_args.len() != entry.arity as usize {
         drain(list_args);
         return None;
     }
 
-    let res = crate::vm::jit_call(entry, &ints, param_tags);
+    let res = crate::vm::jit_call(entry, &jit_args, param_tags);
     let mut returned_arg_identity: Option<Obj> = None;
-    if res.tag != crate::jit_cache::TAG_BAIL && !list_args.is_empty() {
+    if !res.is_bail() && !list_args.is_empty() {
         let all_ok = list_args
             .iter()
             .all(|(_, handle)| crate::runtime::int_list::snapshot(*handle).is_some());

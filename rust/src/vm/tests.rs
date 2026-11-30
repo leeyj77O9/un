@@ -583,3 +583,138 @@ fn ordinary_generic_still_compiles_unchanged() {
         "42\n",
     );
 }
+
+/// Review Focus 5: the hidden result pointer is one 128-bit word, not a
+/// legacy `(value, tag)` pair. The tag owns the low lane, the payload the
+/// high lane. Literal offsets/values are used on purpose — importing the
+/// constants under test would let a stale lane order pass this assertion.
+#[test]
+fn jit_hidden_result_slot_is_a_16_byte_tagged_word() {
+    assert_eq!(crate::jit_cache::RESULT_TAG_OFFSET, 0, "tag must own lane 0");
+    assert_eq!(crate::jit_cache::RESULT_VALUE_OFFSET, 8, "payload must own lane 1");
+    let slot_bytes = (crate::jit_cache::RESULT_VALUE_OFFSET + 8) as usize;
+    assert_eq!(slot_bytes, 16, "hidden result slot must be 16 bytes");
+    assert_eq!(
+        std::mem::size_of::<crate::jit_cache::JitResultWord>(),
+        16,
+        "the typed result word must be one 128-bit value"
+    );
+    assert_eq!(
+        crate::jit_cache::JitResultWord::bail().tag(),
+        crate::jit_cache::TAG_BAIL
+    );
+}
+
+/// Generate a one-function JIT module whose entry writes the canonical
+/// 128-bit bail word (`lo = TAG_BAIL`, `hi = 0`) into the hidden result
+/// pointer. Literal offsets 0 and 8 encode the Value128 lane order directly;
+/// this is a test oracle, so it must not borrow the offsets it verifies.
+#[cfg(test)]
+fn register_bail_stub(program_id: u64, proto_index: u32) {
+    use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, UserFuncName, types};
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_codegen::settings;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_jit::{JITBuilder, JITModule};
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+    use cranelift_native::builder as native_builder;
+
+    let native = native_builder().expect("native backend");
+    let flag_builder = settings::builder();
+    let isa = native.finish(settings::Flags::new(flag_builder)).expect("isa");
+    let builder = JITBuilder::with_isa(isa, default_libcall_names());
+    let mut module = JITModule::new(builder);
+
+    let mut sig = module.make_signature();
+    // Match the host's JIT boundary convention for the layout under test:
+    // the legacy (value@0, tag@8) word used the platform default on Windows
+    // (fastcall), while the widened word uses SystemV (D-106/D-109). The
+    // stores below always use the *new* lane order, so this oracle fails
+    // cleanly against the legacy decoder instead of trampling a register.
+    sig.call_conv = if crate::jit_cache::RESULT_TAG_OFFSET == 0 {
+        CallConv::SystemV
+    } else {
+        CallConv::WindowsFastcall
+    };
+    sig.params.push(AbiParam::new(types::I64)); // hidden result pointer
+    sig.params.push(AbiParam::new(types::I64)); // param_tags
+    let fid = module
+        .declare_function("jit_test_bail_stub", Linkage::Export, &sig)
+        .expect("declare bail stub");
+
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = UserFuncName::user(0, fid.as_u32());
+    let mut func_ctx = FunctionBuilderContext::new();
+    let mut fb = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+    let block = fb.create_block();
+    fb.append_block_params_for_function_params(block);
+    let hidden_ptr = fb.block_params(block)[0];
+    fb.switch_to_block(block);
+    fb.seal_block(block);
+    let tag = fb.ins().iconst(types::I64, crate::jit_cache::TAG_BAIL);
+    let payload = fb.ins().iconst(types::I64, 0);
+    fb.ins().store(MemFlagsData::new(), tag, hidden_ptr, 0);
+    fb.ins().store(MemFlagsData::new(), payload, hidden_ptr, 8);
+    fb.ins().return_(&[]);
+    fb.seal_all_blocks();
+    fb.finalize(module.target_config());
+    module.define_function(fid, &mut ctx).expect("define bail stub");
+    module.finalize_definitions().expect("finalize bail stub");
+    let ptr = module.get_finalized_function(fid) as *const u8;
+
+    crate::jit_cache::register_jit_entry(
+        program_id,
+        proto_index,
+        crate::jit_cache::JitEntry {
+            ptr,
+            arity: 0,
+            arg_kinds: Vec::new(),
+        },
+    );
+    // Keep the JITModule (and therefore the executable memory) alive.
+    crate::jit_cache::stash_module(program_id, module);
+}
+
+/// Review Focus 5: a forced tag-2 result must send the whole proto back
+/// through the interpreter, producing byte-identical stdout. A tag-2 result
+/// is never surfaced as a user-visible error.
+#[test]
+fn a_forced_tag2_result_reruns_the_proto_in_the_interpreter() {
+    native::init(".");
+    world::log_clear();
+    let text = "use io\nfn answer()\n    -> 7\nio.write(\"answer\", answer())\n";
+    let (program, source) = compile_text(text);
+    let program_id = program.id;
+    let proto_index = program
+        .protos
+        .iter()
+        .position(|p| program.names.get(p.name).is_some_and(|n| n == "answer"))
+        .expect("answer proto");
+    let mut vm = VM::new(program, source).expect("vm");
+    let outcome = vm.run();
+    assert!(matches!(outcome, Outcome::Value(_)));
+    let baseline = world::log_text();
+    world::log_clear();
+    assert_eq!(baseline, "answer 7\n", "baseline must be the interpreter result");
+
+    // Compile a fresh copy (monotone program id), install the forced-bail
+    // stub before any call can trigger lazy JIT registration, then re-run.
+    let (program, source) = compile_text(text);
+    let stub_program_id = program.id;
+    register_bail_stub(stub_program_id, proto_index as u32);
+    crate::jit_cache::reset_jit_native_calls();
+    let mut vm = VM::new(program, source).expect("vm");
+    let outcome = vm.run();
+    assert!(matches!(outcome, Outcome::Value(_)));
+    let with_stub = world::log_text();
+    world::log_clear();
+
+    assert!(
+        crate::jit_cache::jit_native_calls() >= 1,
+        "the forced-bail stub must actually be called"
+    );
+    assert_eq!(with_stub, baseline, "tag 2 must re-run the proto in the interpreter");
+    let _ = crate::jit_cache::clear_program(program_id);
+    let _ = crate::jit_cache::clear_program(stub_program_id);
+}
