@@ -1796,7 +1796,17 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   본다. `go`/`wait` 결과를 공유 리스트에 모으는 `flow.pool.map` 류가 이 규칙에 의존한다.
 - **검증 핀**: `rust/nrt/src/list.rs::tests::concurrent_snapshot` — N reader가 writer의
   (인위적으로 지연된) 갱신 구간에서 이전/이후 단어만 관찰하는지와 block되지 않는지를
-  검사한다. 구현 전에는 per-cell mutex 때문에 reader가 timeout으로 실패해야 한다.
+  검사하고, 두 번째 단계에서는 writer가 reader의 probing과 동시에 커밋한 단어를
+  최소 한 reader가 관찰해야 한다. 구현 전에는 per-cell mutex 때문에 reader가 timeout으로
+  실패해야 한다.
+- **길이 미러 접근 규칙 (round-1 critical 수정)**: List의 `NObj.a`와 Tuple/Set의
+  `NObj.b`는 writer가 `with_obj_mut`(per-handle lock) 안에서만 갱신하는 **비원자 힌트**다.
+  따라서 lock-free reader는 이 워드를 절대 읽지 않는다. List 길이는 항상 발행된
+  snapshot의 원소 수(`list::list_len`)를 읽고, Tuple/Set 길이는 seq cell의 item
+  벡터 길이(`obj::seq_len`)를 읽는다. writer 간 상호배타는 기존 lock이 유지하되
+  reader와의 경합은 제거되어, 비원자 i64 read/write data race(UB)가 없다. `NObj`의
+  `#[repr(C)] {tag: i64, a: i64, b: i64}` 레이아웃은 그대로 유지한다 — `AtomicI64`로
+  바꾸면 호환 ABI/D-106 경계에 불필요한 변경이 생기므로 채택하지 않았다.
 - **한계 / 후속**: 구조 연산은 스냅샷 전체를 복사하므로 O(n)이다(잠금 비용 제거가 우선).
   스냅샷을 회수하지 않아 메모리는 프로세스 수명 동안 단조 증가한다. 엔트리 심볼 call
   conv(D-106 미결정 항목)와 generated-code Value128 전환(Task 4~8)은 이 결정과 독립이다.

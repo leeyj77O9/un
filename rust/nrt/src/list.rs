@@ -194,6 +194,14 @@ fn stored_at(list: u64, idx: i64) -> Option<StoredValue> {
     index(s.elems.as_slice(), idx).map(|i| s.elems[i])
 }
 
+/// List length comes from the published snapshot, never from the non-atomic
+/// `NObj.a` mirror. Writers still update that mirror under `with_obj_mut`, so
+/// no unsynchronized i64 read of a concurrently written word can occur
+/// (round-1 critical fix, D-107). `NObj` layout is unchanged.
+pub(crate) fn list_len(list: u64) -> i64 {
+    snapshot(list_cell(list)).elems.len() as i64
+}
+
 /// Canonical word of one element (one Acquire load, no lock). Test-facing:
 /// production bridges call `stored_at` directly so they also get the handle.
 #[cfg(test)]
@@ -206,7 +214,7 @@ pub extern "C" fn unrt_len(o: u64) -> u64 {
     // The VM bridge returns an object handle, not a raw i64.
     let n = unsafe {
         match obj(o).tag {
-            3 => obj(o).a,
+            3 => list_len(o),
             6 => crate::strings::str_of(o).encode_utf16().count() as i64,
             // Dedicated bytes handle: length is mirrored in `b` by
             // `bytes_native::bytes_obj`, matching the VM's List-backed bytes.
@@ -221,7 +229,7 @@ pub extern "C" fn unrt_len(o: u64) -> u64 {
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_len(list: u64) -> i64 {
-    unsafe { obj(list).a }
+    list_len(list)
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_new() -> u64 {
@@ -277,7 +285,7 @@ pub extern "sysv64" fn unrt_list_get_v128(list: u64, idx: i64) -> Value128 {
 pub extern "C" fn unrt_match_seq_len(value: u64) -> i64 {
     unsafe {
         match obj(value).tag {
-            3 => obj(value).a,
+            3 => list_len(value),
             14 => crate::obj::seq_len(value),
             _ => -1,
         }
@@ -693,7 +701,7 @@ pub(crate) fn dispatch(module: &str, member: &str, args: &[u64]) -> Option<u64> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obj::{display, int_of, unrt_obj_is_err, unrt_obj_none};
+    use crate::obj::{display, int_of, unrt_obj_bool, unrt_obj_is_err, unrt_obj_none};
 
     fn list_of(values: &[i64]) -> u64 {
         list_new(values.iter().map(|v| unrt_obj_int(*v)).collect())
@@ -906,13 +914,6 @@ mod tests {
         assert_eq!(display(xs).matches('1').count(), 400);
     }
 
-    /// D-107 pin: N readers and one writer on the same list handle. The writer
-    /// parks *inside* its update closure until every reader has finished, so
-    /// any reader that needs the writer's lock cannot complete. On the old
-    /// `Mutex<Vec<u64>>` storage the readers time out (RED); on the atomic
-    /// snapshot they observe only the committed old or new word (GREEN).
-    /// The old and new words deliberately have different tags *and* payloads,
-    /// so a two-lane torn read would match neither.
     #[test]
     fn v128_bridges_roundtrip_and_keep_u64_aliases() {
         let xs = unrt_list_new();
@@ -937,46 +938,74 @@ mod tests {
         assert_eq!(display(xs), "[-9223372036854775808]");
     }
 
+    /// D-107 pin, two phases:
+    /// 1. A writer parks *inside* its update closure until every reader has
+    ///    finished its probes. Any reader needing the writer's lock would time
+    ///    out (RED on the old `Mutex<Vec<u64>>` storage).
+    /// 2. A second writer publishes a new word while the readers are actively
+    ///    probing, and at least one reader must observe it. Both transitions
+    ///    change tag *and* payload, so a two-lane torn read matches neither.
     #[test]
     fn concurrent_snapshot() {
-        use std::sync::mpsc;
-        use std::time::Duration;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::{Duration, Instant};
 
         const READERS: usize = 4;
         const PROBES: usize = 128;
         let xs = list_of(&[11, 22]);
         let old_word = Value128::int(11);
         let new_word = Value128::float(2.5);
+        let overlap_word = Value128::boolean(true);
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
 
+        // Phase 1: the writer holds its update open without holding a lock.
         let writer = std::thread::spawn(move || {
-            let announced = std::sync::atomic::AtomicBool::new(false);
+            let announced = AtomicBool::new(false);
             with_list(xs, |v| {
-                // Idempotent side effects: a failed CAS re-runs this closure.
-                if !announced.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                // Only the first invocation parks. On a genuine CAS retry the
+                // main thread may still own `release_tx`, so a second `recv`
+                // would block forever; retry invocations skip it entirely.
+                if !announced.swap(true, Ordering::Relaxed) {
                     let _ = started_tx.send(());
+                    let _ = release_rx.recv();
                 }
-                // Hold the first update open until the readers are done. A
-                // mutex storage holds its cell lock across this point; the
-                // atomic snapshot holds nothing. On a retry the sender is
-                // already dropped, so recv returns immediately.
-                let _ = release_rx.recv();
                 v[0] = unrt_obj_float(2.5);
             });
         });
         started_rx.recv().unwrap();
 
         let (done_tx, done_rx) = mpsc::channel::<()>();
+        let saw_overlap = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(READERS + 1));
         let readers: Vec<_> = (0..READERS)
             .map(|_| {
                 let done_tx = done_tx.clone();
+                let saw_overlap = saw_overlap.clone();
+                let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     for _ in 0..PROBES {
                         let w0 = list_word_at(xs, 0).expect("element 0 must exist");
                         let w1 = list_word_at(xs, 1).expect("element 1 must exist");
                         assert!(w0 == old_word || w0 == new_word, "torn word: {w0:?}");
                         assert_eq!(w1, Value128::int(22), "neighbouring element changed");
+                    }
+                    done_tx.send(()).unwrap();
+
+                    // Phase 2: all readers are probing when the writer commits.
+                    barrier.wait();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline && !saw_overlap.load(Ordering::Acquire) {
+                        let w0 = list_word_at(xs, 0).expect("element 0 must exist");
+                        let w1 = list_word_at(xs, 1).expect("element 1 must exist");
+                        assert!(w0 == new_word || w0 == overlap_word, "torn word: {w0:?}");
+                        assert_eq!(w1, Value128::int(22), "neighbouring element changed");
+                        if w0 == overlap_word {
+                            saw_overlap.store(true, Ordering::Release);
+                            break;
+                        }
+                        std::thread::yield_now();
                     }
                     done_tx.send(()).unwrap();
                 })
@@ -994,9 +1023,32 @@ mod tests {
         // Always release the writer so a RED run cannot leave a stuck thread.
         let _ = release_tx.send(());
         writer.join().unwrap();
+
+        // Phase 2: publish while readers are actively probing (barrier ensures
+        // every reader has entered its polling loop before this CAS starts).
+        let overlap_writer = std::thread::spawn(move || {
+            let announced = AtomicBool::new(false);
+            with_list(xs, |v| {
+                if !announced.swap(true, Ordering::Relaxed) {
+                    barrier.wait();
+                }
+                v[0] = unrt_obj_bool(1);
+            });
+        });
+        for _ in 0..READERS {
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+                "readers did not finish the overlapping-probe phase"
+            );
+        }
+        overlap_writer.join().unwrap();
         for r in readers {
-            let _ = r.join();
+            r.join().unwrap();
         }
         assert_eq!(completed, READERS, "readers must not block behind a writer");
+        assert!(
+            saw_overlap.load(Ordering::Acquire),
+            "at least one reader must observe the concurrently published word"
+        );
     }
 }

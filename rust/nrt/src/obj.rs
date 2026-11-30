@@ -166,9 +166,11 @@ fn with_seq_data<R>(p: u64, f: impl FnOnce(&mut SeqData) -> R) -> R {
 pub(crate) fn with_seq_items<R>(p: u64, f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
     with_seq_data(p, |d| f(&mut d.items))
 }
-/// Element count mirrored in `b` so callers can avoid dereferencing `a`.
+/// Element count of a Tuple/Set, read from the published item vector rather
+/// than the non-atomic `NObj.b` mirror (same round-1 data-race fix as lists).
+/// Kept `unsafe fn` so existing call sites stay unchanged.
 pub(crate) unsafe fn seq_len(p: u64) -> i64 {
-    obj(p).b
+    with_seq_items(p, |v| v.len() as i64)
 }
 fn seq_new(tag: i64, data: SeqData) -> u64 {
     let len = data.items.len() as i64;

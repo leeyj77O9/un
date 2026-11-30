@@ -415,15 +415,30 @@ pub extern "C" fn unrt_dict_get_int(dict: u64, key: i64, err_out: *mut u64) -> i
     }
 }
 
+/// Update/insert a pair in a private `DictData` copy using the published
+/// index. Shared by the generic boxed path and the typed int path.
+fn insert_pair(d: &mut DictData, key: u64, value: u64) {
+    if let Some((i, _)) = find_in(d, key) {
+        d.pairs[i].1 = value;
+    } else {
+        let idx = d.pairs.len();
+        let h = hash_obj(key);
+        d.pairs.push((key, value));
+        d.index.entry(h).or_default().push(idx);
+        d.class_counts[key_class(key)] += 1;
+    }
+}
+
 /// Fast path for statically typed `dict[int, int]`: raw i64 key/value, no
 /// boxing, no SipHash, no `eq_obj`. Always returns the dict handle and never
 /// produces an error object (the generated call site relies on this contract).
 #[no_mangle]
 pub extern "C" fn unrt_dict_set_int(dict: u64, key: i64, value: i64) -> u64 {
-    if data(dict).int_only {
-        // One published snapshot: the `int_only` probe and the mutation must
-        // not come from different writes (D-107).
-        with_data(dict, |d| {
+    // Exactly one published snapshot: the `int_only` probe and the mutation
+    // happen inside the same private copy, so a later transition of that flag
+    // can never make us mutate a different dict version (round-1 finding).
+    with_data(dict, |d| {
+        if d.int_only {
             if let Some(&(_, i)) = d.int_map.get(&key) {
                 d.pairs[i].1 = crate::obj::unrt_obj_int(value);
                 d.int_map.insert(key, (value, i));
@@ -436,14 +451,12 @@ pub extern "C" fn unrt_dict_set_int(dict: u64, key: i64, value: i64) -> u64 {
                 d.pairs.push((key_h, value_h));
                 d.int_map.insert(key, (value, idx));
             }
-        });
-    } else {
-        let _ = dict_set_impl(
-            dict,
-            crate::obj::unrt_obj_int(key),
-            crate::obj::unrt_obj_int(value),
-        );
-    }
+        } else {
+            let key_h = crate::obj::unrt_obj_int(key);
+            let value_h = crate::obj::unrt_obj_int(value);
+            insert_pair(d, key_h, value_h);
+        }
+    });
     dict
 }
 
@@ -504,15 +517,7 @@ fn dict_set_impl(dict: u64, key: u64, value: u64) -> Result<(), u64> {
         // Find, insert and refresh `int_map` in one private copy, then publish
         // once: no reader can observe a pair without its matching index entry.
         with_data(dict, |d| {
-            if let Some((i, _)) = find_in(d, key) {
-                d.pairs[i].1 = value;
-            } else {
-                let idx = d.pairs.len();
-                let h = hash_obj(key);
-                d.pairs.push((key, value));
-                d.index.entry(h).or_default().push(idx);
-                d.class_counts[key_class(key)] += 1;
-            }
+            insert_pair(d, key, value);
             if d.int_only && obj(key).tag == 0 && obj(value).tag == 0 {
                 let idx = d.pairs.len() - 1;
                 d.int_map.insert(obj(key).a, (obj(value).a, idx));

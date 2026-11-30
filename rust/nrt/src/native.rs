@@ -161,7 +161,9 @@ fn go_future_of(p: u64) -> bool {
         let value = captures[1];
         // Both memo cells are one-element lists at `go` time and stay so
         // after `wait` (the thunk overwrites element 0 in place).
-        let is_cell = |cell: u64| obj(cell).tag == 3 && obj(cell).a == 1;
+        // Round-1 critical fix: read the published list length, never the
+        // non-atomic `NObj.a` mirror (D-107).
+        let is_cell = |cell: u64| obj(cell).tag == 3 && crate::list::list_len(cell) == 1;
         if !is_cell(flag) || !is_cell(value) {
             return false;
         }
