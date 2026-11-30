@@ -9,6 +9,10 @@
 >
 > Compile Mode 계열 명령(`un check`, `un native`, `un obj`, `un build`)은 `docs/guides/CLI.md:224-227`에서
 > **Experimental (in development, may change)** 로 분류되어 있다. "제안" 표시가 없는 항목은 현재 구현/문서 기준이다.
+>
+> **`un native` 지원 중단 예정(D-105, 제거 2단계).** `un native`는 현재도 동작하지만 deprecated이며
+> 3단계에서 제거된다. 정적 타입 검사는 `un check`, 네이티브 실행은 `un build`(plain/`--embed`)를 대신
+> 사용한다. 호출 시 stderr에 한 줄 경고를 출력하지만 stdout·exit code는 변하지 않는다.
 
 ## 0. 범위와 용어
 
@@ -16,7 +20,7 @@
 |---|---|---|---|
 | 인터프리터 | `un run <file.un>` | Register VM | 모듈 최상위 문장 실행, `main()`은 명시 호출 시에만 |
 | 타입 검사 | `un check <file.un>` | typeck만 | 실행 없음, 어노테이션 필수 |
-| 타입 검사 + VM 실행 | `un native <file.un>` | typeck → VM | `un run`과 byte-identical 비교 대상 |
+| 타입 검사 + VM 실행 (deprecated) | `un native <file.un>` | typeck → VM | **Deprecated, 3단계 제거 예정(D-105)** — `un run`과 byte-identical 비교 대상 역할은 이제 `un build`(plain/`--embed`)가 대체한다. 현재는 여전히 동작한다 |
 | 오브젝트 | `un obj <file.un\|file.unbc> [-o out.obj]` | Cranelift | `un_main` export, 링크는 사용자/드라이버가 수행 |
 | 독립 exe (plain) | `un build <file.un> [-o out.exe]` | 네이티브 실행만 | **`fn main()`만 실행**, VM 없음 |
 | 내장 exe | `un build --embed <file.un>` | `.unbc` + 전체 VM | 인터프리터 의미론, 모든 프로그램 지원 |
@@ -111,7 +115,7 @@ extern "C" { fn unvm_run_embedded(bytes: *const u8, len: usize) -> i32; }
 
 ## 2. 메모리 모델
 
-### 2.1 VM 경로 (`un run`, `un native`, `--embed`)
+### 2.1 VM 경로 (`un run`, deprecated `un native`, `--embed`)
 
 - 객체는 `pub type Obj = Rc<RefCell<ObjData>>`다(`rust/src/runtime/obj.rs:11`,
   `docs/spec/ARCHITECTURE.md:39-57`). 공유 가변 참조이므로 `borrow()` 중 재진입은 런타임 패닉 대상이다.
@@ -192,7 +196,7 @@ fn add(a, b)                      # compile error: parameter 'a' requires a type
 - 반환 추론은 가능하지만 초기 버전에서 명시를 기본 정책으로 한다(상호 재귀에서 추론 순서가 결과를 바꾸는
   경로 제거, 시그니처를 계약으로 고정). `-> none`이면 반환값이 없어도 된다(`COMPILE_DESIGN.md:146-152`).
 - 규칙은 모듈 단위이며 **인터프리터 모드 동작은 바꾸지 않는다**: 기존 어노테이션 없는 테스트가
-  `un run`에서는 통과하고 `un native`/`un check`에서는 거부된다(`COMPILE_DESIGN.md:152-156`).
+  `un run`에서는 통과하고 deprecated `un native`/`un check`에서는 거부된다(`COMPILE_DESIGN.md:152-156`).
 - 람다(`Lambda` 노드)는 동적 값 `Any`로 취급해 호출 검사를 하지 않는다(`COMPILE_DESIGN.md:157-159`).
 - 네이티브 함수는 등록된 시그니처 테이블을 가지며, 미등록 네이티브는 `(Any,...) -> Any` 동적 경계다
   (`COMPILE_DESIGN.md:160-162`).
@@ -205,7 +209,7 @@ fn add(a, b)                      # compile error: parameter 'a' requires a type
 - plain exe는 **Un `main` 함수만 실행**한다. 모듈 최상위 문장은 실행되지 않고, 종료 코드는 `main()`의
   반환값이다. 진입 로직은 `fn main()` 안에 써야 한다(`docs/guides/CLI.md:275-281`,
   `docs/guides/CLI.ko.md:270`).
-- 이에 반해 `un run`/`un native`/`--embed`는 인터프리터 의미론으로 최상위 문장을 한 번 실행한다.
+- 이에 반해 `un run`/deprecated `un native`/`--embed`는 인터프리터 의미론으로 최상위 문장을 한 번 실행한다.
 - "조용히 무시"는 제거되어 있다. plain build는 `find_ignored_top_level_statement`로 첫 번째 누락 문장을
   찾아 `top-level statements are not supported in plain build; move them into fn main() or use un build --embed`
   진단을 출력하고 exit 1한다(`rust/src/compiler.rs:48-91`, `rust/src/main.rs:1011-1017`).
@@ -214,7 +218,7 @@ fn add(a, b)                      # compile error: parameter 'a' requires a type
 
 ### 4.3 `--embed`가 필요한 기능 표
 
-판정 근거는 `rust/src/tir.rs:606-714`의 `nrt_supported`(allowlist)와 `rust/src/main.rs`의 명시 거부다. `un build`(plain과 `--embed` 모두)는 기본적으로 **fully typed mode**여서 명시적 `any`/Union, variadic, 타입 없는 lambda를 거부한다. 동적 타입을 유지하려면 `un run`을 쓰거나 `un build --allow-dynamic`을 붙인다. `un check`/`un native`/`un obj`/LSP/playground의 기본 동작은 변하지 않는다.
+판정 근거는 `rust/src/tir.rs:606-714`의 `nrt_supported`(allowlist)와 `rust/src/main.rs`의 명시 거부다. `un build`(plain과 `--embed` 모두)는 기본적으로 **fully typed mode**여서 명시적 `any`/Union, variadic, 타입 없는 lambda를 거부한다. 동적 타입을 유지하려면 `un run`을 쓰거나 `un build --allow-dynamic`을 붙인다. `un check`/deprecated `un native`/`un obj`/LSP/playground의 기본 동작은 변하지 않는다.
 
 | 기능 | plain `un build` | `--embed` 필요 | 근거 |
 |---|---|---|---|
@@ -235,8 +239,8 @@ fn add(a, b)                      # compile error: parameter 'a' requires a type
 | 기본 생성자 인자를 가진 base class | 명시 거부 | 예 | `main.rs:1027-1036` |
 | 타입 없는 computed property / getter | 거부 | 예 | `main.rs:2341`, `tir.rs:3358` 부근, `AGENTS.md` |
 | Int/Float/Bool/Str, list/dict, 클래스·상속, 예외, closure, 기본값 인자, 단순 모듈 | 지원 | 불필요 | `tir.rs:606-612`, `OBJ_MILESTONES.md:36` |
-| `go`/`wait` (호출되지 않는 함수 포함) | **지원** — plain `un build`는 기본적으로 실제 워커 스레드 병렬(D-101); `un run`/`un native`는 deferred cooperative thunk | VM 경로는 불필요; plain build에서 `go`/`wait`에 `--parallel` 불필요 | `tir.rs`(`synthesize_go_parallel` / `lower_with_options`), `natcode.rs`, `unrt_go`/`unrt_wait` |
-| `flow`/`atomic` 네이티브 호출 | **지원** — `un run`/`un native`는 협업적 `RefCell` shim, plain build에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed 핸들 | plain build에서 thread-backed가 필요하면 `--parallel` | `tir.rs::native_call_ok`, `rust/nrt/src/{native,parallel}.rs` |
+| `go`/`wait` (호출되지 않는 함수 포함) | **지원** — plain `un build`는 기본적으로 실제 워커 스레드 병렬(D-101); `un run`/deprecated `un native`는 deferred cooperative thunk | VM 경로는 불필요; plain build에서 `go`/`wait`에 `--parallel` 불필요 | `tir.rs`(`synthesize_go_parallel` / `lower_with_options`), `natcode.rs`, `unrt_go`/`unrt_wait` |
+| `flow`/`atomic` 네이티브 호출 | **지원** — `un run`/deprecated `un native`는 협업적 `RefCell` shim, plain build에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed 핸들 | plain build에서 thread-backed가 필요하면 `--parallel` | `tir.rs::native_call_ok`, `rust/nrt/src/{native,parallel}.rs` |
 
 > 과정 기록(2026-11-24, LANG2 안 B): 당시 plain build는 `go`/`wait`와 `flow`/`atomic`을
 > 명시적 진단으로 거부했다(`compiler.rs::find_unsupported_async_node`,
@@ -250,9 +254,11 @@ fn add(a, b)                      # compile error: parameter 'a' requires a type
 
 1. 모듈의 모든 `fn`에 파라미터/반환 타입을 붙인다(`un check`로 진단 확인).
 2. 최상위 실행문을 `fn main()`으로 옮기고, 단순 전역 초기화만 남긴다.
-3. `un native <file.un>`으로 `un run`과 stdout/stderr/exit를 비교한다(byte-identical 목표).
-4. `un build <file.un>`을 시도하고, 거부 메시지가 나오면 위 표에 따라 코드를 바꾸거나 `--embed`를 쓴다.
-5. `scripts/compile-check.ps1`, `scripts/exe-diff.ps1`을 회귀 게이트로 실행한다.
+3. `un build <file.un>`으로 `un run`과 stdout/stderr/exit를 비교한다(byte-identical 목표).
+   (예전 3단계는 `un native <file.un>` 비교였지만, deprecated 명령이므로 3단계 제거 시 사라진다.)
+4. 거부 메시지가 나오면 위 표에 따라 코드를 바꾸거나 `un build --embed`를 쓴다.
+5. `scripts/exe-diff.ps1`을 회귀 게이트로 실행한다. (`scripts/compile-check.ps1`는 `un native`를
+   비교하므로 제거 3단계에서 함께 갱신 대상이다.)
 6. 장기 실행 프로세스라면 2장의 NRT 누수 특성을 고려해 `--embed` 또는 VM 실행을 선택한다.
 
 ## 5. 도구 로드맵 (Work 단위 제안)

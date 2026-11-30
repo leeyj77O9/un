@@ -166,7 +166,7 @@ executable against `test/parallel/manifest.txt` (9/9 as of 2026-11-27)
 and compares normalized `RESULT|` results, exit codes and error strings. It remains opt-in
 as a gate, but plain `un build` now runs `go`/`wait` in parallel by default (D-101,
 `e95c693`); the flag is only needed to switch `flow`/`pool`/`atomic` to thread-backed
-handles. `un run` (VM), `un native` (Vm mode), `un obj`, `un build --embed` and `un check`
+handles. `un run` (VM), deprecated `un native` (Vm mode), `un obj`, `un build --embed` and `un check`
 keep the deferred `go`/`wait` behaviour (there is no VM parallel option), so the eight
 default gates above are unchanged.
 

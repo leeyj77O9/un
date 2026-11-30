@@ -59,7 +59,7 @@ Un은 Rust로 작성되었다: 소스 파일을 렉싱/파싱한 뒤 최적화(�
   (capture 없는 wrapper closure를 NRT에 등록).
 - **타입 패턴**: `match`에서 `int`, `float`, `str`, 클래스명, 타입 별칭(`Id` 등)을
   그대로 쓰면 `is`와 동일한 **런타임 타입 검사**가 된다. 별칭은 `Or(Type…)`으로 펼쳐지고,
-  같은 이름의 지역 변수가 있으면 그것이 우선한다. `un run`/`un native`/plain `un build`
+  같은 이름의 지역 변수가 있으면 그것이 우선한다. `un run`/deprecated `un native`/plain `un build`
   모두 지원.
 - **제네릭**: `fn identity[T](x: T) -> T`, `class Box[T]` — 호출부에서 타입을 추론하며
   명시적 타입 인자 `identity[int](42)`도 쓸 수 있다. `[T: int | float]` 같은 제약을 지정할 수 있다
@@ -69,7 +69,7 @@ Un은 Rust로 작성되었다: 소스 파일을 렉싱/파싱한 뒤 최적화(�
 
 - 백그라운드에서 표현식을 실행하고 `Future`를 반환하는 `go`
 - `Future`를 대기하는 `wait`
-- map과 submit을 제공하는 `flow.spawn(n)` 풀 핸들 (`un run`/`un native` 경로는 협업적 싱글스레드 런타임이라 OS 스레드를 만들지 않고, pool.map은 인자마다 결과를 만들지만 호출자 스레드에서 인라인으로 실행됨; plain `un build`는 이제 플래그 없이 실제 병렬 `go`/`wait`를 사용하며, `--parallel`은 `flow`/`pool`/`atomic`의 thread-backed 전환에만 필요)
+- map과 submit을 제공하는 `flow.spawn(n)` 풀 핸들 (`un run`/deprecated `un native` 경로는 협업적 싱글스레드 런타임이라 OS 스레드를 만들지 않고, pool.map은 인자마다 결과를 만들지만 호출자 스레드에서 인라인으로 실행됨; plain `un build`는 이제 플래그 없이 실제 병렬 `go`/`wait`를 사용하며, `--parallel`은 `flow`/`pool`/`atomic`의 thread-backed 전환에만 필요)
 
 ### 계획됨
 
@@ -293,9 +293,13 @@ Compile Mode는 프로그램을 미리 타입 검사한 뒤 core 부분집합의
 Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일한 의미론으로
 인터프리터가 실행한다.
 
+> **`un native`는 지원 중단 예정이다(D-105, 3단계 중 2단계).** 현재는 여전히 동작하지만
+> 3단계에서 제거된다. 정적 검사는 `un check`, 네이티브 실행은 `un build`(plain/`--embed`)를
+> 대신 사용한다. 호출할 때마다 stderr에 한 줄 경고를 출력하며 stdout·exit code는 변하지 않는다.
+
 ```bash
 .\rust\target\release\un.exe check path/to/file.un   # 정적 검사만
-.\rust\target\release\un.exe native path/to/file.un  # 검사 + 네이티브 실행
+.\rust\target\release\un.exe native path/to/file.un  # 지원 중단: 검사 + 네이티브 실행 (un build 사용)
 ```
 
 - `un check`는 프로그램이 타입 검사를 통과하면 exit 0, 아니면 exit 1이며,
@@ -303,10 +307,11 @@ Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일�
 - Compile Mode는 더 엄격하다: **모든 함수의 매개변수와 반환 타입에 어노테이션이
   필요하다** (`fn add(a: int, b: int) -> int`). 어노테이션이 없는 인터프리터
   프로그램은 컴파일 모드에서 의도적으로 거부된다.
-- `un native`는 `un run`의 상위 집합이다. core에 들어가는 함수(int/float/bool
+- `un native`(지원 중단 예정)는 `un run`의 상위 집합이다. core에 들어가는 함수(int/float/bool
   매개변수·지역변수·반환, 직접 호출)는 레지스터 VM의 호출 경로를 통해 네이티브로
   컴파일되고, 나머지 함수는 투명하게 인터프리터로 fallback한다. bail이 발생해도
-  잘못된 답이 나오지 않는다 — VM이 해당 호출을 인터프리터로 재실행한다.
+  잘못된 답이 나오지 않는다 — VM이 해당 호출을 인터프리터로 재실행한다. 이 TIR→VM JIT
+  경로는 명령과 함께 deprecated이며 `un check` + `un build`가 대체한다.
 - `un run`과 `un compile`은 변경 없었다. 컴파일 모드는 `docs/compile/COMPILE_DESIGN.md`에
   설명되어 있으며,
   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\compile-check.ps1`로
@@ -319,7 +324,7 @@ Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일�
 - `un build <file.un> [-o out.exe] [--parallel]`는 위 과정을 명령 하나로 수행해 독립 실행형
   `.exe`를 만든다 (rustup self-contained mingw gcc로 링크). **plain exe는 `fn main`만 실행한다**
   — 모듈 최상위 문장은 실행되지 않고 종료 코드는 `main()`의 반환값이다. 이에 반해
-  `un run` / `un native` / `--embed`는 최상위 문장을 실행하고 `main()`은 파일이
+  `un run` / deprecated `un native` / `--embed`는 최상위 문장을 실행하고 `main()`은 파일이
   직접 호출해야 실행된다.
 - `un build --embed <file.un> [-o out.exe]`는 대신 프로그램의 `.unbc` 이미지를
   작은 드라이버에 구워 `libunvm.a`(전체 VM 런타임, 정적으로 링크)와 함께 링크한다.
@@ -339,7 +344,7 @@ Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일�
   유지해 `xs[0][1]` read/write까지 plain exe에서 lowering된다
   (`docs/compile/OBJ_MILESTONES.md`).
 - **plain `un build`는 이제 기본적으로 `go`/`wait`를 실제 워커 스레드에서 실행한다**
-   (`e95c693`, D-101). `un run`(VM)과 `un native`(Vm 모드)는 deferred cooperative
+   (`e95c693`, D-101). `un run`(VM)과 deprecated `un native`(Vm 모드)는 deferred cooperative
    의미론을 유지하고, `un obj`·`un build --embed`도 변경되지 않는다. `--parallel`은
    유지되며 생성 드라이버에서 `UN_PARALLEL=1`을 설정하지만 **`go`/`wait`에는 더 이상
    필요하지 않고** `flow`/`pool`/`atomic`의 thread-backed 전환에만 쓰인다. `--embed`와
@@ -349,7 +354,7 @@ Cranelift 네이티브 코드로 컴파일한다. Core 밖의 함수는 동일�
   명시적 `any`/Union 어노테이션과 별칭, variadic·이름 없는 파라미터, 타입 없는 lambda
   파라미터는 진단과 함께 거부된다 — callable 파라미터는 `func(..) -> ..`를 쓸 것.
   `--allow-dynamic`을 붙이면 이전의 동적 동작으로 되돌린다. `un run`은 동적 타입을
-  유지하고 `un check` / `un native` / `un obj` / LSP / 플레이그라운드는 변하지 않는다.
+  유지하고 `un check` / deprecated `un native` / `un obj` / LSP / 플레이그라운드는 변하지 않는다.
   시간 기반 `random`과 단순 대입을 넘어서는 모듈 최상위 부수 효과는 여전히
   `un build --embed`가 필요하다.
 - `un lsp`는 stdin/stdout으로 LSP 언어 서버를 실행한다. 기본은 lexer/parser
@@ -653,7 +658,7 @@ io.write(wait a)    # 10
 공유 상태를 두고 경쟁이 일어나지 않게 하려면 `atomic.int`/`atomic.bool`(예: `counter.inc()`)로
 원자 연산을 할 수 있다.
 
-`un run`/`un native` 경로는 여전히 선점형 멀티스레딩이 아닌 단일 스레드 협업 모델이다.
+`un run`/deprecated `un native` 경로는 여전히 선점형 멀티스레딩이 아닌 단일 스레드 협업 모델이다.
 **기본 예외는 plain `un build` 실행형**이다(D-101, `e95c693`): 플래그 없이도 `go`/`wait`를
 실제 워커 스레드에서 실행하며, `flow`/`pool`/`atomic` 핸들은 `--parallel`/`UN_PARALLEL=1`
 에서 thread-backed로 전환된다. `un obj`와 `un build --embed`는 deferred cooperative
@@ -714,7 +719,7 @@ work()    # start done
 
 | 모듈 | 주요 API |
 |---|---|
-| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` — `atomic_int`/`atomic_bool` 값 생성. `get`/`set`/`add`(int 전용)/`inc`/`dec`(int 전용)/`exchange`/`compare_and_swap` 제공. `un run`/`un native` 협업 경로에서는 `RefCell` 기반이며 plain `un build`에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed 전환된다. `add`/`inc`/`dec`는 Un Int와 같은 i64 wrapping 동작 |
+| `atomic` | `atomic.int(initial?)`/`atomic.bool(initial?)` — `atomic_int`/`atomic_bool` 값 생성. `get`/`set`/`add`(int 전용)/`inc`/`dec`(int 전용)/`exchange`/`compare_and_swap` 제공. `un run`/deprecated `un native` 협업 경로에서는 `RefCell` 기반이며 plain `un build`에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed 전환된다. `add`/`inc`/`dec`는 Un Int와 같은 i64 wrapping 동작 |
 | `io` | `write`, `read`, `open`, `clear` |
 | `fs` | `read`/`write`/`append`/`touch`, `exists`/`file`/`dir`, `list`/`files`/`dirs`/`walk`, `copy`/`move`/`rename`/`delete`, `mkdir`/`rmdir`, `size`/`created`/`modified`/`accessed`, `join`/`parent`/`name`/`stem`/`ext`, `absolute`/`relative`/`normalize`, `cwd`/`chdir`, `temp`/`home`/`exe`/`app` |
 | `re` | `test`/`match`/`search`, `find_all`/`groups`, `replace`/`replace_all`/`split`/`escape` |
@@ -726,7 +731,7 @@ work()    # start done
 | `os` | `env`/`setenv`/`unsetenv`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`/`cpuCount`/`is64bit`/`hostname`/`username`, `args`/`exit`/`exec`, `sep`/`pathsep`/`linesep`/`tickCount` |
 | `sys` | `env`/`environ`/`expand_vars`, `pid`/`name`/`arch`/`version`, `getcalldepth`/`setcalldepth`/`getrecursionlimit`/`setrecursionlimit` |
 | `time` | `sleep`(int=ms, float=초)/`now`/`utc_now`/`epoch`/`epoch_ms`/`from_epoch`/`from_epoch_ms`/`monotonic`/`monotonic_ms`/`stopwatch` (`ms`·`ns` read-only 프로퍼티) |
-| `flow` | `spawn`(pool 핸들: `un run`/`un native` 협업 경로에서는 호출자 스레드에서 인라인 실행; plain `un build`에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed)과 `lock` |
+| `flow` | `spawn`(pool 핸들: `un run`/deprecated `un native` 협업 경로에서는 호출자 스레드에서 인라인 실행; plain `un build`에서는 `--parallel`/`UN_PARALLEL=1`로 thread-backed)과 `lock` |
 | `http`/`ws` | `http.connect().get`/`post`/`put`/`patch`/`delete`/`head`/`options`, `ws.connect().send`/`receive`/`close`/`is_open` |
 | `inspect` | `attr`/`global`/`getattr`/`hasattr`/`setattr`/`delattr`/`meta` |
 | `types` | `u8`/`u16`/`u32`/`u64`, `i8`/`i16`/`i32`/`i64`, `f32`/`f64` — 고정 폭 정수/실수 변환 생성자. 범위 검사는 변환 시점에만 하고 벗어나면 잡을 수 없는 예외를 발생(출력은 `error: <메시지>`). 이후 연산은 일반 `int`/`float`과 동일(`u64`는 Un int가 i64라 `i64::MAX`까지만 담김). `use types` 필요 — import가 없는 모듈에서는 고정 폭 이름(`u32` 등 포함)이 알 수 없는 타입 어노테이션이 됨 |
@@ -906,7 +911,7 @@ class Heap
 - 타입 별칭(`type Id = int | str`), 패턴 가드·or-pattern·중첩 구조 분해, `match`/`un check`의 `is` 기반 타입 좁히기 (어노테이션된 점 표기 클래스 필드 경로도 분기 한정 narrowing fact에 참여; 선언 타입·런타임 의미론은 불변)
 - 바이트 리터럴(`b"..."`), 12개 함수의 `bytes` 모듈, `fs.read_bytes`/`fs.write_bytes` 바이너리 파일 I/O — plain `un build`에서 네이티브 지원
 - 페이로드를 갖는 enum variant(`Test.a(42)`)와 `match` 분해
-- Compile Mode(`un check`/`un native`)와 VM 없는 독립 실행형 `un build`/`un obj` (libnrt.a)
+- Compile Mode(`un check` / deprecated `un native`)와 VM 없는 독립 실행형 `un build`/`un obj` (libnrt.a)
 - 완료된 컴파일 언어 항목(`docs/project/COMPILER_LANGUAGE_ROADMAP.md`): named field/spread를
   포함한 class/variant pattern AOT, `func(..)` 반환 타입, 모듈 fragment digest 기반 CLI 빌드 캐시
   (plain `un build`의 기본 `go`/`wait` 병렬은 위 항목 참조)
@@ -919,7 +924,7 @@ class Heap
 - 런타임 객체 모델과 타입 시스템
 - 표준 라이브러리 모듈
 - 비동기 실행과 워커 풀
-- plain `un build`의 기본 실제 `go`/`wait` 병렬 실행(D-101); `un run`/`un native`는 deferred
+- plain `un build`의 기본 실제 `go`/`wait` 병렬 실행(D-101); `un run`/deprecated `un native`는 deferred
   cooperative 유지. `--parallel`/`UN_PARALLEL=1`은 thread-backed `flow`/`atomic` 핸들용으로 유지
 - const generic `[N: const int]`: 명시적·추론 정수 인자 지원(2026-11-28 CONSTGEN-P2로 VM 경로도 지원)
 - opt-in TIR 정리 pass `UV_TIR_SSA=1`: 도달 불가·dead-store 정리와 상수 전파(`Op`/`.unbc` 불변, 성능 주장 없음)

@@ -90,10 +90,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\differential.ps1
 # .unbc 왕복 runner ( Positive + negative 중 컴파일 가능 파일을 run vs compile+run 으로 바이트 비교 )
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\unbc-roundtrip.ps1 -IncludeNegative
 
-# Compile Mode cross-validation ( test/compile/*.un 을 un run vs un native 로 실행해 바이트 비교 )
+# Compile Mode cross-validation ( test/compile/*.un 을 un run vs un native(deprecated) 로 실행해 바이트 비교; 제거 3단계에서 갱신 대상 )
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\compile-check.ps1
 
-# Compile Mode 벤치마크 ( un run vs UV_JIT=0 vs un native fib(24) 측정 )
+# Compile Mode 벤치마크 ( un run vs UV_JIT=0 vs un native(deprecated) fib(24) 측정 )
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\compile-bench.ps1
 
 # 오브젝트 파일 데모 ( .unbc → .obj → rustc link → 실행, 출력 "fib = 55" + un build 단일 명령 )
@@ -137,7 +137,7 @@ C:\dev\un
 │  ├─ MANIFEST.txt           # group|path 행
 │  ├─ KnownFailures.txt      # runner가 KNOWN FAIL로 기록하는 파일
 │  ├─ KnownDivergent.txt     # 문서화된 구현 간 차이(실패로 세지 않음)
-│  ├─ compile/               # Compile Mode 테스트 (typed_pass.un, build/, errors/ — un native/check로 실행)
+│  ├─ compile/               # Compile Mode 테스트 (typed_pass.un, build/, errors/ — deprecated un native/check로 실행)
 │  ├─ jit/                   # strict.un / strict_float.un (UV_JIT=2 canary)
 │  └─ assert.un              # assert 모듈 (assert_eq / assert_true)
 ├─ scripts/                  (test.ps1, differential.ps1, unbc-roundtrip.ps1, bench.ps1,
@@ -168,10 +168,13 @@ C:\dev\un
 
 ## 아키텍처 메모
 
-- Compile Mode: `un check`/`un native` 두 진입점이 있다 (`main.rs`). 파이프라인은
+- Compile Mode: `un check`/`un native` 두 진입점이 있다 (`main.rs`). **`un native`는
+  D-105로 deprecated되어 3단계에서 제거 예정**이며, 현재도 동작하지만 stderr 경고를
+  출력한다. 대신 `un check`(타입 검사) + `un build`(네이티브 exe)를 쓴다. 파이프라인은
   `parse -> optimize -> typeck -> tir -> natcode`이며, core 함수(int/float/bool)만
   Cranelift로 컴파일하고 FFI wrapper를 통해 VM의 `try_call_jit` 경로에 등록한다
-  (`get_tir_entry`, `UV_JIT` 우회). 자세한 내용은 `docs/compile/COMPILE_DESIGN.md`.
+  (`get_tir_entry`, `UV_JIT` 우회). 이 TIR→VM JIT 경로는 `un native`와 함께 deprecated다.
+  자세한 내용은 `docs/compile/COMPILE_DESIGN.md`.
 - `un obj <file.un|file.unbc> [-o out.obj]`: `.unbc`/소스를 Cranelift로 번역해 재배치
   가능한 오브젝트(.obj)를 출력한다 (`objify.rs`, `natcode.rs`의 `obj_compile`).
   core 부분집합 + 소스 경로의 `if`/`while`/`for` 루프를 지원한다. 소스 경로는
@@ -187,7 +190,7 @@ C:\dev\un
   네이티브로 컴파일된다. 클래스는 TIR 메타데이터로 네이티브 등록하고
   `<classes_init>` 바이트코드를 쓰지 않는다.
   필드는 annotated 되어 있어야 하고, 순수 getter property(타입 `any`)는 plain
-  native에서 거부된다(`--embed`). `un native`(Vm 모드)는 클래스를 인터프리터로
+  native에서 거부된다(`--embed`). `un native`(Vm 모드, deprecated)는 클래스를 인터프리터로
   fallback시킨다.
   `.unbc` 경로는 Int 코어만 지원한다.
   `un build <file.un> [-o out.exe] [--parallel]`는 소스 → .obj → 링크 → 실행형까지 단일 명령으로
@@ -206,7 +209,7 @@ C:\dev\un
   실제 스레드 병렬 `go`/`wait`를 사용한다. `--parallel`/`UN_PARALLEL=1`은 `go`/`wait`에는
   불필요해졌지만 `flow`/`pool`/`atomic`의 thread-backed 전환에는 여전히 쓰이며,
   `unrt_go`/`unrt_wait`/`unrt_trace` 3심볼과 `--embed` 상호배제(exit 2)도 유지된다.
-  deferred cooperative는 `un run`·`un native`·`un obj`·`un build --embed`만 유지한다.
+  deferred cooperative는 `un run`·deprecated `un native`·`un obj`·`un build --embed`만 유지한다.
   위 "플래그가 없으면 deferred" 서술은 D-099 작성 시점 historical 문구로 보존한다.
   기본값 인자, lambda(캡처 + closure 객체로 escape/리스트 저장 포함), 단순 사용자
   모듈 import도 no-VM exe에서 동작한다: 기본값은 TIR 호출부에 채워지고, lambda는

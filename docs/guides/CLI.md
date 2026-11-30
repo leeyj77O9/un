@@ -30,7 +30,7 @@ Add that directory to `PATH` if you want to run `un` from anywhere.
 | `un run <file.unbc>` | run a precompiled bytecode file (e.g. `un run hello.un.unbc`) |
 | `un compile <file.un>` | compile a script to `<file.un>.unbc` |
 | `un check <file.un>` | **experimental**: static type analysis only (compile mode) |
-| `un native <file.un>` | **experimental**: static analysis + native execution (compile mode) |
+| `un native <file.un>` | **deprecated (D-105, removal planned in Phase 3)**: static analysis + native execution (compile mode). Still works; prints a stderr warning. Use `un check` + `un build` instead |
 | `un obj <file.un|file.unbc> [-o out.obj] [--entry name]` | **experimental**: translate source/bytecode to a relocatable object file (COFF .obj on Windows/GNU); `.unbc` is Int core only, source path also compiles Str/list/dict/classes/exceptions natively |
 | `un build <file.un> [-o out.exe] [--embed] [--allow-dynamic] [--opt-level N] [--parallel]` | **experimental**: compile source to a relocatable object and link it into a standalone executable (via rustup's self-contained mingw gcc); `--embed` bakes the .unbc + VM runtime into a self-contained exe supporting any Un program; `N=0|1|2|3|s|z` controls rustc opt-level for the generated driver (default 0); `--parallel` is plain-build only (real `go`/`wait` parallelism, thread-backed `flow`/`atomic`), and combining it with `--embed` exits 2 |
 | `un dis <file.un>` | dump stack bytecode with line numbers |
@@ -221,7 +221,7 @@ Same program translated to the register plan the VM actually executes
 | (unset) | default: the embedded Cranelift JIT is enabled for the eligible Int/Float subset |
 | `UV_JIT=0` | interpreter only (used by `scripts/differential.ps1` to compare JIT on/off byte-for-byte) |
 | `UV_JIT=2` | strict canary: the process exits with code 2 if any JIT-eligible proto falls back to the interpreter (used in CI to catch JIT regressions) |
-| `UN_PARALLEL=1` | set by the generated driver of a plain `un build` exe before `un_main`: switches `flow`/`pool`/`atomic` to thread-backed handles. Plain builds now run `go`/`wait` in parallel by default (D-101), so the flag is no longer needed for `go`/`wait`; unset on the `un run`/`un native`/`un obj`/`--embed` paths (deferred cooperative) |
+| `UN_PARALLEL=1` | set by the generated driver of a plain `un build` exe before `un_main`: switches `flow`/`pool`/`atomic` to thread-backed handles. Plain builds now run `go`/`wait` in parallel by default (D-101), so the flag is no longer needed for `go`/`wait`; unset on the `un run`/`un native` (deprecated)/`un obj`/`--embed` paths (deferred cooperative) |
 | `UV_TIR_SSA=1` | opt-in TIR cleanup pass (`rust/src/ir_opt.rs`): unreachable/dead-store cleanup and constant propagation. Off by default; no `Op`/`.unbc` change and no performance claim |
 
 ## Experimental (in development, may change)
@@ -242,10 +242,22 @@ and exits 1 if the file does not type-check, or exits 0 otherwise.
     ...
     un: 3 compile-mode error(s)
 
-### `un native <file.un>`
+### `un native <file.un>` — deprecated
+
+> **Deprecated (D-105, Phase 2 of 3).** `un native` still works today, but it is
+> deprecated and will be removed in Phase 3. Use `un check` for static type
+> checking and `un build` (plain or `--embed`) for native execution instead.
+> Each invocation now prints this one-line warning to **stderr** (stdout and exit
+> codes are unchanged):
+>
+> ```text
+> un native is deprecated and will be removed; use 'un check' (typecheck) and 'un build' (native exe) instead
+> ```
 
 Static analysis + native execution (the compile-mode counterpart of `un run`).
-Same annotation requirement as `un check`.
+Same annotation requirement as `un check`. This command still routes core-eligible
+functions through TIR → Cranelift entries registered in `jit_cache::TIR_FNS` and
+runs the rest on the VM; that TIR-to-VM-JIT path is deprecated along with the command.
 
 ### `un obj <file.un|file.unbc> [-o out.obj] [--entry name]`
 
@@ -284,7 +296,7 @@ still require `un build --embed`.
 function (the entry proto, exported as `un_main`): the module's top-level
 statements are **not** executed, and the process exit code is `main()`'s
 return value. Write the entry logic inside `fn main()`. By contrast,
-`un run` / `un native` / `--embed` use interpreter semantics — the module's
+`un run` / `un native` (deprecated) / `--embed` use interpreter semantics — the module's
 top-level statements execute once, and `main()` runs only if the file calls
 it explicitly.
 
@@ -298,7 +310,7 @@ executable. See `docs/compile/OBJ_MILESTONES.md`.
 executables run `go`/`wait` on real worker threads **by default** (`e95c693`, D-101).
 The flag still sets `UN_PARALLEL=1` in the generated driver and now only switches
 `flow`/`pool`/`atomic` handles to thread-backed variants instead of the `RefCell` shim;
-it is **not required for `go`/`wait` any more**. `un run`, `un native`, `un obj`
+it is **not required for `go`/`wait` any more**. `un run`, `un native` (deprecated), `un obj`
 and `--embed` keep deferred cooperative semantics. The flag remains mutually
 exclusive with `--embed`: using both prints
 `un build: --parallel requires a plain build; drop --embed` and exits 2. The

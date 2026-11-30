@@ -1,7 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Compile Mode 벤치마크. `bench/native_fib.un`을 VM/JIT/native 세 모드로 측정하고,
+    Compile Mode 벤치마크. `bench/native_fib.un`을 VM+JIT / VM-only(UV_JIT=0) 두 모드로 측정하고,
     `un build`로 만든 standalone exe(`bench/native_fib_exe.un`)도 함께 측정해 비교한다.
+    (`un native` 모드는 제거됨 — D-105 native 커맨드 단계적 폐기의 후속.)
 .DESCRIPTION
     실행: powershell -File scripts\compile-bench.ps1 [-Rebuild] [-NoSave]
     결과는 표준 출력에 표로 나오고, -NoSave가 아니면 bench\results\<stamp>-compile\에 CSV로 저장된다.
@@ -102,7 +103,6 @@ $BenchExe = Join-Path $env:TEMP ("un_compile_bench_" + [guid]::NewGuid().ToStrin
 $rows = @()
 $rows += Invoke-Mode "un run (VM+JIT)" $null run bench/native_fib.un
 $rows += Invoke-Mode "un run (UV_JIT=0)" "0" run bench/native_fib.un
-$rows += Invoke-Mode "un native" $null native bench/native_fib.un
 $rows += Invoke-ExeBench $ExeSrc $BenchExe
 
 Write-Host ""

@@ -55,7 +55,7 @@ Severity:
 > "기본 deferred cooperative" 서술은 작성 시점 historical 기록이다. plain `un build`는
 > `go`/`wait`를 **기본 실제 스레드 병렬**로 실행하며 `--parallel`/`UN_PARALLEL=1`은
 > `flow`/`pool`/`atomic`의 thread-backed 전환에만 필요하다. `unrt_go`/`unrt_wait`/
-> `unrt_trace` 3심볼과 `--embed` 상호배제(exit 2) 계약은 유지되고, `un run`/`un native`/
+> `unrt_trace` 3심볼과 `--embed` 상호배제(exit 2) 계약은 유지되고, `un run`/deprecated `un native`/
 > `un obj`/`--embed`는 deferred를 유지한다. TD-54/55/56의 resolved/mitigated 판정은
 > 변경되지 않는다. 별도 제한: const generic은 P1 당시 no-VM 전용이었으나 2026-11-28 P2에서 VM 경로 정합, DAP DWARF는
 > 3단계 보류, 완전 증분 모듈 재컴파일은 컴파일러/링커 분리 대기로 blocked.
@@ -120,8 +120,31 @@ reports a negative match.
   > (row 27, W-2026-11-27-003-TD21). TD-10(evidence-refresh)/TD-47(won't-fix) 서술은 그대로 유지.
 - 컴파일 언어 잔여는 `docs/project/COMPILER_LANGUAGE_ROADMAP.md` §4 참조: D-096
   class/variant pattern + named field/spread, D-095 `func(..)` 반환 타입, D-097 상속/`__is__`,
-  `go`/`wait` 진짜 병렬(안 A, 미승인; opt-in 안 C는 D-099 구현 완료 — 위 TD-54/TD-55/TD-56 참조) — **(2026-11-28 갱신, D-101)** 위 "안 A 미승인"은 historical. 사용자 명시 승인으로 **안 A 구현 완료**(`e95c693`): plain `un build` 기본 병렬, `un run`/`un native`는 deferred 유지,
+  `go`/`wait` 진짜 병렬(안 A, 미승인; opt-in 안 C는 D-099 구현 완료 — 위 TD-54/TD-55/TD-56 참조) — **(2026-11-28 갱신, D-101)** 위 "안 A 미승인"은 historical. 사용자 명시 승인으로 **안 A 구현 완료**(`e95c693`): plain `un build` 기본 병렬, `un run`/deprecated `un native`는 deferred 유지,
   LANG5의 빌드 캐시 기초는 **구현 완료(2026-11-27)**.
 - 확인 필요: `native/bytes.rs`의 임시 `List<Int>` 표현을 `Payload::Bytes`로 교체하는 어댑터 3함수 —
   **(2026-11-27 각주)** D-098 **구현 완료**: VM·NRT 양쪽에 `Payload::Bytes`를 추가하고 어댑터 3함수가 새 표현을 우선 사용한다. 본 메모는 당시 스냅샷으로 보존한다.
   원본 `docs/project/COMPILER_LANGUAGE_GAPS.md`는 저장소에 없어 초기 분석 근거를 직접 확인할 수 없다.
+
+## 각주: `un native` 제거 계획 (D-105, 2026-11-30)
+
+- **현재 상태(Phase 2/3):** `un native` 커맨드와 TIR→VM JIT 경로
+  (`typeck → tir → natcode::native_compile → jit_cache::TIR_FNS → VM`)는 여전히 동작한다.
+  단, 함수 진입 시 stderr에 한 줄 deprecation 경고를 출력하며 stdout·exit code는 그대로다.
+  CLI 등록과 TIR 인프라 자체는 아직 제거되지 않았다.
+- **대체 경로:** 정적 타입 검사는 `un check`, 네이티브 실행은 `un build`(plain/`--embed`).
+  `.obj`/no-VM 코드젠(`natcode::obj_compile`, `objify`, `unrt_*`/`nrt_*` ABI)은 deprecated 대상이 아니다.
+- **제거 순서(사용자 승인 완료, D-105 `docs/project/DECISIONS.md:1724-1730`):**
+  1. Phase 1 (Expand) — compile-check의 대체 기준을 `un run` vs `un build`로 확립하고
+     게이트 동치 확인(완료, `86249ea`).
+  2. Phase 2 (Migrate) — 문서를 `un check` + `un build` 기준으로 전환하고 `un native`에
+     stderr deprecation notice를 추가(현재 작업. 스크립트/CI 전환은 별도 세션 범위).
+  3. Phase 3 (Contract) — `un native` 커맨드·CLI 등록·`natcode::native_compile`·
+     `jit_cache` TIR 맵·`jit_fast` TIR 우선 조회를 한 번에 제거. bytecode JIT/differential/
+     strict canary 무변경 확인. 이때 `scripts/compile-check.ps1`, `scripts/compile-bench.ps1`,
+     `bench.ps1`(Native 레인), `.github/workflows/build.yml`도 함께 갱신 대상이다.
+     (Phase 2의 stderr 경고는 `compile-check.ps1`이 stdout+stderr를 `2>&1`로 합쳐
+     `un run`과 byte 비교하므로 현 시점에서 양성 fixture를 깨뜨린다 — QA-09가
+     Phase 2 스크립트 전환 또는 Phase 3에서 처리한다.)
+- **인터페이스 영향:** 없음. `Op`/`.unbc`, `Ty`/`TirTy`, `unrt_*`/`nrt_*` ABI, CLI 옵션의
+  의미 변경은 없다(새 경고는 stderr 텍스트만 추가).

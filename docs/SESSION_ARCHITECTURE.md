@@ -50,7 +50,7 @@ Un은 들여쓰기 기반 문법·패턴 매칭·명시적 `go`/`wait`를 제공
 | 바이트코드 JIT | 완성(부분집합) | `jit_bc.rs::precheck_fn`, tag 0/1/2/3/5/6, strict canary 2종, differential 101/0 |
 | 제네릭 함수·클래스·제약 | 완성 | `typeck.rs::Ty::Generic`, `tir.rs::expand_generics`, `__mono_` 인스턴스, `test/compile/generics*.un` |
 | enum 데이터 variant | 완성(VM/Compile) | `bytecode::Pattern::Variant`, `vm/mod.rs::match_pattern`, `test/compile/enum_data.un` |
-| Compile Mode `check`/`native` | 완성 | `main.rs:330/420`, `compile-check.ps1` 33개 |
+| Compile Mode `check`/`native` | 완성 (`un native`는 deprecated, 제거 3단계 예정 — D-105) | `main.rs:330/420`, `compile-check.ps1` 33개 |
 | `.obj` 생성 (`un obj`) | 완성(Int core + 소스 경로) | `objify.rs`, `natcode::obj_compile`, `obj-demo.ps1` |
 | plain `un build` (no-VM) | 완성(제한 범위) | `nrt_supported`, `libnrt.a`, `exe-diff.ps1` 42개 |
 | `un build --embed` | 완성 | `unrt.rs`, `libunvm.a`, exe-diff Part A |
@@ -77,7 +77,9 @@ Un은 들여쓰기 기반 문법·패턴 매칭·명시적 `go`/`wait`를 제공
 Source → lex(lexer.rs) → parse(parser.rs) → optimize(optimize.rs)
    ├─ run / compile     → compiler.rs → Program/Proto → bytecode/unbc.rs → vm::VM (+ jit_bc)
    ├─ check             → typeck::check_program → 진단
-   ├─ native            → typeck → tir::lower → natcode::native_compile → jit_cache::TIR_FNS → VM
+   ├─ native (deprecated, D-105 제거 예정)
+   │                    → typeck → tir::lower → natcode::native_compile → jit_cache::TIR_FNS → VM
+   │                      (이 TIR→VM JIT 경로는 un native와 함께 deprecated; 대체는 un check + un build)
    ├─ obj(source)       → typeck → tir::lower → natcode::obj_compile → .obj
    ├─ obj(.unbc)        → objify::emit → .obj
    ├─ build(plain)      → typeck → tir::lower → nrt_supported → obj_compile → driver.rs → rustc + libnrt.a

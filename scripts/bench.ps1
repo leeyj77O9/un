@@ -3,7 +3,7 @@
     Un 벤치마크 러너. C:\dev\un 에서 실행한다.
 
 .DESCRIPTION
-    bench/*.un(Un VM / Un JIT / Compile Mode / standalone exe), bench/python/*.py(CPython), bench/node/*.mjs(Node.js)를
+    bench/*.un(Un VM / Un JIT / standalone exe), bench/python/*.py(CPython), bench/node/*.mjs(Node.js)를
     같은 알고리즘/입력/검증으로 실행하고, 레이블별로 짝지어 비교한다.
 
     측정 규칙:
@@ -22,18 +22,18 @@
 
 .PARAMETER Group
     all(기본) | un | unvm | unjit | unnative | unbuild | native | node | python | parallel
-    all      = Un VM + Un JIT + Compile Mode(un native) + standalone exe(un build) + Python + Node
+    all      = Un VM + Un JIT + standalone exe(un build) + Python + Node
     un       = Un JIT만 (하위 호환)
     unvm     = Un VM만 (UV_JIT=0)
     unjit    = Un JIT만 (기본 런타임)
-    unnative = Compile Mode (`un native`)만 — 별도 컬럼에 기록
+    unnative = 하위 호환 별칭 — `unbuild`로 리다이렉트 (`un native` 커맨드 제거)
     unbuild  = standalone native exe (`un build`)만 — 빌드 가능한 벤치만 해당
-    native   = unnative + unbuild (compile mode 전체)
+    native   = unbuild와 동일 (하위 호환)
     node     = Node만
     python   = Python만
     parallel = opt-in 전용: `un build --parallel` exe를 test/parallel/manifest.txt의 run 케이스마다
                빌드·실행해 시간을 재고, RESULT|case|value 집합을 gowait-parallel.ps1과 같은 규칙으로 검증한다.
-               다른 그룹과 조합할 수 없고, 6레인 표/CSV/JSON/geomean/BENCHMARK.md에 절대 섞지 않는다.
+               다른 그룹과 조합할 수 없고, 5레인 표/CSV/JSON/geomean/BENCHMARK.md에 절대 섞지 않는다.
 
 .PARAMETER Rebuild
     cargo build --release를 먼저 실행한다.
@@ -99,8 +99,8 @@ function Parse-BenchLine([string]$line) {
 }
 
 function Parse-BareBench([string]$text, [int]$iters, [int]$reps, [int]$warmup) {
-    # Compile-mode fixtures are self-timed and print bare millisecond values
-    # (one per repetition); synthesize a BENCH-shaped record for the tables.
+    # Standalone-exe / parallel fixtures are self-timed and print bare millisecond
+    # values (one per rep); synthesize a BENCH-shaped record for the tables.
     $samples = @()
     foreach ($line in ($text -split "`n")) {
         $v = 0.0
@@ -213,15 +213,6 @@ function Invoke-Un([string]$path, [bool]$jitOff = $false) {
     return @{ code = $code; text = ($out -join "`n") }
 }
 
-function Invoke-UnNative([string]$path) {
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $out = & $Exe native $path 2>&1
-    $code = $LASTEXITCODE
-    $ErrorActionPreference = $prev
-    return @{ code = $code; text = ($out -join "`n") }
-}
-
 function Invoke-BuildExe([string]$source, [string]$exePath) {
     # Compile a plain standalone exe, run it 7 times and parse the bare float
     # each run prints (ms per workload unit). The dedicated .un fixture avoids
@@ -268,42 +259,42 @@ function Invoke-Python([string]$path, [string]$pythonExe) {
 # ---------- 측정 항목 ----------
 # Un/Node/Python이 같은 알고리즘/입력/기대값을 쓰는 트리플이다.
 $Pairs = @(
-    [pscustomobject]@{ label = "int_ops";        un = "bench/int_ops.un";   native = "bench/native_int_ops.un"; exe = "bench/native_int_ops.un"; node = "bench/node/int_ops.mjs";   python = "bench/python/int_ops.py" }
-    [pscustomobject]@{ label = "fib24";          un = "bench/fib.un";       native = "bench/native_fib_exe.un"; exe = "bench/native_fib_exe.un"; node = "bench/node/fib.mjs";       python = "bench/python/fib.py" }
-    [pscustomobject]@{ label = "native_fib24";   un = "bench/native_fib.un"; native = "bench/native_fib_exe.un"; exe = "bench/native_fib_exe.un"; node = "bench/node/fib.mjs";      python = "bench/python/fib.py" }
-    [pscustomobject]@{ label = "nested_sum_200"; un = "bench/loop.un";      native = "bench/native_loop.un"; exe = "bench/native_loop.un"; node = "bench/node/loop.mjs";     python = "bench/python/loop.py" }
-    [pscustomobject]@{ label = "qsort500";       un = "bench/sort.un";      native = "bench/native_sort.un"; exe = "bench/native_sort.un"; node = "bench/node/sort.mjs";     python = "bench/python/sort.py" }
-    [pscustomobject]@{ label = "mergesort1000";  un = "bench/mergesort.un"; native = "bench/native_mergesort.un"; exe = "bench/native_mergesort.un"; node = "bench/node/mergesort.mjs"; python = "bench/python/mergesort.py" }
-    [pscustomobject]@{ label = "rle1994";        un = "bench/string.un";    native = "bench/native_string.un"; exe = "bench/native_string.un"; node = "bench/node/string.mjs";   python = "bench/python/string.py" }
-    [pscustomobject]@{ label = "dict5000";       un = "bench/dict.un";      native = "bench/native_dict.un"; exe = "bench/native_dict.un"; node = "bench/node/dict.mjs";     python = "bench/python/dict.py" }
-    [pscustomobject]@{ label = "iter10000";      un = "bench/iter.un";      native = "bench/native_iter.un"; exe = "bench/native_iter.un"; node = "bench/node/iter.mjs";     python = "bench/python/iter.py" }
-    [pscustomobject]@{ label = "math10000";      un = "bench/math.un";      native = "bench/native_math.un"; exe = "bench/native_math.un"; node = "bench/node/math.mjs";     python = "bench/python/math.py" }
-    [pscustomobject]@{ label = "class1000";      un = "bench/class.un";     native = "bench/native_class.un"; exe = "bench/native_class.un"; node = "bench/node/class.mjs";    python = "bench/python/class.py" }
-    [pscustomobject]@{ label = "sieve30000";     un = "bench/sieve.un";     native = "bench/native_sieve.un"; exe = "bench/native_sieve.un"; node = "bench/node/sieve.mjs";    python = "bench/python/sieve.py" }
-    [pscustomobject]@{ label = "matrix48";       un = "bench/matrix.un";    native = "bench/native_matrix.un"; exe = "bench/native_matrix.un"; node = "bench/node/matrix.mjs";   python = "bench/python/matrix.py" }
-    [pscustomobject]@{ label = "sin20000";       un = "bench/floatmath.un"; native = "bench/native_floatmath.un"; exe = "bench/native_floatmath.un"; node = "bench/node/floatmath.mjs"; python = "bench/python/floatmath.py" }
-    [pscustomobject]@{ label = "call200000";     un = "bench/funccall.un";  native = "bench/native_funccall.un"; exe = "bench/native_funccall.un"; node = "bench/node/funccall.mjs";  python = "bench/python/funccall.py" }
-    [pscustomobject]@{ label = "regex6000";      un = "bench/regex.un";     native = "bench/native_regex.un"; exe = "bench/native_regex.un"; node = "bench/node/regex.mjs";    python = "bench/python/regex.py" }
-    [pscustomobject]@{ label = "str_unicode";    un = "bench/str_unicode.un";    native = "bench/native_str_unicode.un"; exe = "bench/native_str_unicode.un"; node = "bench/node/str_unicode.mjs";    python = "bench/python/str_unicode.py" }
-    [pscustomobject]@{ label = "except10000";   un = "bench/exceptions.un";     native = "bench/native_exceptions.un"; exe = "bench/native_exceptions.un"; node = "bench/node/exceptions.mjs";    python = "bench/python/exceptions.py" }
-    [pscustomobject]@{ label = "match20000";    un = "bench/match.un";          native = "bench/native_match.un"; exe = "bench/native_match.un"; node = "bench/node/match.mjs";         python = "bench/python/match.py" }
-    [pscustomobject]@{ label = "closure20000";  un = "bench/closure.un";        native = "bench/native_closure.un"; exe = "bench/native_closure.un"; node = "bench/node/closure.mjs";       python = "bench/python/closure.py" }
-    [pscustomobject]@{ label = "inherit1000";   un = "bench/inheritance.un";   native = "bench/native_inheritance.un"; exe = "bench/native_inheritance.un"; node = "bench/node/inheritance.mjs"; python = "bench/python/inheritance.py" }
-    [pscustomobject]@{ label = "set5000";       un = "bench/set.un";            native = "bench/native_set.un"; exe = "bench/native_set.un"; node = "bench/node/set.mjs";           python = "bench/python/set.py" }
-    [pscustomobject]@{ label = "enum10000";     un = "bench/enum.un";           native = "bench/native_enum.un"; exe = "bench/native_enum.un"; node = "bench/node/enum.mjs";          python = "bench/python/enum_bench.py" }
-    [pscustomobject]@{ label = "modimport2000"; un = "bench/modimport.un";      native = "bench/native_modimport_native.un"; exe = "bench/native_modimport.un"; node = "bench/node/modimport.mjs";     python = "bench/python/modimport.py" }
-    [pscustomobject]@{ label = "nanbox20000";   un = "bench/nanbox.un";         native = "bench/native_nanbox.un"; exe = "bench/native_nanbox.un"; node = "bench/node/nanbox.mjs";        python = "bench/python/nanbox.py" }
+    [pscustomobject]@{ label = "int_ops";        un = "bench/int_ops.un";   exe = "bench/native_int_ops.un"; node = "bench/node/int_ops.mjs";   python = "bench/python/int_ops.py" }
+    [pscustomobject]@{ label = "fib24";          un = "bench/fib.un";       exe = "bench/native_fib_exe.un"; node = "bench/node/fib.mjs";       python = "bench/python/fib.py" }
+    [pscustomobject]@{ label = "native_fib24";   un = "bench/native_fib.un"; exe = "bench/native_fib_exe.un"; node = "bench/node/fib.mjs";      python = "bench/python/fib.py" }
+    [pscustomobject]@{ label = "nested_sum_200"; un = "bench/loop.un";      exe = "bench/native_loop.un"; node = "bench/node/loop.mjs";     python = "bench/python/loop.py" }
+    [pscustomobject]@{ label = "qsort500";       un = "bench/sort.un";      exe = "bench/native_sort.un"; node = "bench/node/sort.mjs";     python = "bench/python/sort.py" }
+    [pscustomobject]@{ label = "mergesort1000";  un = "bench/mergesort.un"; exe = "bench/native_mergesort.un"; node = "bench/node/mergesort.mjs"; python = "bench/python/mergesort.py" }
+    [pscustomobject]@{ label = "rle1994";        un = "bench/string.un";    exe = "bench/native_string.un"; node = "bench/node/string.mjs";   python = "bench/python/string.py" }
+    [pscustomobject]@{ label = "dict5000";       un = "bench/dict.un";      exe = "bench/native_dict.un"; node = "bench/node/dict.mjs";     python = "bench/python/dict.py" }
+    [pscustomobject]@{ label = "iter10000";      un = "bench/iter.un";      exe = "bench/native_iter.un"; node = "bench/node/iter.mjs";     python = "bench/python/iter.py" }
+    [pscustomobject]@{ label = "math10000";      un = "bench/math.un";      exe = "bench/native_math.un"; node = "bench/node/math.mjs";     python = "bench/python/math.py" }
+    [pscustomobject]@{ label = "class1000";      un = "bench/class.un";     exe = "bench/native_class.un"; node = "bench/node/class.mjs";    python = "bench/python/class.py" }
+    [pscustomobject]@{ label = "sieve30000";     un = "bench/sieve.un";     exe = "bench/native_sieve.un"; node = "bench/node/sieve.mjs";    python = "bench/python/sieve.py" }
+    [pscustomobject]@{ label = "matrix48";       un = "bench/matrix.un";    exe = "bench/native_matrix.un"; node = "bench/node/matrix.mjs";   python = "bench/python/matrix.py" }
+    [pscustomobject]@{ label = "sin20000";       un = "bench/floatmath.un"; exe = "bench/native_floatmath.un"; node = "bench/node/floatmath.mjs"; python = "bench/python/floatmath.py" }
+    [pscustomobject]@{ label = "call200000";     un = "bench/funccall.un";  exe = "bench/native_funccall.un"; node = "bench/node/funccall.mjs";  python = "bench/python/funccall.py" }
+    [pscustomobject]@{ label = "regex6000";      un = "bench/regex.un";     exe = "bench/native_regex.un"; node = "bench/node/regex.mjs";    python = "bench/python/regex.py" }
+    [pscustomobject]@{ label = "str_unicode";    un = "bench/str_unicode.un";    exe = "bench/native_str_unicode.un"; node = "bench/node/str_unicode.mjs";    python = "bench/python/str_unicode.py" }
+    [pscustomobject]@{ label = "except10000";   un = "bench/exceptions.un";     exe = "bench/native_exceptions.un"; node = "bench/node/exceptions.mjs";    python = "bench/python/exceptions.py" }
+    [pscustomobject]@{ label = "match20000";    un = "bench/match.un";          exe = "bench/native_match.un"; node = "bench/node/match.mjs";         python = "bench/python/match.py" }
+    [pscustomobject]@{ label = "closure20000";  un = "bench/closure.un";        exe = "bench/native_closure.un"; node = "bench/node/closure.mjs";       python = "bench/python/closure.py" }
+    [pscustomobject]@{ label = "inherit1000";   un = "bench/inheritance.un";   exe = "bench/native_inheritance.un"; node = "bench/node/inheritance.mjs"; python = "bench/python/inheritance.py" }
+    [pscustomobject]@{ label = "set5000";       un = "bench/set.un";            exe = "bench/native_set.un"; node = "bench/node/set.mjs";           python = "bench/python/set.py" }
+    [pscustomobject]@{ label = "enum10000";     un = "bench/enum.un";           exe = "bench/native_enum.un"; node = "bench/node/enum.mjs";          python = "bench/python/enum_bench.py" }
+    [pscustomobject]@{ label = "modimport2000"; un = "bench/modimport.un";      exe = "bench/native_modimport.un"; node = "bench/node/modimport.mjs";     python = "bench/python/modimport.py" }
+    [pscustomobject]@{ label = "nanbox20000";   un = "bench/nanbox.un";         exe = "bench/native_nanbox.un"; node = "bench/node/nanbox.mjs";        python = "bench/python/nanbox.py" }
     # ---- BENCH-10/W-2026-11-24-BENCHKEY: 기존 벤치가 놓친 Un 전용 경로 ----
     # 문자열 키 dict(정수 키 dict5000의 bucket fast path와 대비),
     # NRT bytes 연산, 리스트 슬라이스 읽기/할당. node/python 트리플렛은 없고,
-    # Compile/exe 레인은 2026-11-28에 plain-core 픽스처를 추가해 연결했다.
-    [pscustomobject]@{ label = "dict_str5000"; un = "bench/dict_str_key.un"; native = "bench/native_dict_str_key.un"; exe = "bench/native_dict_str_key.un" }
-    [pscustomobject]@{ label = "bytes_ops";    un = "bench/bytes_ops.un";    native = "bench/native_bytes_ops.un"; exe = "bench/native_bytes_ops.un" }
-    [pscustomobject]@{ label = "slice_ops";    un = "bench/slice_ops.un";    native = "bench/native_slice_ops.un"; exe = "bench/native_slice_ops.un" }
+    # Exe 레인은 2026-11-28에 plain-core 픽스처를 추가해 연결했다.
+    [pscustomobject]@{ label = "dict_str5000"; un = "bench/dict_str_key.un"; exe = "bench/native_dict_str_key.un" }
+    [pscustomobject]@{ label = "bytes_ops";    un = "bench/bytes_ops.un";    exe = "bench/native_bytes_ops.un" }
+    [pscustomobject]@{ label = "slice_ops";    un = "bench/slice_ops.un";    exe = "bench/native_slice_ops.un" }
 )
 
 # ---------- 옵션: 벤치마크 필터 ----------
-# 병렬 레인은 $Pairs(6레인)가 아니라 test/parallel/manifest.txt의 픽스처를 고른다(아래 분기에서 검증).
+# 병렬 레인은 $Pairs(5레인)가 아니라 test/parallel/manifest.txt의 픽스처를 고른다(아래 분기에서 검증).
 $parallelRequested = @($Group -split ',' | ForEach-Object { $_.Trim().ToLower() }) -contains "parallel"
 if ($Only -ne "" -and -not $parallelRequested) {
     $wanted = $Only -split ',' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ }
@@ -321,15 +312,14 @@ if ($Only -ne "" -and -not $parallelRequested) {
 $eachMode = @()
 foreach ($g in ($Group -split ',' | ForEach-Object { $_.Trim().ToLower() })) {
     switch ($g) {
-        "all"   { $eachMode += @("unvm", "unjit", "python", "node", "unnative", "unbuild") }
+        "all"   { $eachMode += @("unvm", "unjit", "python", "node", "unbuild") }
         "un"    { $eachMode += "unjit" }   # 하위 호환: un == unjit
         "unvm"  { $eachMode += "unvm" }
         "unjit" { $eachMode += "unjit" }
-        # compile-mode(`un native`): 정적분석(컴파일) 기반 네이티브 경로만 별도로 측정한다.
-        # 결과는 unjit 컬럼에 담지만 -Group 이름은 native/unnative로 선택한다.
-        "unnative" { $eachMode += "unnative" }
+        # 하위 호환: `un native` 커맨드가 제거되어 unnative는 unbuild로 리다이렉트한다.
+        "unnative" { $eachMode += "unbuild" }
         "unbuild"  { $eachMode += "unbuild" }
-        "native"   { $eachMode += @("unnative", "unbuild") }
+        "native"   { $eachMode += "unbuild" }
         "node"  { $eachMode += "node" }
         "python"{ $eachMode += "python" }
         "parallel" { $eachMode += "parallel" }
@@ -339,7 +329,7 @@ foreach ($g in ($Group -split ',' | ForEach-Object { $_.Trim().ToLower() })) {
         }
     }
 }
-# 병렬 레인은 비결정적이므로 6레인과 절대 섞지 않는다. 조합 요청은 명시적으로 거부한다.
+# 병렬 레인은 비결정적이므로 5레인과 절대 섞지 않는다. 조합 요청은 명시적으로 거부한다.
 if ($eachMode -contains "parallel" -and @($eachMode | Select-Object -Unique).Count -gt 1) {
     Write-Host "-Group parallel is opt-in only and cannot be combined with other groups" -ForegroundColor Red
     exit 2
@@ -359,7 +349,7 @@ if (-not (Test-Path $Exe)) {
     exit 1
 }
 
-# ---------- opt-in 병렬 레인 (6레인과 완전 격리) ----------
+# ---------- opt-in 병렬 레인 (5레인과 완전 격리) ----------
 if ($eachMode -contains "parallel") {
     $ParallelManifest = Join-Path $Root "test\parallel\manifest.txt"
     if (-not (Test-Path $ParallelManifest)) {
@@ -630,13 +620,13 @@ foreach ($line in $EnvLines) { Write-Host $line }
 # ---------- 실행 ----------
 $Failures = 0
 $Rows = @()
-$compileOnly = -not @($eachMode | Where-Object { $_ -notin @("unnative", "unbuild") }).Count
+$buildOnly = -not @($eachMode | Where-Object { $_ -notin @("unbuild") }).Count
 
 foreach ($p in $Pairs) {
     $row = [pscustomobject]@{
-        label = $p.label; unvm = $null; unjit = $null; compile = $null; build = $null; python = $null; node = $null; memNode = $null; memPython = $null; unvmResult = $null; unjitResult = $null; compileResult = $null; buildResult = $null; pyResult = $null; nodeResult = $null; unvmSamples = @(); unjitSamples = @(); pySamples = @(); nodeSamples = @(); unvmStats = $null; unjitStats = $null; pyStats = $null; nodeStats = $null
-        unvmCode = "n/a"; unjitCode = "n/a"; compileCode = "n/a"; buildCode = "n/a"; pyCode = "n/a"; nodeCode = "n/a"
-        unvmValid = "skipped"; unjitValid = "skipped"; compileValid = "skipped"; buildValid = "skipped"; pyValid = "skipped"; nodeValid = "skipped"
+        label = $p.label; unvm = $null; unjit = $null; build = $null; python = $null; node = $null; memNode = $null; memPython = $null; unvmResult = $null; unjitResult = $null; buildResult = $null; pyResult = $null; nodeResult = $null; unvmSamples = @(); unjitSamples = @(); pySamples = @(); nodeSamples = @(); unvmStats = $null; unjitStats = $null; pyStats = $null; nodeStats = $null
+        unvmCode = "n/a"; unjitCode = "n/a"; buildCode = "n/a"; pyCode = "n/a"; nodeCode = "n/a"
+        unvmValid = "skipped"; unjitValid = "skipped"; buildValid = "skipped"; pyValid = "skipped"; nodeValid = "skipped"
     }
     if ($eachMode -contains "unvm") {
         $r = Invoke-Un $p.un $true
@@ -645,26 +635,6 @@ foreach ($p in $Pairs) {
         $row.unvmResult = Get-Results $r.text
         $row.unvmSamples = Get-Samples $r.text
         foreach ($line in ($r.text -split "`n")) { $b = Parse-BenchLine $line; if ($b) { $row.unvm = $b } }
-    }
-    if ($eachMode -contains "unnative" -and -not $p.vmOnly) {
-        # Compile Mode (un native): separate column, never overwrites unjit.
-        # vmOnly 워크로드는 VM/JIT 레인 전용 (아직 TIR/codegen 미지원).
-        $r = Invoke-UnNative $(if ($p.native) { $p.native } else { $p.un })
-        $row.compileCode = $r.code; $row.compileValid = Get-Validation $r.text
-        if ($r.code -ne 0) {
-            if ($r.text -match "compile error:") {
-                # Dynamic/untyped workloads are intentionally outside compile mode.
-                $row.compileValid = "compile-rejected (skipped)"
-            } else {
-                Write-Host "[BAD]  native $($p.un) exit=$($r.code)" -ForegroundColor Red; $Failures += 1
-            }
-        }
-        $row.compileResult = Get-Results $r.text
-        foreach ($line in ($r.text -split "`n")) { $b = Parse-BenchLine $line; if ($b) { $row.compile = $b } }
-        if (-not $row.compile -and $r.code -eq 0) {
-            $row.compile = Parse-BareBench $r.text 1 7 2
-            if ($row.compile) { $row.compileValid = "self-timed (no asserts)" }
-        }
     }
     if ($eachMode -contains "unbuild" -and $p.exe) {
         $exePath = Join-Path $env:TEMP ("un_bench_" + $p.label + "_" + [guid]::NewGuid().ToString("N") + ".exe")
@@ -722,7 +692,7 @@ foreach ($p in $Pairs) {
     # ---------- cross-lane 결과 대조 ----------
     # 모든 레인이 같은 RESULT|label|value 를 출력해야 한다. 한 레인이라도 다르면 실패.
     $laneResults = @{}
-    foreach ($entry in @(@("vm",$row.unvmResult), @("jit",$row.unjitResult), @("compile",$row.compileResult), @("exe",$row.buildResult), @("python",$row.pyResult), @("node",$row.nodeResult))) {
+    foreach ($entry in @(@("vm",$row.unvmResult), @("jit",$row.unjitResult), @("exe",$row.buildResult), @("python",$row.pyResult), @("node",$row.nodeResult))) {
         if ($null -eq $entry[1]) { continue }
         foreach ($key in $entry[1].Keys) {
             if (-not $laneResults.ContainsKey($key)) { $laneResults[$key] = @{} }
@@ -737,7 +707,7 @@ foreach ($p in $Pairs) {
             $Failures += 1
         }
     }
-    if (-not $compileOnly -and -not $row.unvm -and -not $row.unjit -and -not $row.compile -and -not $row.build -and -not $row.python -and -not $row.node) {
+    if (-not $buildOnly -and -not $row.unvm -and -not $row.unjit -and -not $row.build -and -not $row.python -and -not $row.node) {
         Write-Host "[BAD]  no BENCH line for $($p.label)" -ForegroundColor Red
         $Failures += 1
     }
@@ -746,13 +716,13 @@ foreach ($p in $Pairs) {
 
 # ---------- 지표 계산 ----------
 function ItersOf($row) {
-    foreach ($k in @("unjit", "compile", "build", "unvm", "python", "node")) {
+    foreach ($k in @("unjit", "build", "unvm", "python", "node")) {
         if ($row.$k) { return $row.$k.iters }
     }
     return 0
 }
 function BitOf($row) {
-    foreach ($k in @("unjit", "compile", "build", "unvm", "python", "node")) {
+    foreach ($k in @("unjit", "build", "unvm", "python", "node")) {
         if ($row.$k) { return @{ reps = $row.$k.reps; warmup = $row.$k.warmup } }
     }
     return @{ reps = 0; warmup = 0 }
@@ -774,8 +744,8 @@ function Geomean([double[]]$values) {
 
 # ---------- 표 ----------
 Write-Host ""
-Write-Host ("{0,-15} {1,6} {2,10} {3,10} {4,11} {5,9} {6,10} {7,10} {8,8} {9,8} {10,8} {11,8}" -f `
-    "label", "iters", "un vm(ms)", "un jit(ms)", "native(ms)", "exe(ms)", "python(ms)", "node(ms)", "vm/py", "jit/py", "jit/node", "py/node")
+Write-Host ("{0,-15} {1,6} {2,10} {3,10} {4,9} {5,10} {6,10} {7,8} {8,8} {9,8} {10,8}" -f `
+    "label", "iters", "un vm(ms)", "un jit(ms)", "exe(ms)", "python(ms)", "node(ms)", "vm/py", "jit/py", "jit/node", "py/node")
 
 function FmtOrNA($v, $f) {
     if ($null -eq $v) { return "n/a" }
@@ -793,14 +763,13 @@ foreach ($row in $Rows) {
     $rPYN   = RatioOf $row.python $row.node
     $vmMedian = MedianOf $row.unvm
     $jitMedian = MedianOf $row.unjit
-    $compileMedian = MedianOf $row.compile
     $buildMedian = MedianOf $row.build
     $pyMedian = MedianOf $row.python
     $nodeMedian = MedianOf $row.node
-    Write-Host ("{0,-15} {1,6} {2,10} {3,10} {4,11} {5,9} {6,10} {7,10} {8,8} {9,8} {10,8} {11,8}" -f `
+    Write-Host ("{0,-15} {1,6} {2,10} {3,10} {4,9} {5,10} {6,10} {7,8} {8,8} {9,8} {10,8}" -f `
         $row.label, (ItersOf $row),
         (FmtOrNA $vmMedian "F3"), (FmtOrNA $jitMedian "F3"),
-        (FmtOrNA $compileMedian "F3"), (FmtOrNA $buildMedian "F3"),
+        (FmtOrNA $buildMedian "F3"),
         (FmtOrNA $pyMedian "F3"), (FmtOrNA $nodeMedian "F3"),
         (FmtOrNA $rVMPY "F3"), (FmtOrNA $rJITPY "F3"), (FmtOrNA $rJITN "F3"), (FmtOrNA $rPYN "F3"))
 }
@@ -831,7 +800,6 @@ if ($PreviousCsv -and (Test-Path $PreviousCsv)) {
     }
     $iUnjit = & $colFor "unjit_median_ms"
     if ($null -eq $iUnjit) { $iUnjit = & $colFor "un_median_ms" }   # 이전 포맷 폴백
-    $iCompile = & $colFor "compile_median_ms"
     $iBuild = & $colFor "build_median_ms"
     $iPython = & $colFor "python_median_ms"
     $iNode = & $colFor "node_median_ms"
@@ -839,19 +807,18 @@ if ($PreviousCsv -and (Test-Path $PreviousCsv)) {
         $parts = $line -split ","
         if ($parts.Count -lt 10) { continue }
         $get = { param($idx) if ($null -eq $idx) { $null } else { $v = $parts[$idx]; if ($v -match '^-?\d+(\.\d+)?$') { [double]::Parse($v, [System.Globalization.CultureInfo]::InvariantCulture) } else { $null } } }
-        $prev[$parts[0]] = @{ unjit = (& $get $iUnjit); compile = (& $get $iCompile); build = (& $get $iBuild); python = (& $get $iPython); node = (& $get $iNode) }
+        $prev[$parts[0]] = @{ unjit = (& $get $iUnjit); build = (& $get $iBuild); python = (& $get $iPython); node = (& $get $iNode) }
     }
     foreach ($row in $Rows) {
         if (-not $prev.ContainsKey($row.label)) { continue }
         $p = $prev[$row.label]
         $cur = @{
             unjit = if ($row.unjit) { $row.unjit.median } else { $null }
-            compile = if ($row.compile) { $row.compile.median } else { $null }
             build = if ($row.build) { $row.build.median } else { $null }
             python = if ($row.python) { $row.python.median } else { $null }
             node = if ($row.node) { $row.node.median } else { $null }
         }
-        foreach ($lang in @("unjit", "compile", "build", "python", "node")) {
+        foreach ($lang in @("unjit", "build", "python", "node")) {
             if ($null -ne $cur[$lang] -and $null -ne $p[$lang] -and $p[$lang] -gt 0) {
                 $change = ($cur[$lang] - $p[$lang]) / $p[$lang] * 100.0
                 $Comparisons += [pscustomobject]@{ label = $row.label; lang = $lang; pct = $change }
@@ -886,13 +853,13 @@ foreach ($row in $Rows) {
 }
 # ---------- 저장 ----------
 $Csv = @()
-$Header = "label,iters,reps,warmup,unvm_min_ms,unvm_median_ms,unvm_avg_ms,unvm_max_ms,unvm_stddev_ms,unvm_ops,unjit_min_ms,unjit_median_ms,unjit_avg_ms,unjit_max_ms,unjit_stddev_ms,unjit_ops,compile_min_ms,compile_median_ms,compile_avg_ms,compile_max_ms,compile_stddev_ms,compile_ops,build_min_ms,build_median_ms,build_avg_ms,build_max_ms,build_stddev_ms,build_ops,python_min_ms,python_median_ms,python_avg_ms,python_max_ms,python_stddev_ms,python_ops,node_min_ms,node_median_ms,node_avg_ms,node_max_ms,node_stddev_ms,node_ops,python_heap_delta_mb,python_heap_mb,node_heap_delta_mb,unvm_validation,unjit_validation,compile_validation,build_validation,python_validation,node_validation"
+$Header = "label,iters,reps,warmup,unvm_min_ms,unvm_median_ms,unvm_avg_ms,unvm_max_ms,unvm_stddev_ms,unvm_ops,unjit_min_ms,unjit_median_ms,unjit_avg_ms,unjit_max_ms,unjit_stddev_ms,unjit_ops,build_min_ms,build_median_ms,build_avg_ms,build_max_ms,build_stddev_ms,build_ops,python_min_ms,python_median_ms,python_avg_ms,python_max_ms,python_stddev_ms,python_ops,node_min_ms,node_median_ms,node_avg_ms,node_max_ms,node_stddev_ms,node_ops,python_heap_delta_mb,python_heap_mb,node_heap_delta_mb,unvm_validation,unjit_validation,build_validation,python_validation,node_validation"
 $Csv += $Header
 
 foreach ($row in $Rows) {
     $b = BitOf $row
     $cells = @($row.label, (ItersOf $row), $b.reps, $b.warmup)
-    foreach ($k in @("unvm", "unjit", "compile", "build", "python", "node")) {
+    foreach ($k in @("unvm", "unjit", "build", "python", "node")) {
         $v = $row.$k
         if ($null -ne $v) {
             $sMin = Fmt $v.min "F6"; $sMed = Fmt $v.median "F6"; $sAvg = Fmt $v.avg "F6"
@@ -905,7 +872,7 @@ foreach ($row in $Rows) {
     $cells += $(if ($row.memPython) { Fmt $row.memPython.delta "F3" } else { "n/a" })
     $cells += $(if ($row.memPython) { Fmt $row.memPython.heap "F3" } else { "n/a" })
     $cells += $(if ($row.memNode) { Fmt $row.memNode.delta "F3" } else { "n/a" })
-    $cells += @($row.unvmValid, $row.unjitValid, $row.compileValid, $row.buildValid, $row.pyValid, $row.nodeValid)
+    $cells += @($row.unvmValid, $row.unjitValid, $row.buildValid, $row.pyValid, $row.nodeValid)
     $Csv += ($cells -join ",")
 }
 
@@ -918,13 +885,13 @@ $Json = @{
     rows     = $Rows | ForEach-Object {
         @{
             label = $_.label
-            unvm  = $_.unvm; unjit = $_.unjit; compile = $_.compile; build = $_.build; python = $_.python; node = $_.node
+            unvm  = $_.unvm; unjit = $_.unjit; build = $_.build; python = $_.python; node = $_.node
             # CSV에도 있는 heap 필드를 JSON에도 넣어 둔다. 없으면 §10 메모리 표를 결과 파일만으로 재생성할 수 없다.
             memNode = $_.memNode; memPython = $_.memPython
             unvmValidation = $_.unvmValid; unjitValidation = $_.unjitValid
-            compileValidation = $_.compileValid; buildValidation = $_.buildValid
+            buildValidation = $_.buildValid
             pythonValidation = $_.pyValid; nodeValidation = $_.nodeValid
-            results = @{ vm=$_.unvmResult; jit=$_.unjitResult; compile=$_.compileResult; exe=$_.buildResult; python=$_.pyResult; node=$_.nodeResult }
+            results = @{ vm=$_.unvmResult; jit=$_.unjitResult; exe=$_.buildResult; python=$_.pyResult; node=$_.nodeResult }
             stats = @{ vm=$_.unvmStats; jit=$_.unjitStats; python=$_.pyStats; node=$_.nodeStats }
         }
     }
@@ -943,8 +910,8 @@ if (-not $NoSave) {
     $firstBit = BitOf $Rows[0]
     $Md += "- 측정: warmup=$($firstBit.warmup), reps=$($firstBit.reps), 중앙값 비교"
     $Md += ""
-    $Md += "| label | iters | Un VM (ms) | Un JIT (ms) | Native (ms) | Exe (ms) | Python (ms) | Node (ms) | JIT/Python | JIT/Node |"
-    $Md += "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+    $Md += "| label | iters | Un VM (ms) | Un JIT (ms) | Exe (ms) | Python (ms) | Node (ms) | JIT/Python | JIT/Node |"
+    $Md += "|---|---|---:|---:|---:|---:|---:|---:|---:|"
     foreach ($row in $Rows) {
         $b = BitOf $row
         $rVMPY = RatioOf $row.unvm $row.python
@@ -954,7 +921,6 @@ if (-not $NoSave) {
             $row.label, (ItersOf $row),
             $(if ($row.unvm) { Fmt $row.unvm.median "F4" } else { "n/a" }),
             $(if ($row.unjit) { Fmt $row.unjit.median "F4" } else { "n/a" }),
-            $(if ($row.compile) { Fmt $row.compile.median "F4" } else { "n/a" }),
             $(if ($row.build) { Fmt $row.build.median "F4" } else { "n/a" }),
             $(if ($row.python) { Fmt $row.python.median "F4" } else { "n/a" }),
             $(if ($row.node) { Fmt $row.node.median "F4" } else { "n/a" }),
@@ -981,14 +947,12 @@ $geoJitN   = Geomean $jitVsNode
 $geoVmPy   = Geomean $vmVsPy
 $geoVmN    = Geomean $vmVsNode
 $geoPyN    = Geomean $pyVsNode
-$jitVsCompile = @(); $jitVsBuild = @()
+$jitVsBuild = @()
 foreach ($row in $Rows) {
-    # RatioOf candidate baseline => baseline/candidate. 라벨이 "JIT / Compile",
-    # "JIT / Exe"이므로 candidate에 compile/build를 넣어야 JIT가 분자가 된다.
-    $c = RatioOf $row.compile $row.unjit; if ($c) { $jitVsCompile += $c }
-    $d = RatioOf $row.build   $row.unjit; if ($d) { $jitVsBuild += $d }
+    # RatioOf candidate baseline => baseline/candidate. 라벨이 "JIT / Exe"이므로
+    # candidate에 build를 넣어야 JIT가 분자가 된다.
+    $d = RatioOf $row.build $row.unjit; if ($d) { $jitVsBuild += $d }
 }
-$geoJitCompile = Geomean $jitVsCompile
 $geoJitBuild   = Geomean $jitVsBuild
 Write-Host ""
 Write-Host "Geomean ratios (>1 = first language is faster):"
@@ -997,7 +961,6 @@ Write-Host ("{0,-12} {1}" -f "Un JIT / Node",   $(if ($geoJitN) { Fmt $geoJitN "
 Write-Host ("{0,-12} {1}" -f "Un VM / Python",  $(if ($geoVmPy) { Fmt $geoVmPy "F3" } else { "n/a" }))
 Write-Host ("{0,-12} {1}" -f "Un VM / Node",    $(if ($geoVmN) { Fmt $geoVmN "F3" } else { "n/a" }))
 Write-Host ("{0,-12} {1}" -f "Python / Node",   $(if ($geoPyN) { Fmt $geoPyN "F3" } else { "n/a" }))
-Write-Host ("{0,-12} {1}" -f "JIT / Compile",  $(if ($geoJitCompile) { Fmt $geoJitCompile "F3" } else { "n/a" }))
 Write-Host ("{0,-12} {1}" -f "JIT / Exe",      $(if ($geoJitBuild) { Fmt $geoJitBuild "F3" } else { "n/a" }))
 
 # ---------- BENCHMARK.md 재생성 ----------
@@ -1018,7 +981,6 @@ if ($Report) {
             $row.label, (ItersOf $row),
             $(if ($row.unvm) { Fmt $row.unvm.median "F4" } else { "N/A" }),
             $(if ($row.unjit) { Fmt $row.unjit.median "F4" } else { "N/A" }),
-            $(if ($row.compile) { Fmt $row.compile.median "F4" } else { "N/A" }),
             $(if ($row.build) { Fmt $row.build.median "F4" } else { "N/A" }),
             $(if ($row.python) { Fmt $row.python.median "F4" } else { "N/A" }),
             $(if ($row.node) { Fmt $row.node.median "F4" } else { "N/A" }),
@@ -1039,8 +1001,8 @@ if ($Report) {
     $out += ""
     $out += "| 노드 | 내용 |"
     $out += "|---|---|"
-    $out += "| 측정 언어 | Un VM (UV_JIT=0), Un JIT(기본), Compile Mode(un native), standalone exe(un build), CPython, Node.js |"
-    $out += "| 측정 방식 | 언어 3레인: 워밍업 2회 → reps=7회 / Compile: 자체 타이밍 1회 / Exe: 워밍업 1회 + 7회, Median 비교 |"
+    $out += "| 측정 언어 | Un VM (UV_JIT=0), Un JIT(기본), standalone exe(un build), CPython, Node.js |"
+    $out += "| 측정 방식 | 언어 3레인(Un VM/Un JIT, Python, Node): 워밍업 2회 → reps=7회 / Exe: 워밍업 1회 + 7회, Median 비교 |"
     $out += "| 저장 위치 | bench/results/<timestamp>/results.csv, results.json, results.md |"
     $out += "| 보고서 | 이 문서(BENCHMARK.md)은 -Report로 자동 생성된다 |"
     $out += "| 비교 지표 | 중앙값, 종합은 기하평균(∏ rᵢ^(1/n)) |"
@@ -1075,8 +1037,8 @@ if ($Report) {
     $out += ""
     $out += "## 4. Results (all)"
     $out += ""
-    $out += "| Benchmark | iters | Un VM (ms) | Un JIT (ms) | Native (ms) | Exe (ms) | Python (ms) | Node (ms) | JIT/Python | JIT/Node |"
-    $out += "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    $out += "| Benchmark | iters | Un VM (ms) | Un JIT (ms) | Exe (ms) | Python (ms) | Node (ms) | JIT/Python | JIT/Node |"
+    $out += "|---|---:|---:|---:|---:|---:|---:|---:|---:|"
     foreach ($row in $Rows) {
         $cells = & $BenchRow $row
         $out += ("| " + ($cells -join " | ") + " |")
@@ -1092,12 +1054,12 @@ if ($Report) {
     foreach ($cat in $categoryMap) {
         $out += "## $($cat.name)"
         $out += ""
-        # §4와 같은 10열 헤더를 쓴다. $BenchRow도 10셀을 내므로 헤더를 8열로 두면 표가 깨진다.
-        $out += "| Benchmark | iters | Un VM (ms) | Un JIT (ms) | Native (ms) | Exe (ms) | Python (ms) | Node (ms) | JIT/Python | JIT/Node |"
-        $out += "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        # §4와 같은 9열 헤더를 쓴다. $BenchRow도 9셀을 내므로 헤더를 다른 열 수로 두면 표가 깨진다.
+        $out += "| Benchmark | iters | Un VM (ms) | Un JIT (ms) | Exe (ms) | Python (ms) | Node (ms) | JIT/Python | JIT/Node |"
+        $out += "|---|---:|---:|---:|---:|---:|---:|---:|---:|"
         foreach ($member in $cat.members) {
             $r = $Rows | Where-Object { $_.label -eq $member } | Select-Object -First 1
-            if ($null -eq $r) { $out += "| $member | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |"; continue }
+            if ($null -eq $r) { $out += "| $member | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |"; continue }
             $cells = & $BenchRow $r
             $out += ("| " + ($cells -join " | ") + " |")
         }
@@ -1121,17 +1083,16 @@ if ($Report) {
     $out += "- **N/A** — Un의 pool/go/lock은 단일 스레드 협력형 shim이므로(TD-39)"
     $out += "  진정한 병렬성을 측정할 수 없고, 언어별 동시성 모델이 달라 공정할 비교가 성립하지 않는다."
     $out += ""
-    $out += "### Native/Exe 픽스처 상태 (2026-11-28)"
+    $out += "### Exe 픽스처 상태 (2026-11-28)"
     $out += "- re.find_all/re.split, str.split/to_upper, set.add/contains/in, 중첩 리스트,"
     $out += "  f-string 정수 보간, float //와 %, list[str].add, Slice 대입, lambda func 타입,"
     $out += "  loop-local annotated list, 파생 __init__의 상속 필드 쓰기는 plain core에서"
     $out += "  구현되어 각 픽스처가 원본 알고리즘을 사용한다(기대값 VM/plain 동일 확인)."
-    $out += "- modimport2000: exe 레인은 실제 사용자 모듈 import를 사용한다. Compile Mode"
-    $out += "  (un native)는 모듈 함수를 core로 등록하지 않아 동일 연산의 로컬 함수를 사용한다."
+    $out += "- modimport2000: exe 레인은 실제 사용자 모듈 import를 사용한다."
     $out += ""
     $out += "## 12. Overall Comparison"
     $out += ""
-    $out += "6레인 전체 결과는 §4 Results (all)과 완전히 같다. 중복 표를 생략하고 §4를 기준으로 사용한다."
+    $out += "5레인 전체 결과는 §4 Results (all)과 완전히 같다. 중복 표를 생략하고 §4를 기준으로 사용한다."
     $out += "원시 통계는 bench/results/<timestamp>/results.json, 요약 차트와 CV/95% CI/이상치는"
     $out += "bench/report.html에서 확인할 수 있다."
     $out += ""

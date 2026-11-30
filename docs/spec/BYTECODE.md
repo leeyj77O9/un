@@ -253,6 +253,10 @@ proto table   : count u32 + protos
   `jit_cache::get_tir_entry`로 조회되고 `UV_JIT` 설정을 우회한다 —
   `try_call_jit`가 TIR 맵을 최우선 조회하므로 `UV_JIT=0`에서도 TIR 네이티브
   경로가 유지된다. 바이트코드 JIT 엔트리만 `UV_JIT`에 따라 켜지고 꺼진다.
+- **Deprecated 경로(D-105, 제거 3단계 예정):** 위 `TIR_FNS` 등록/`get_tir_entry`
+  조회는 `un native`의 in-process TIR→VM JIT 경로다. 현재도 동작하지만 명령과 함께
+  deprecated이며, 대체는 `un check` + `un build`(plain/`--embed`)다. `.unbc`
+  포맷·opcode·바이트코드 JIT(`JIT_FNS`)는 변경되지 않는다.
 
 ## 9. 확장 예약 영역
 
