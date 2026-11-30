@@ -1810,3 +1810,40 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
 - **한계 / 후속**: 구조 연산은 스냅샷 전체를 복사하므로 O(n)이다(잠금 비용 제거가 우선).
   스냅샷을 회수하지 않아 메모리는 프로세스 수명 동안 단조 증가한다. 엔트리 심볼 call
   conv(D-106 미결정 항목)와 generated-code Value128 전환(Task 4~8)은 이 결정과 독립이다.
+
+## D-108 | plain-build 엔트리 심볼 calling convention — 어댑터로 명시적 경계 유지 | Accepted
+
+- **배경**: D-106은 값을 운반하는 Cranelift/Rust 심볼을 `CallConv::SystemV` /
+  `extern "sysv64"`(두 I64 lane, RDI/RSI → RAX/RDX)로 확정했고, 엔트리 심볼
+  (`un_main`)과 standalone 드라이버는 별도 명시 결정 대상으로 남겼다. Task 4에서
+  생성 함수 본문을 두 lane으로 바꾸면서 이 미결정을 해소한다.
+
+- **결정 (verbatim)**:
+  > 모든 생성 함수 본문(`un_v128_main`, `un_v128_N`)은 `CallConv::SystemV`의
+  > 두 I64 lane `(tag, payload)`를 사용한다. 반면 외부로 노출되는 `un_main`과
+  > `un_tir_N` 심볼은 기존 단어(Windows fastcall, `extern "C"`) ABI를 **유지**하고,
+  > 각 심볼을 얇은 어댑터로 구현해 단어 인자를 `(tag, payload)` lane으로 변환해
+  > 본문을 호출한 뒤 payload lane만 다시 꺼내 반환한다. 즉 call conv가 섞이되
+  > **모든 경계가 어댑터라는 명시적 코드로 고정**되며, 어떤 호출부도 두 규약을
+  > 암묵적으로 가정하지 않는다. 드라이버(`rust/src/main.rs`,
+  > `bench/obj_fib_driver.rs`)의 `extern "C" fn un_main() -> i64` 선언은 변경하지
+  > 않는다 — 인자가 0개이고 반환이 RAX의 단일 I64이므로 SysV와 fastcall이 이
+  > 시그니처에서 동일하며, 어댑터가 그 우연한 일치를 제거한다. NRT의 간접 호출
+  > (`rust/nrt/src/abi.rs`)도 `extern "C"` transmute를 그대로 사용하고 어댑터를
+  > 통해서만 생성 코드에 닿는다. Task 7/8이 NRT 호출부와 old u64 심볼을 전환할 때
+  > 이 어댑터를 함께 제거해 단일 Value128 표면으로 수렴한다.
+
+- **하지 않은 것**: `un_main`의 공개 시그니처를 두 lane으로 바꾸지 않았다(드라이버와
+  NRT가 아직 단어 ABI를 쓰므로 mixed promotion이 됨). Windows ABI 라이브러리를
+  SysV로 호출하지도 않았다 — 값을 운반하는 NRT 심볼만 `extern "sysv64"`이고,
+  나머지 FFI는 기존 call conv를 유지한다.
+
+- **다중 반환**: 내부 전파 함수는 `(tag, payload, error flag)` 세 값을 반환한다.
+  SystemV의 첫 두 정수 반환 레지스터는 RAX/RDX이고 세 번째는
+  `enable_llvm_abi_extensions` 플래그로 RCX를 쓴다. 세 번째 값은 생성 코드끼리만
+  오가며 Rust/NRT 심볼은 절대 받지 않으므로 D-106의 두 lane 경계는 훼손되지 않는다.
+
+- **검증 (Task 4)**: `cargo build --release --workspace` 0 errors/0 warnings,
+  `cargo test --release --workspace` 전부 통과, `scripts/exe-diff.ps1` 78/0
+  (클래스·클로저·모듈·예외 포함 plain exe가 `un run`과 byte-identical),
+  `scripts/obj-demo.ps1`의 `un obj` → 링크 → 실행이 `fib = 55`로 통과.

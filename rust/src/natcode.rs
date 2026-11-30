@@ -7,6 +7,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::TrapCode;
 use cranelift_codegen::ir::{types, Block, AbiParam, BlockArg, InstBuilder, MemFlagsData, UserFuncName};
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use std::path::Path;
 
@@ -20,6 +21,43 @@ use std::collections::{HashMap, HashSet};
 pub enum NativeMode {
     Vm,
     Obj,
+}
+
+// Value128 tag lanes. These mirror `rust/nrt/src/value.rs` and are duplicated
+// here because `nrt` is a staticlib with no Rust dependency from `unvm` — the
+// same single-source-per-crate arrangement `jit_cache.rs` uses for JIT tags.
+// D-106: lo lane = tag, hi lane = payload; two I64 registers under SystemV.
+const V128_TAG_INT: i64 = 0;
+const V128_TAG_FLOAT: i64 = 1;
+const V128_TAG_BOOL: i64 = 3;
+const V128_TAG_NONE: i64 = 4;
+const V128_TAG_PTR: i64 = 6;
+
+/// Tag lane for a statically typed TIR value. Scalars are known at compile
+/// time, so no runtime tag test is emitted on the scalar path.
+fn v128_tag(ty: &TirTy) -> i64 {
+    match ty {
+        TirTy::Int => V128_TAG_INT,
+        TirTy::Float => V128_TAG_FLOAT,
+        TirTy::Bool => V128_TAG_BOOL,
+        // Every other TIR type is an opaque NRT heap handle at the ABI boundary.
+        _ => V128_TAG_PTR,
+    }
+}
+
+/// Restore the local SSA type from an I64 payload lane. Float travels as its
+/// exact f64 bits; Bool as a zero-extended I64. This is the inverse of the
+/// conversion applied when a value is written into a two-lane parameter/return.
+fn lane_to_ssa(
+    v: cranelift_codegen::ir::Value,
+    ty: &TirTy,
+    builder: &mut FunctionBuilder,
+) -> cranelift_codegen::ir::Value {
+    match ty {
+        TirTy::Float => builder.ins().bitcast(types::F64, MemFlagsData::new(), v),
+        TirTy::Bool => builder.ins().ireduce(types::I8, v),
+        _ => v,
+    }
 }
 
 #[cfg(test)]
@@ -207,13 +245,11 @@ fn compute_error_free(tir: &TirProgram) -> (Vec<bool>, bool) {
 
 fn emit_trap_stub(
     module: &mut ObjectModule,
-    f: &TirFn,
     fid: cranelift_module::FuncId,
-    propagate_error: bool,
+    sig: &cranelift_codegen::ir::Signature,
 ) -> Result<(), String> {
-    let sig = internal_signature(module, f, NativeMode::Obj, propagate_error);
     let mut ctx = module.make_context();
-    ctx.func.signature = sig;
+    ctx.func.signature = sig.clone();
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
     let mut bctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut bctx);
@@ -475,6 +511,11 @@ pub fn obj_compile(
 
     let mut flag_builder = settings::builder();
     let _ = flag_builder.set("is_pic", "false");
+    // A propagating generated function returns (tag, payload, error flag).
+    // SystemV has RAX/RDX for the first two; this flag exposes RCX for the
+    // third. All such functions are generated callers/callees, never the
+    // `extern "sysv64"` NRT bridges, so the D-106 two-lane boundary is intact.
+    let _ = flag_builder.set("enable_llvm_abi_extensions", "true");
     let native = cranelift_native::builder()
         .map_err(|e| format!("native ISA unsupported: {e:?}"))?;
     let isa = native
@@ -509,24 +550,40 @@ pub fn obj_compile(
         })
         .collect();
 
+    // Every generated body is a two-lane Value128 function (`un_v128_*`).
+    // The exported `un_main` / `un_tir_N` symbols are thin single-word adapters
+    // for the unchanged standalone driver and NRT indirect-call shim (D-106).
     let mut fids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
+    let mut legacy_fids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
     let mut skipped: Vec<String> = Vec::new();
     for (i, f) in tir.functions.iter().enumerate() {
         let is_entry = i == entry_index;
-        let symbol = if is_entry {
+        let legacy_symbol = if is_entry {
             "un_main".to_string()
         } else {
             format!("un_tir_{i}")
         };
+        let inner_symbol = if is_entry {
+            "un_v128_main".to_string()
+        } else {
+            format!("un_v128_{i}")
+        };
+        let internal_sig = internal_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
+        let legacy_sig = legacy_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
         // Method pointers are referenced from the generated driver, so every
         // emitted function must be link-visible, not just the entry point.
         let linkage = Linkage::Export;
-        let sig = internal_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
-        match module.declare_function(&symbol, linkage, &sig) {
+        match module.declare_function(&inner_symbol, linkage, &internal_sig) {
             Ok(fid) => {
                 fids.insert(i, fid);
             }
-            Err(e) => skipped.push(format!("{}: declare {symbol}: {e:?}", f.name)),
+            Err(e) => skipped.push(format!("{}: declare {inner_symbol}: {e:?}", f.name)),
+        }
+        match module.declare_function(&legacy_symbol, linkage, &legacy_sig) {
+            Ok(fid) => {
+                legacy_fids.insert(i, fid);
+            }
+            Err(e) => skipped.push(format!("{}: declare {legacy_symbol}: {e:?}", f.name)),
         }
     }
 
@@ -534,20 +591,27 @@ pub fn obj_compile(
     let callobj_targets = callobj_closure_targets(tir);
     let mut emitted: Vec<String> = Vec::new();
     for (i, f) in tir.functions.iter().enumerate() {
-        let Some(&fid) = fids.get(&i) else {
+        let (Some(&fid), Some(&legacy_fid)) = (fids.get(&i), legacy_fids.get(&i)) else {
             skipped.push(format!("{}: declaration failed", f.name));
             continue;
         };
-        let sig = internal_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
+        let internal_sig = internal_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
+        let legacy_sig = legacy_signature(&module, f, NativeMode::Obj, propagate.contains(&i));
         let needs_frame = error_free.get(i).copied().map(|p| !p).unwrap_or(true);
         let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            emit_internal(f, &mut module, &fids, fid, &sig, &tir.functions, &tir.class_field_order, NativeMode::Obj, needs_frame, closure_calls_frame_free, propagate.contains(&i), &propagate, parallel, &callobj_targets)
+            emit_internal(f, &mut module, &fids, fid, &internal_sig, &tir.functions, &tir.class_field_order, NativeMode::Obj, needs_frame, closure_calls_frame_free, propagate.contains(&i), &propagate, parallel, &callobj_targets)
         }));
         match guard {
-            Ok(Ok(())) => emitted.push(f.name.clone()),
+            Ok(Ok(())) => {
+                match emit_legacy_adapter(f, &mut module, legacy_fid, fid, &legacy_sig, propagate.contains(&i)) {
+                    Ok(()) => emitted.push(f.name.clone()),
+                    Err(()) => skipped.push(format!("{}: legacy adapter failed", f.name)),
+                }
+            }
             _ => {
                 skipped.push(format!("{}: emission failed (trap stub emitted)", f.name));
-                let _ = emit_trap_stub(&mut module, f, fid, propagate.contains(&i));
+                let _ = emit_trap_stub(&mut module, fid, &internal_sig);
+                let _ = emit_trap_stub(&mut module, legacy_fid, &legacy_sig);
             }
         }
     }
@@ -610,7 +674,11 @@ fn declare_import<M: Module>(
     module.declare_function(name, Linkage::Import, &sig).map_err(|_| ())
 }
 
-fn internal_signature<M: Module>(module: &M, f: &TirFn, mode: NativeMode, propagate_error: bool) -> cranelift_codegen::ir::Signature {
+/// The pre-Value128, single-word signature. Only used for the exported
+/// `un_main` / `un_tir_N` adapter symbols that the standalone driver and the
+/// NRT indirect-call shim (`nrt/src/abi.rs`) still call on Windows fastcall.
+/// Task 7/8 migrate those callers; the adapters keep this slice byte-identical.
+fn legacy_signature<M: Module>(module: &M, f: &TirFn, mode: NativeMode, propagate_error: bool) -> cranelift_codegen::ir::Signature {
     let mut sig = module.make_signature();
     for t in &f.params {
         sig.params.push(AbiParam::new(match t {
@@ -633,12 +701,104 @@ fn internal_signature<M: Module>(module: &M, f: &TirFn, mode: NativeMode, propag
         }
     }
     if propagate_error {
-        // Internal Obj-mode convention: a trailing i64 flag lets a compiled
-        // caller route a callee's error to its own catch handler. The public
-        // `un_main` symbol and NRT-called lambdas/methods never take this path.
         sig.returns.push(AbiParam::new(types::I64));
     }
     sig
+}
+
+/// Value128 signature for a generated function: every value parameter and
+/// return is a pair of I64 lanes `(tag, payload)` in RDI/RSI → RAX/RDX
+/// (`CallConv::SystemV`, D-106). A trailing I64 error flag is preserved for
+/// internal direct-call error propagation.
+fn internal_signature<M: Module>(module: &M, f: &TirFn, _mode: NativeMode, propagate_error: bool) -> cranelift_codegen::ir::Signature {
+    let mut sig = module.make_signature();
+    sig.call_conv = CallConv::SystemV;
+    for _ in &f.params {
+        sig.params.push(AbiParam::new(types::I64)); // lo: tag
+        sig.params.push(AbiParam::new(types::I64)); // hi: payload
+    }
+    sig.returns.push(AbiParam::new(types::I64)); // lo: tag
+    sig.returns.push(AbiParam::new(types::I64)); // hi: payload
+    if propagate_error {
+        sig.returns.push(AbiParam::new(types::I64));
+    }
+    sig
+}
+
+/// Declare an `extern "sysv64"` NRT bridge. Value128 parameters are passed as
+/// two I64 lanes; scalar/non-value parameters keep their original types.
+fn declare_v128_import<M: Module>(
+    module: &mut M,
+    name: &str,
+    params: Vec<types::Type>,
+    ret: Option<types::Type>,
+) -> Result<cranelift_module::FuncId, ()> {
+    let mut sig = module.make_signature();
+    sig.call_conv = CallConv::SystemV;
+    for t in params {
+        sig.params.push(AbiParam::new(t));
+    }
+    if let Some(r) = ret {
+        sig.returns.push(AbiParam::new(r));
+    }
+    module.declare_function(name, Linkage::Import, &sig).map_err(|_| ())
+}
+
+/// Emit the exported single-word adapter for a two-lane generated function.
+///
+/// The standalone driver (`main.rs`) and NRT's indirect-call shim
+/// (`nrt/src/abi.rs`) still call `un_main` / `un_tir_N` with the Windows
+/// fastcall single-word ABI. This adapter converts their scalar/handle words
+/// into `(tag, payload)` lanes, calls the two-lane body, and extracts the
+/// payload lane back. It is the only intentional convention boundary in this
+/// migration slice; Task 7/8 remove it together with the old callers.
+fn emit_legacy_adapter<M: Module>(
+    f: &TirFn,
+    module: &mut M,
+    fid: cranelift_module::FuncId,
+    target: cranelift_module::FuncId,
+    legacy_sig: &cranelift_codegen::ir::Signature,
+    propagate_error: bool,
+) -> Result<(), ()> {
+    let mut ctx = module.make_context();
+    ctx.func.signature = legacy_sig.clone();
+    ctx.func.name = UserFuncName::user(0, fid.as_u32());
+    let mut bctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut bctx);
+    let blk = b.create_block();
+    b.append_block_params_for_function_params(blk);
+    let args = b.block_params(blk).to_vec();
+    b.switch_to_block(blk);
+
+    let mut call_args = Vec::with_capacity(args.len() * 2);
+    for (arg, ty) in args.iter().zip(f.params.iter()) {
+        let tag = b.ins().iconst(types::I64, v128_tag(ty));
+        let payload = match ty {
+            TirTy::Float => b.ins().bitcast(types::I64, MemFlagsData::new(), *arg),
+            TirTy::Bool => b.ins().uextend(types::I64, *arg),
+            _ => *arg,
+        };
+        call_args.push(tag);
+        call_args.push(payload);
+    }
+    let target_ref = module.declare_func_in_func(target, b.func);
+    let res = b.ins().call(target_ref, &call_args);
+    let results = b.inst_results(res).to_vec();
+    // results[0] = tag lane, results[1] = payload lane, results[2] = error flag.
+    let payload = results.get(1).copied().ok_or(())?;
+    let returned = match &f.ret {
+        Some(TirTy::Float) => b.ins().bitcast(types::F64, MemFlagsData::new(), payload),
+        Some(TirTy::Bool) => b.ins().ireduce(types::I8, payload),
+        _ => payload,
+    };
+    let mut returns = vec![returned];
+    if propagate_error {
+        returns.push(*results.get(2).ok_or(())?);
+    }
+    b.ins().return_(&returns);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    module.define_function(fid, &mut ctx).map_err(|_| ())
 }
 
 fn emit_exit_depth<M: Module>(
@@ -752,9 +912,10 @@ struct FnEmit<'a> {
     unrt_str_cat: Option<cranelift_module::FuncId>,
     unrt_call_native: Option<cranelift_module::FuncId>,
     unrt_none: Option<cranelift_module::FuncId>,
-    unrt_obj_int: Option<cranelift_module::FuncId>,
+    /// Value128-aware boxing bridges (extern "sysv64", two I64 lanes in).
+    unrt_obj_int_v128: Option<cranelift_module::FuncId>,
     unrt_obj_bool: Option<cranelift_module::FuncId>,
-    unrt_obj_float: Option<cranelift_module::FuncId>,
+    unrt_obj_float_v128: Option<cranelift_module::FuncId>,
     unrt_list_len: Option<cranelift_module::FuncId>,
     unrt_list_get: Option<cranelift_module::FuncId>,
     unrt_list_get_int: Option<cranelift_module::FuncId>,
@@ -955,8 +1116,11 @@ fn emit_internal<M: Module>(
     } else {
         None
     };
-    let unrt_obj_int = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_obj_int", vec![types::I64], Some(types::I64))?)
+    // Task 2's Value128 bridges: `extern "sysv64"` with (tag, payload) lanes.
+    // The legacy u64 symbols stay untouched for the other, not-yet-migrated
+    // callers; Task 8 renames these bridges to the canonical symbol names.
+    let unrt_obj_int_v128 = if mode == NativeMode::Obj {
+        Some(declare_v128_import(module, "unrt_obj_int_v128", vec![types::I64, types::I64], Some(types::I64))?)
     } else {
         None
     };
@@ -965,8 +1129,8 @@ fn emit_internal<M: Module>(
     } else {
         None
     };
-    let unrt_obj_float = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_obj_float", vec![types::F64], Some(types::I64))?)
+    let unrt_obj_float_v128 = if mode == NativeMode::Obj {
+        Some(declare_v128_import(module, "unrt_obj_float_v128", vec![types::I64, types::I64], Some(types::I64))?)
     } else {
         None
     };
@@ -1400,8 +1564,13 @@ fn emit_internal<M: Module>(
     let incoming = builder.block_params(entry).to_vec();
     builder.switch_to_block(entry);
 
+    // Two-lane ABI: incoming[2*i] is the tag lane (known statically from TIR),
+    // incoming[2*i + 1] is the payload lane. The tag lane is deliberately not
+    // read on the scalar path; no runtime tag dispatch is emitted.
     for (i, var) in vars.iter().enumerate().take(f.params.len()) {
-        builder.def_var(*var, incoming[i]);
+        let lane = incoming[2 * i + 1];
+        let v = lane_to_ssa(lane, &f.params[i], &mut builder);
+        builder.def_var(*var, v);
     }
     for (var, ty) in vars.iter().skip(f.params.len()).zip(&f.locals[f.params.len()..]) {
         match ty {
@@ -1510,9 +1679,9 @@ fn emit_internal<M: Module>(
         unrt_str_cat,
         unrt_call_native,
         unrt_none,
-        unrt_obj_int,
+        unrt_obj_int_v128,
         unrt_obj_bool,
-        unrt_obj_float,
+        unrt_obj_float_v128,
         unrt_list_len,
         unrt_list_get,
         unrt_list_get_int,
@@ -1674,11 +1843,13 @@ fn emit_internal<M: Module>(
 
     builder.seal_all_blocks();
     builder.finalize(module.target_config());
+    #[cfg(test)]
+    test_clif_capture::set(func_ctx.func.to_string());
     match module.define_function(func_id, &mut func_ctx) {
         Ok(()) => Ok(()),
         Err(error) => {
             if std::env::var_os("UV_TIR_DEBUG").is_some() {
-                eprintln!("TIRDBG define_function failed for '{}': {error:?}", f.name);
+                eprintln!("TIRDBG define_function failed for '{}' sig={:?}: {error:?}", f.name, func_ctx.func.signature);
             }
             Err(())
         }
@@ -1693,7 +1864,7 @@ fn emit_internal_return<M: Module>(
     acquired: Variable,
     result: Option<cranelift_codegen::ir::Value>,
     _bail: bool,
-    mode: NativeMode,
+    _mode: NativeMode,
     propagate_error: bool,
     error_flag: Option<cranelift_codegen::ir::Value>,
 ) {
@@ -1701,34 +1872,36 @@ fn emit_internal_return<M: Module>(
         let acquired_v = builder.use_var(acquired);
         emit_exit_depth(builder, module, fid_exit, acquired_v);
     }
+    // Value128 return: lo lane is the static tag, hi lane the payload bits.
+    // Float payloads are bitcast to I64 so the f64 bit pattern (NaN, -0.0,
+    // ±Inf) survives the two integer lanes unchanged (D-106).
     let mut returns = Vec::new();
-    match (&f.ret, result) {
-        (Some(TirTy::Int), Some(v)) => returns.push(v),
-        (Some(TirTy::Float), Some(v)) => returns.push(v),
-        (Some(TirTy::Bool), Some(v)) => returns.push(v),
-        (Some(TirTy::Bytes), Some(v)) | (Some(TirTy::Str), Some(v)) => returns.push(v),
-        (Some(TirTy::ListInt | TirTy::ListFloat | TirTy::ListClass(_) | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt | TirTy::Class(_) | TirTy::ErrorObj | TirTy::Lambda(_) | TirTy::ListLambda | TirTy::Obj | TirTy::ListGen(_) | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_)), Some(v)) => returns.push(v),
-        (Some(TirTy::Int), None) => {
-            returns.push(builder.ins().iconst(types::I64, 0));
+    let (tag, payload): (i64, cranelift_codegen::ir::Value) = match (&f.ret, result) {
+        (Some(ty), Some(v)) => {
+            let lane = match ty {
+                TirTy::Float => builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                TirTy::Bool => builder.ins().uextend(types::I64, v),
+                _ => v,
+            };
+            (v128_tag(ty), lane)
         }
-        (Some(TirTy::Float), None) => {
-            returns.push(builder.ins().f64const(0.0));
-        }
-        (Some(TirTy::Bytes), None) | (Some(TirTy::Str), None) => {
-            returns.push(builder.ins().iconst(types::I64, 0));
-        }
-        (Some(TirTy::ListInt | TirTy::ListFloat | TirTy::ListClass(_) | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt | TirTy::Class(_) | TirTy::ErrorObj | TirTy::Lambda(_) | TirTy::ListLambda | TirTy::Obj | TirTy::ListGen(_) | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_)), None) => {
-            returns.push(builder.ins().iconst(types::I64, 0));
-        }
-        (Some(TirTy::Bool), None) => {
-            returns.push(builder.ins().iconst(types::I8, 0));
+        (Some(ty), None) => {
+            let zero = match ty {
+                TirTy::Float => {
+                    let zero = builder.ins().f64const(0.0);
+                    builder.ins().bitcast(types::I64, MemFlagsData::new(), zero)
+                }
+                _ => builder.ins().iconst(types::I64, 0),
+            };
+            (v128_tag(ty), zero)
         }
         (None, _) => {
-            if mode == NativeMode::Obj {
-                returns.push(builder.ins().iconst(types::I64, 0));
-            }
+            // Obj mode always returns a value word; the Vm path is dead.
+            (V128_TAG_NONE, builder.ins().iconst(types::I64, 0))
         }
-    }
+    };
+    returns.push(builder.ins().iconst(types::I64, tag));
+    returns.push(payload);
     if propagate_error {
         let flag = error_flag.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
         returns.push(flag);
@@ -2589,9 +2762,10 @@ fn emit_stmt<M: Module>(
                     TirTy::Bytes | TirTy::Str => v,
                     TirTy::ListInt | TirTy::ListFloat | TirTy::ListClass(_) | TirTy::DictStrInt | TirTy::DictStrFloat | TirTy::DictIntInt | TirTy::Class(_) | TirTy::ErrorObj | TirTy::Lambda(_) | TirTy::ListLambda | TirTy::Obj | TirTy::ListGen(_) | TirTy::DictGen(_, _) | TirTy::SetGen(_) | TirTy::TupleGen(_) => v,
                     TirTy::Int => {
-                        let id = emitter.unrt_obj_int.expect("unrt import required for native calls");
+                        let id = emitter.unrt_obj_int_v128.expect("unrt import required for native calls");
                         let int_ref = module.declare_func_in_func(id, builder.func);
-                        let res = builder.ins().call(int_ref, &[v]);
+                        let tag = builder.ins().iconst(types::I64, V128_TAG_INT);
+                        let res = builder.ins().call(int_ref, &[tag, v]);
                         builder.inst_results(res)[0]
                     }
                     TirTy::Bool => {
@@ -2601,9 +2775,11 @@ fn emit_stmt<M: Module>(
                         builder.inst_results(res)[0]
                     }
                     TirTy::Float => {
-                        let id = emitter.unrt_obj_float.expect("unrt import required for native calls");
+                        let id = emitter.unrt_obj_float_v128.expect("unrt import required for native calls");
                         let float_ref = module.declare_func_in_func(id, builder.func);
-                        let res = builder.ins().call(float_ref, &[v]);
+                        let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), v);
+                        let tag = builder.ins().iconst(types::I64, V128_TAG_FLOAT);
+                        let res = builder.ins().call(float_ref, &[tag, bits]);
                         builder.inst_results(res)[0]
                     }
                 };
@@ -3404,15 +3580,18 @@ fn wrap_as_obj<M: Module>(
 ) -> cranelift_codegen::ir::Value {
     match ty {
         TirTy::Int => {
-            let id = emitter.unrt_obj_int.expect("unrt import required for collections");
+            let id = emitter.unrt_obj_int_v128.expect("unrt import required for collections");
             let int_ref = module.declare_func_in_func(id, builder.func);
-            let res = builder.ins().call(int_ref, &[v]);
+            let tag = builder.ins().iconst(types::I64, V128_TAG_INT);
+            let res = builder.ins().call(int_ref, &[tag, v]);
             builder.inst_results(res)[0]
         }
         TirTy::Float => {
-            let id = emitter.unrt_obj_float.expect("unrt import required for collections");
+            let id = emitter.unrt_obj_float_v128.expect("unrt import required for collections");
             let float_ref = module.declare_func_in_func(id, builder.func);
-            let res = builder.ins().call(float_ref, &[v]);
+            let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), v);
+            let tag = builder.ins().iconst(types::I64, V128_TAG_FLOAT);
+            let res = builder.ins().call(float_ref, &[tag, bits]);
             builder.inst_results(res)[0]
         }
         TirTy::Bool => {
@@ -4026,20 +4205,34 @@ fn emit_expr<M: Module>(
                 // Fast path: unbox the captured values, evaluate the explicit
                 // arguments as raw scalars, and call the wrapper directly.
                 builder.switch_to_block(fast_blk);
-                let mut call_vals = Vec::with_capacity(args.len() + ncap);
+                let mut call_vals = Vec::with_capacity((args.len() + ncap) * 2);
                 for (i, ty) in cap_tys.iter().enumerate() {
                     let handle = builder.ins().load(
                         types::I64, MemFlagsData::new(), cap_ptr, (8 * i) as i32,
                     );
-                    call_vals.push(unbox_obj(handle, *ty, emitter, builder, module));
+                    let v = unbox_obj(handle, *ty, emitter, builder, module);
+                    call_vals.push(builder.ins().iconst(types::I64, v128_tag(ty)));
+                    call_vals.push(match ty {
+                        TirTy::Float => builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                        TirTy::Bool => builder.ins().uextend(types::I64, v),
+                        _ => v,
+                    });
                 }
                 for (arg, param_ty) in args.iter().zip(arg_tys.iter()) {
                     let (v, ty) = emit_expr(arg, emitter, builder, module, f);
-                    call_vals.push(coerce_value(v, ty, *param_ty, emitter, builder, module));
+                    let v = coerce_value(v, ty, *param_ty, emitter, builder, module);
+                    call_vals.push(builder.ins().iconst(types::I64, v128_tag(param_ty)));
+                    call_vals.push(match param_ty {
+                        TirTy::Float => builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                        TirTy::Bool => builder.ins().uextend(types::I64, v),
+                        _ => v,
+                    });
                 }
                 let cref = module.declare_func_in_func(lambda_fid, builder.func);
                 let call = builder.ins().call(cref, &call_vals);
-                let raw = builder.inst_results(call)[0];
+                // results[0] is the tag lane; results[1] is the payload lane.
+                let payload = builder.inst_results(call)[1];
+                let raw = lane_to_ssa(payload, ret, builder);
                 if pushed {
                     if let Some(pop) = emitter.nrt_pop_frame {
                         let pop_ref = module.declare_func_in_func(pop, builder.func);
@@ -4312,11 +4505,22 @@ fn emit_expr<M: Module>(
                 None
             };
             if let Some(index) = direct.and_then(|i| emitter.internal_fids.get(&i).copied()) {
-                let mut vals = Vec::with_capacity(args.len() + 1);
-                vals.push(recv);
+                // Two-lane call: receiver first, then explicit arguments.
+                let mut pairs: Vec<(cranelift_codegen::ir::Value, TirTy)> =
+                    vec![(recv, TirTy::Obj)];
                 for a in args {
-                    let (v, _) = emit_expr(a, emitter, builder, module, f);
-                    vals.push(v);
+                    pairs.push(emit_expr(a, emitter, builder, module, f));
+                }
+                let mut vals = Vec::with_capacity(pairs.len() * 2);
+                for (v, ty) in pairs {
+                    let tag = builder.ins().iconst(types::I64, v128_tag(&ty));
+                    let lane = match ty {
+                        TirTy::Float => builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                        TirTy::Bool => builder.ins().uextend(types::I64, v),
+                        _ => v,
+                    };
+                    vals.push(tag);
+                    vals.push(lane);
                 }
                 let mut call_result = None;
                 if emitter.needs_frame {
@@ -4331,7 +4535,8 @@ fn emit_expr<M: Module>(
                         let _ = builder.ins().call(push_ref, &[np, nl, s, l]);
                         let callee_ref = module.declare_func_in_func(index, builder.func);
                         let call = builder.ins().call(callee_ref, &vals);
-                        call_result = Some(builder.inst_results(call)[0]);
+                        // results[0] = tag lane, results[1] = payload lane.
+                        call_result = Some(builder.inst_results(call)[1]);
                         let pop_ref = module.declare_func_in_func(pop, builder.func);
                         let _ = builder.ins().call(pop_ref, &[]);
                     }
@@ -4341,9 +4546,12 @@ fn emit_expr<M: Module>(
                     None => {
                         let callee_ref = module.declare_func_in_func(index, builder.func);
                         let call = builder.ins().call(callee_ref, &vals);
-                        builder.inst_results(call)[0]
+                        builder.inst_results(call)[1]
                     }
                 };
+                // The returned payload lane is I64 bits; restore the SSA type
+                // the surrounding scalar code expects.
+                let result = lane_to_ssa(result, ret, builder);
                 return (result, *ret);
             }
             let arg_vals: Vec<_> = args
@@ -4988,10 +5196,18 @@ fn emit_expr<M: Module>(
             let calleefid = emitter.internal_fids[&callee_index];
             let callee_ret = emitter.fns[callee_index].ret;
             let param_tys = emitter.fns[callee_index].params.clone();
-            let mut arg_vals = Vec::with_capacity(args.len());
+            // Two-lane call: (tag, payload) per parameter.
+            let mut arg_vals = Vec::with_capacity(args.len() * 2);
             for (arg, param_ty) in args.iter().zip(param_tys.iter()) {
                 let (v, ty) = emit_expr(arg, emitter, builder, module, f);
-                arg_vals.push(coerce_value(v, ty, *param_ty, emitter, builder, module));
+                let v = coerce_value(v, ty, *param_ty, emitter, builder, module);
+                let lane = match param_ty {
+                    TirTy::Float => builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                    TirTy::Bool => builder.ins().uextend(types::I64, v),
+                    _ => v,
+                };
+                arg_vals.push(builder.ins().iconst(types::I64, v128_tag(param_ty)));
+                arg_vals.push(lane);
             }
             let callee_propagates = emitter.mode == NativeMode::Obj
                 && emitter.propagate_targets.contains(&callee_index);
@@ -5076,8 +5292,9 @@ fn emit_expr<M: Module>(
                         let pop_ref = module.declare_func_in_func(pop, builder.func);
                         let _ = builder.ins().call(pop_ref, &[]);
                     }
+                    // results[0] is the tag lane; results[1] is the payload.
                     return match callee_ret {
-                        Some(t) => (results[0], t),
+                        Some(t) => (lane_to_ssa(results[1], &t, builder), t),
                         None => (builder.ins().iconst(types::I8, 0), TirTy::Bool),
                     };
                 }
@@ -5087,7 +5304,7 @@ fn emit_expr<M: Module>(
                     let _ = builder.ins().call(pop_ref, &[]);
                 }
                 return match callee_ret {
-                    Some(t) => (results[0], t),
+                    Some(t) => (lane_to_ssa(results[1], &t, builder), t),
                     None => (builder.ins().iconst(types::I8, 0), TirTy::Bool),
                 };
             }
@@ -5100,7 +5317,7 @@ fn emit_expr<M: Module>(
             builder.seal_block(cont_blk);
             builder.switch_to_block(cont_blk);
             match callee_ret {
-                Some(t) => (results[0], t),
+                Some(t) => (lane_to_ssa(results[1], &t, builder), t),
                 None => (zero, TirTy::Bool),
             }
         }
@@ -5756,6 +5973,111 @@ mod purity_tests {
         let (pure, closures_ok) = compute_error_free(&p);
         assert!(!closures_ok, "unknown callee source must keep frames");
         assert!(!pure[0]);
+    }
+}
+
+/// Task 4 (Value128 codegen) pins. These tests assert the *emitted machine
+/// signature*, not merely the absence of a box call — see the pre-flight ruling
+/// in the SDD ledger. The scalar path must stay unboxed (`iadd` on the payload
+/// lane, no `unrt_obj_int` call).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::isa::CallConv;
+
+    fn test_module() -> ObjectModule {
+        let mut flag_builder = settings::builder();
+        let _ = flag_builder.set("is_pic", "false");
+        let native = cranelift_native::builder().expect("native ISA");
+        let isa = native.finish(settings::Flags::new(flag_builder)).expect("ISA finish");
+        let builder = ObjectBuilder::new(isa, "value128_codegen_test", default_libcall_names())
+            .expect("object builder");
+        ObjectModule::new(builder)
+    }
+
+    fn scalar_fn() -> TirFn {
+        TirFn {
+            name: "f".into(),
+            proto_span: (0, 0),
+            index: 0,
+            params: vec![TirTy::Int],
+            defaults: vec![],
+            ret: Some(TirTy::Int),
+            locals: vec![TirTy::Int],
+            body: vec![TirStmt::Return(Some(TirExpr::Bin(
+                TirBinOp::Add,
+                Box::new(TirExpr::Local(0)),
+                Box::new(TirExpr::Int(1)),
+            )))],
+        }
+    }
+
+    #[test]
+    fn obj_scalar_signature_uses_two_i64_lanes() {
+        let module = test_module();
+        let sig = internal_signature(&module, &scalar_fn(), NativeMode::Obj, false);
+        assert_eq!(sig.call_conv, CallConv::SystemV, "value ABI is SystemV (D-106)");
+        assert_eq!(sig.params.len(), 2, "one two-lane Int parameter");
+        assert!(
+            sig.params.iter().all(|p| p.value_type == types::I64),
+            "both parameter lanes must be I64, got {:?}",
+            sig.params
+        );
+        assert_eq!(sig.returns.len(), 2, "one two-lane Int return");
+        assert!(
+            sig.returns.iter().all(|p| p.value_type == types::I64),
+            "both return lanes must be I64, got {:?}",
+            sig.returns
+        );
+    }
+
+    /// D-108: the exported adapter deliberately stays on the single-word
+    /// Windows fastcall ABI so the unchanged driver / NRT shim keep working.
+    #[test]
+    fn exported_adapter_keeps_single_word_fastcall() {
+        let module = test_module();
+        let sig = legacy_signature(&module, &scalar_fn(), NativeMode::Obj, false);
+        assert_eq!(sig.call_conv, CallConv::WindowsFastcall);
+        assert_eq!(sig.params.len(), 1, "single Int word on the legacy boundary");
+        assert_eq!(sig.returns.len(), 1, "single Int payload on the legacy boundary");
+        assert!(sig.params.iter().chain(sig.returns.iter())
+            .all(|p| p.value_type == types::I64));
+    }
+
+    #[test]
+    fn scalar_arithmetic_stays_unboxed_in_emitted_code() {
+        let mut module = test_module();
+        let f = scalar_fn();
+        let sig = internal_signature(&module, &f, NativeMode::Obj, false);
+        let fid = module.declare_function("test_value128_scalar", Linkage::Local, &sig).unwrap();
+        let fids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
+        emit_internal(
+            &f, &mut module, &fids, fid, &sig, &[f.clone()], &[],
+            NativeMode::Obj, false, false, false, &HashSet::new(), false, &HashSet::new(),
+        )
+        .expect("emit scalar function");
+        let clif = test_clif_capture::take().expect("finalized CLIF");
+        assert!(clif.contains("iadd"), "scalar arithmetic must stay a direct iadd: {clif}");
+        assert!(
+            !clif.contains("unrt_obj_int"),
+            "scalar path must not box through unrt_obj_int: {clif}"
+        );
+    }
+}
+
+/// Test-only CLIF capture: `emit_internal` stores the finalized IR here so
+/// codegen tests can inspect emitted instructions without a disassembler.
+#[cfg(test)]
+mod test_clif_capture {
+    use std::cell::RefCell;
+    thread_local! {
+        static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+    pub(crate) fn set(clif: String) {
+        LAST.with(|slot| *slot.borrow_mut() = Some(clif));
+    }
+    pub(crate) fn take() -> Option<String> {
+        LAST.with(|slot| slot.borrow_mut().take())
     }
 }
 

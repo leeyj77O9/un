@@ -4,6 +4,7 @@ use std::path::Path;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, UserFuncName};
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::ir::TrapCode;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -95,7 +96,10 @@ fn proto_const<'a>(program: &'a Program, proto: &Proto, index: usize) -> Option<
         .and_then(|&gi| program.consts.get(gi))
 }
 
-fn internal_signature(module: &ObjectModule, arity: usize) -> cranelift_codegen::ir::Signature {
+/// Legacy single-word signature for the exported `un_main` symbol. The
+/// standalone `un obj` driver declares `extern "C" fn() -> i64`; TIR values on
+/// this path are Int, so switching the body to two lanes requires an adapter.
+fn legacy_signature(module: &ObjectModule, arity: usize) -> cranelift_codegen::ir::Signature {
     let mut sig = module.make_signature();
     for _ in 0..arity {
         sig.params.push(AbiParam::new(types::I64));
@@ -104,14 +108,60 @@ fn internal_signature(module: &ObjectModule, arity: usize) -> cranelift_codegen:
     sig
 }
 
+/// Value128 signature: each value is `(tag: I64, payload: I64)` in
+/// RDI/RSI → RAX/RDX (`CallConv::SystemV`, D-106).
+fn internal_signature(module: &ObjectModule, arity: usize) -> cranelift_codegen::ir::Signature {
+    let mut sig = module.make_signature();
+    sig.call_conv = CallConv::SystemV;
+    for _ in 0..arity {
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    sig
+}
+
+/// Emit the exported `un_main` adapter: call the two-lane body and return only
+/// its payload lane so the unchanged driver still reads the exit code in RAX.
+fn emit_legacy_adapter(
+    module: &mut ObjectModule,
+    fid: cranelift_module::FuncId,
+    target: cranelift_module::FuncId,
+    arity: usize,
+) -> Result<(), String> {
+    let sig = legacy_signature(module, arity);
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = UserFuncName::user(0, fid.as_u32());
+    let mut bctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut bctx);
+    let blk = b.create_block();
+    b.append_block_params_for_function_params(blk);
+    let incoming = b.block_params(blk).to_vec();
+    b.switch_to_block(blk);
+    let target_ref = module.declare_func_in_func(target, b.func);
+    // Static bytecode path only supports Int params; tag lane is 0 (TAG_INT).
+    let mut args = Vec::with_capacity(arity * 2);
+    for v in incoming {
+        args.push(b.ins().iconst(types::I64, 0));
+        args.push(v);
+    }
+    let res = b.ins().call(target_ref, &args);
+    let payload = b.inst_results(res)[1];
+    b.ins().return_(&[payload]);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    module.define_function(fid, &mut ctx).map_err(|e| format!("adapter: {e:?}"))
+}
+
 fn emit_trap_stub(
     module: &mut ObjectModule,
     fid: cranelift_module::FuncId,
-    arity: usize,
+    sig: &cranelift_codegen::ir::Signature,
 ) -> Result<(), String> {
-    let sig = internal_signature(module, arity);
     let mut ctx = module.make_context();
-    ctx.func.signature = sig;
+    ctx.func.signature = sig.clone();
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
     let mut bctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut bctx);
@@ -150,7 +200,8 @@ fn lower_proto(
     let mut param_vars: Vec<Variable> = Vec::with_capacity(param_count);
     for i in 0..param_count {
         let var = builder.declare_var(types::I64);
-        builder.def_var(var, incoming[i]);
+        // Two-lane ABI: incoming[2*i] is the tag, [2*i + 1] the payload.
+        builder.def_var(var, incoming[2 * i + 1]);
         param_vars.push(var);
     }
 
@@ -364,7 +415,11 @@ fn lower_proto(
                     return Err("Return: empty stack".to_string());
                 };
                 match value {
-                    V::Val(v) => builder.ins().return_(&[v]),
+                    // lo = TAG_INT, hi = payload.
+                    V::Val(v) => {
+                        let tag = builder.ins().iconst(types::I64, 0);
+                        builder.ins().return_(&[tag, v])
+                    }
                     _ => return Err("Return: non-value returned".to_string()),
                 };
                 ip += 1;
@@ -427,9 +482,14 @@ fn lower_proto(
                             ));
                         }
                         let callee_ref = module.declare_func_in_func(callee_id, builder.func);
-                        let call = builder.ins().call(callee_ref, &args);
+                        let mut two_lane_args = Vec::with_capacity(args.len() * 2);
+                        for a in args {
+                            two_lane_args.push(builder.ins().iconst(types::I64, 0));
+                            two_lane_args.push(a);
+                        }
+                        let call = builder.ins().call(callee_ref, &two_lane_args);
                         let results = builder.inst_results(call).to_vec();
-                        stack.push(V::Val(results[0]));
+                        stack.push(V::Val(results[1]));
                     }
                     _ => return Err("Call: callee is not a same-module proto".to_string()),
                 }
@@ -443,7 +503,7 @@ fn lower_proto(
 
     builder.switch_to_block(end_blk);
     let zero = builder.ins().iconst(types::I64, 0);
-    builder.ins().return_(&[zero]);
+    builder.ins().return_(&[zero, zero]);
 
     builder.seal_all_blocks();
     builder.finalize(module.target_config());
@@ -463,6 +523,8 @@ pub fn emit(program: &Program, output: &Path, entry: Option<&str>) -> Result<Emi
 
     let mut flag_builder = settings::builder();
     let _ = flag_builder.set("is_pic", "false");
+    // Keep multi-return lowering consistent with natcode's two-lane bodies.
+    let _ = flag_builder.set("enable_llvm_abi_extensions", "true");
     let native = cranelift_native::builder()
         .map_err(|e| format!("native ISA unsupported: {e:?}"))?;
     let isa = native
@@ -474,21 +536,33 @@ pub fn emit(program: &Program, output: &Path, entry: Option<&str>) -> Result<Emi
 
     let mut skipped: Vec<String> = Vec::new();
 
+    // Internal two-lane bodies; the exported `un_main` is a single-word adapter
+    // for the standalone driver (D-106 entry-point decision).
     let mut fids: HashMap<usize, cranelift_module::FuncId> = HashMap::new();
+    let mut legacy_fid: Option<cranelift_module::FuncId> = None;
     for (index, proto) in program.protos.iter().enumerate() {
         if !static_screen(program, proto) {
             continue;
         }
         let name = program.names[proto.name].clone();
-        let export = if index == entry_index { Some("un_main") } else { None };
-        let symbol = export.map(str::to_string).unwrap_or_else(|| format!("un_proto_{index}"));
-        let linkage = if export.is_some() { Linkage::Export } else { Linkage::Local };
+        let inner_symbol = if index == entry_index {
+            "un_v128_main".to_string()
+        } else {
+            format!("un_proto_{index}")
+        };
         let sig = internal_signature(&module, proto.params.len());
-        match module.declare_function(&symbol, linkage, &sig) {
+        match module.declare_function(&inner_symbol, Linkage::Export, &sig) {
             Ok(fid) => {
                 fids.insert(index, fid);
             }
-            Err(e) => skipped.push(format!("{name}: declare {symbol}: {e:?}")),
+            Err(e) => skipped.push(format!("{name}: declare {inner_symbol}: {e:?}")),
+        }
+        if index == entry_index {
+            let legacy_sig = legacy_signature(&module, proto.params.len());
+            match module.declare_function("un_main", Linkage::Export, &legacy_sig) {
+                Ok(fid) => legacy_fid = Some(fid),
+                Err(e) => skipped.push(format!("{name}: declare un_main: {e:?}")),
+            }
         }
     }
 
@@ -499,11 +573,29 @@ pub fn emit(program: &Program, output: &Path, entry: Option<&str>) -> Result<Emi
             skipped.push(format!("{name}: not statically supported"));
             continue;
         };
+        let sig = internal_signature(&module, program.protos[index].params.len());
         match lower_proto(&mut module, program, index, fid, &fids) {
-            Ok(()) => emitted.push(name),
+            Ok(()) => {
+                if index == entry_index {
+                    if let Some(adapter) = legacy_fid {
+                        if let Err(reason) = emit_legacy_adapter(
+                            &mut module, adapter, fid, program.protos[index].params.len(),
+                        ) {
+                            skipped.push(format!("{name}: {reason}"));
+                        }
+                    }
+                }
+                emitted.push(name);
+            }
             Err(reason) => {
                 skipped.push(format!("{name}: {reason}"));
-                let _ = emit_trap_stub(&mut module, fid, program.protos[index].params.len());
+                let _ = emit_trap_stub(&mut module, fid, &sig);
+                if index == entry_index {
+                    if let Some(adapter) = legacy_fid {
+                        let legacy_sig = legacy_signature(&module, program.protos[index].params.len());
+                        let _ = emit_trap_stub(&mut module, adapter, &legacy_sig);
+                    }
+                }
             }
         }
     }
