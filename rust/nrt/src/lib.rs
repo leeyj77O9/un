@@ -28,3 +28,4 @@ mod regex;
 pub mod scheduler;
 mod trace;
 mod strings;
+pub mod value;
