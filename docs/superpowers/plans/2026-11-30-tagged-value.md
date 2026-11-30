@@ -23,6 +23,13 @@
 - `README.md` ↔ `docs/README.ko.md` stay a pair for user-facing changes.
 - No commit without explicit user request per task (AGENTS.md §11).
 - Toolchain prefix: `rustup run stable-x86_64-pc-windows-gnu`.
+- **Value-word ABI on `x86_64-pc-windows-gnu` is `extern "sysv64"` (Rust) and
+  `CallConv::SystemV` (Cranelift).** `extern "C"` uses a hidden pointer in RCX
+  plus XMM0 and cannot carry two integer lanes — proven by D-106 spike. Every
+  value-carrying symbol and generated caller must switch together, including
+  the `--embed` in-process VM path; a mixed surface silently breaks the ABI.
+  Object-file entry points (`un_main`, driver) must stay on a matching
+  convention or be switched deliberately.
 - Blocking gate: `scripts/bench-report.ps1 -Gate -Threshold 10` against the pre-change `results.json` whose absolute path is recorded in Task 9; `bench.ps1 -Compare` is advisory only.
 
 ## Review Focus
@@ -192,7 +199,7 @@ Expected: FAIL — signatures still single-lane.
 
 - [ ] **Step 3: Widen internal signatures and calls**
 
-Change `internal_signature` and all `emit_*` value paths in `natcode.rs` and `objify.rs` to the two-lane convention; keep scalar arithmetic as direct `iadd`/`fadd` on the lanes (`natcode.rs:5207-5236` pattern).
+Change `internal_signature` and all `emit_*` value paths in `natcode.rs` and `objify.rs` to the two-lane convention using `CallConv::SystemV`; keep scalar arithmetic as direct `iadd`/`fadd` on the lanes (`natcode.rs:5207-5236` pattern). Verify `un_main`/driver entry points stay on a matching convention (D-106 concern 2).
 
 - [ ] **Step 4: Run build, tests and exe-diff**
 

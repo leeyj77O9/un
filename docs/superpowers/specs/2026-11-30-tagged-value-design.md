@@ -122,7 +122,10 @@ wider ABI change.
   retained long-term. On the Windows GNU target this is a two-register ABI; the
   exact signature attribute and calling convention are a builder decision that
   must be validated with a tiny Cranelift↔Rust roundtrip spike before mass
-  migration.
+  migration. **Spike result (D-106):** on `x86_64-pc-windows-gnu` the required
+  convention is `extern "sysv64"` (Rust) + `CallConv::SystemV` (Cranelift),
+  two `I64` lanes in RDI/RSI → RAX/RDX. `extern "C"` passes a pointer in RCX
+  plus XMM0 and cannot carry the two lanes.
 - **Compiler/JIT:** `natcode` and `objify` emit two-lane values; the bytecode
   JIT's hidden result pointer changes from `(value,tag)` to one 128-bit word.
   `jit_bc` eligibility and bail semantics stay unchanged.
