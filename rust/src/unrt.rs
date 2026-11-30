@@ -1004,16 +1004,23 @@ pub extern "sysv64" fn unrt_obj_float_v128(
     to_raw(crate::runtime::obj::obj_from_value(v))
 }
 
-/// Consume an owned raw handle and encode it as a canonical value word.
+/// Borrow an owned raw handle and encode it as a canonical value word.
+/// **Does not consume the input handle** (D-110 fix round 1): `obj_from_raw`
+/// clones, `value_from_obj` borrows, and the temporary clone is dropped at
+/// the end of the arm. The word is `Copy`/non-owning, so no strong ref is
+/// transferred into it — the caller still owns `o`.
 #[no_mangle]
 pub extern "sysv64" fn unrt_value_from_obj(o: u64) -> crate::runtime::obj::VmValue128 {
     match crate::runtime::obj::obj_from_raw(o) {
-        Some(obj) => crate::runtime::obj::value_from_obj_owned(obj),
+        Some(obj) => crate::runtime::obj::value_from_obj(&obj),
         None => crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_PTR, 0),
     }
 }
 
-/// Decode a value word back into an owned raw handle for legacy consumers.
+/// Decode a value word back into a NEW owned raw handle for legacy consumers.
+/// Heap words are borrowed, so `obj_from_value` clones without consuming the
+/// word and `to_raw` transfers that clone out. The caller owns the returned
+/// handle and is responsible for releasing it; the word remains reusable.
 #[no_mangle]
 pub extern "sysv64" fn unrt_obj_from_value(v: crate::runtime::obj::VmValue128) -> u64 {
     to_raw(crate::runtime::obj::obj_from_value(v))
@@ -1314,6 +1321,156 @@ main()
     fn output(cmd: &mut Command) -> (Vec<u8>, Vec<u8>, i32) {
         let out = cmd.output().expect("un.exe must be runnable");
         (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
+    }
+
+    /// Transfer an owned `Obj` into one raw handle (the caller now owns it).
+    fn raw(o: crate::runtime::obj::Obj) -> u64 {
+        super::to_raw(o)
+    }
+
+    /// Borrow a raw handle for an assertion; does not consume the handle.
+    fn obj(handle: u64) -> crate::runtime::obj::Obj {
+        crate::runtime::obj::obj_from_raw(handle).expect("valid raw handle")
+    }
+
+    /// Consume a raw handle, releasing its one owned strong ref on drop.
+    fn consume(handle: u64) -> crate::runtime::obj::Obj {
+        let ptr = handle as *const std::cell::RefCell<crate::runtime::obj::ObjData>;
+        assert!(!ptr.is_null());
+        unsafe { std::rc::Rc::from_raw(ptr) }
+    }
+
+    /// Fix round 1 / Important #2: a DIRECT bridge pin that does not depend on
+    /// `un run` vs the plain exe (neither lane calls these bridges). Expected
+    /// tags are LITERAL numbers, not constants imported from the module under
+    /// test, so a wrong tag mapping fails here. It exercises the real pair
+    /// `unrt_value_from_obj` -> `unrt_obj_from_value` plus the direct decode
+    /// `obj_from_value`, for every value kind.
+    #[test]
+    fn bridge_round_trip_pin_rejects_wrong_tag_mapping() {
+        use crate::runtime::obj::{self, Payload};
+
+        // Int: literal tag 0, full i64 payload (no narrowing).
+        for v in [i64::MIN, i64::MAX] {
+            let h = raw(obj::int(v));
+            let w = super::unrt_value_from_obj(h);
+            assert_eq!(w.lo, 0, "Int must encode with literal tag 0");
+            assert_eq!(w.hi, v, "Int must carry the full i64 payload");
+            let out = super::unrt_obj_from_value(w);
+            assert_eq!(obj::payload(&obj(out)), Payload::Int(v));
+            assert_eq!(obj::payload(&obj::obj_from_value(w)), Payload::Int(v));
+            drop(consume(h));
+            drop(consume(out));
+        }
+
+        // Float: literal tag 1, exact f64 bits (NaN and -0.0 included).
+        for f in [f64::NAN, -0.0] {
+            let h = raw(obj::float(f));
+            let w = super::unrt_value_from_obj(h);
+            assert_eq!(w.lo, 1, "Float must encode with literal tag 1");
+            assert_eq!(w.hi, f.to_bits() as i64, "f64 bits must be exact");
+            let out = super::unrt_obj_from_value(w);
+            match obj::payload(&obj(out)) {
+                Payload::Float(back) => assert_eq!(back.to_bits(), f.to_bits()),
+                other => panic!("Float decode changed payload: {other:?}"),
+            }
+            drop(consume(h));
+            drop(consume(out));
+        }
+
+        // Bool: literal tag 3, payload 0/1.
+        {
+            let h = raw(obj::boolean(true));
+            let w = super::unrt_value_from_obj(h);
+            assert_eq!(w.lo, 3, "Bool must encode with literal tag 3");
+            assert_eq!(w.hi, 1);
+            assert!(obj::is_bool(&obj(super::unrt_obj_from_value(w))));
+            drop(consume(h));
+        }
+
+        // None: literal tag 4, zero payload.
+        {
+            let h = raw(obj::none());
+            let w = super::unrt_value_from_obj(h);
+            assert_eq!(w.lo, 4, "None must encode with literal tag 4");
+            assert_eq!(w.hi, 0);
+            assert!(obj::is_none(&obj(super::unrt_obj_from_value(w))));
+            drop(consume(h));
+        }
+
+        // Heap list: literal tag 6, payload is the borrowed pointer.
+        {
+            let list = crate::runtime::collections::list(vec![obj::int(1)]);
+            let ptr = std::rc::Rc::as_ptr(&list) as u64 as i64;
+            let h = raw(list);
+            let w = super::unrt_value_from_obj(h);
+            assert_eq!(w.lo, 6, "heap pointer must encode with literal tag 6");
+            assert_eq!(w.hi, ptr, "heap word must carry the borrowed pointer");
+            let out = super::unrt_obj_from_value(w);
+            assert_eq!(out as i64, ptr);
+            assert!(std::rc::Rc::ptr_eq(&obj(out), &obj(h)), "heap identity");
+            drop(consume(h));
+            drop(consume(out));
+        }
+
+        // Error / Panic: literal tag 5; errors stay heap objects with their
+        // message intact (spec error decision).
+        for (e, want_err, want_msg) in [
+            (obj::err_with_header("Error", "bridge boom"), true, "bridge boom"),
+            (obj::divide_by_zero(), false, "Attempted to divide by zero."),
+        ] {
+            let h = raw(e);
+            let w = super::unrt_value_from_obj(h);
+            assert_eq!(w.lo, 5, "error must encode with literal tag 5");
+            let out = super::unrt_obj_from_value(w);
+            match obj::payload(&obj(out)) {
+                Payload::Error { message, .. } => {
+                    assert!(want_err, "expected Panic, got Error");
+                    assert_eq!(message, want_msg);
+                }
+                Payload::Panic { message, .. } => {
+                    assert!(!want_err, "expected Error, got Panic");
+                    assert_eq!(message, want_msg);
+                }
+                other => panic!("error decode changed payload: {other:?}"),
+            }
+            drop(consume(h));
+            drop(consume(out));
+        }
+    }
+
+    /// Fix round 1 / Important #1: the natural pair
+    /// `unrt_value_from_obj` -> `unrt_obj_from_value` must not leak a strong
+    /// ref. The old code transferred an `Rc` into a `Copy` word via
+    /// `Rc::into_raw` and then borrowed it back, leaking one ref per cycle.
+    #[test]
+    fn value_word_round_trip_keeps_exactly_one_owned_handle() {
+        use std::rc::Rc;
+        let obj = crate::runtime::obj::err_with_header("Error", "count probe");
+        assert_eq!(Rc::strong_count(&obj), 1);
+
+        // Transfer the only owned Obj into one raw handle.
+        let raw_handle = raw(obj);
+        // Encoding is a pure borrow: repeating it must not change the count.
+        for _ in 0..3 {
+            let w = super::unrt_value_from_obj(raw_handle);
+            assert_eq!(w.tag(), crate::jit_cache::TAG_ERR);
+        }
+        // Decode yields ONE new owned handle; the input handle is still ours.
+        let out = super::unrt_obj_from_value(super::unrt_value_from_obj(raw_handle));
+        assert_eq!(out, raw_handle, "heap word must carry the borrowed pointer");
+
+        let a = consume(raw_handle);
+        let b = consume(out);
+        assert!(Rc::ptr_eq(&a, &b), "round trip must preserve identity");
+        assert_eq!(
+            Rc::strong_count(&a),
+            2,
+            "word round trip leaked a strong ref"
+        );
+        drop(a);
+        assert_eq!(Rc::strong_count(&b), 1);
+        drop(b); // count reaches 0 and the object is freed
     }
 
     #[test]

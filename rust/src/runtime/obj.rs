@@ -361,12 +361,25 @@ pub fn is_bool(o: &Obj) -> bool {
 // the bytecode JIT. Tag constants come from `jit_cache.rs` (D-109) rather than
 // being duplicated a third time; NRT's `value.rs` is a staticlib and cannot be
 // imported here (controller ruling).
+//
+// **Ownership contract (fix round 1):** `VmValue128` is `Copy` and has no
+// `Drop`, so it can NEVER own an `Rc` strong ref — copying a word would either
+// double-free or silently duplicate an owner. Every word is a **non-owning
+// view**; heap/err payloads carry a borrowed pointer from `Rc::as_ptr`.
+// Encoding borrows (`value_from_obj`); decoding borrows (`obj_from_raw`) and
+// hands the caller a fresh owned `Obj`. All raw-handle ownership lives with
+// the caller via the `to_raw` / `obj_from_raw` pair. There is deliberately no
+// "owned word" constructor: it would be a footgun on a `Copy` type. This is
+// also consistent with the JIT's `JitResultWord` (no `Drop`; tag 2 is a bail
+// signal and never a materialized owned value).
 
 /// The unvm view of one 128-bit value word (two I64 lanes, 16 bytes).
+/// Non-owning and `Copy`: heap/err payloads are borrowed raw pointers.
 pub type VmValue128 = crate::jit_cache::JitResultWord;
 
 /// Borrow a heap handle exported by `unrt::to_raw` without taking ownership:
-/// clone the `Rc` and restore the original strong count.
+/// clone the `Rc` and restore the original strong count. The caller keeps
+/// ownership of the raw handle; the returned `Obj` is a new owned value.
 pub fn obj_from_raw(ptr: u64) -> Option<Obj> {
     let raw = ptr as *const RefCell<ObjData>;
     if raw.is_null() {
@@ -381,7 +394,8 @@ pub fn obj_from_raw(ptr: u64) -> Option<Obj> {
 }
 
 /// Encode a borrowed `Obj` as a canonical value word. Heap values (including
-/// errors) carry their existing `Rc` pointer — no new allocation is needed.
+/// errors) carry their existing `Rc` pointer — no allocation and **no refcount
+/// change**; the word borrows, it does not own the object.
 pub fn value_from_obj(o: &Obj) -> VmValue128 {
     use crate::jit_cache::{TAG_BOOL, TAG_ERR, TAG_FLOAT, TAG_INT, TAG_NONE, TAG_PTR};
     if is_none(o) {
@@ -399,22 +413,12 @@ pub fn value_from_obj(o: &Obj) -> VmValue128 {
     }
 }
 
-/// Owned form for `unrt_*` bridges that consume a raw handle: the word owns
-/// the heap `Rc` after this call, while scalars are decoded and dropped.
-pub fn value_from_obj_owned(o: Obj) -> VmValue128 {
-    let word = value_from_obj(&o);
-    match word.tag() {
-        crate::jit_cache::TAG_PTR | crate::jit_cache::TAG_ERR => {
-            let _ = Rc::into_raw(o);
-        }
-        _ => drop(o),
-    }
-    word
-}
-
-/// Inverse of [`value_from_obj`]: scalars are re-boxed, heap handles keep
-/// their identity. Invalid tags become ordinary VM error objects so no
-/// malformed word can crash the interpreter.
+/// Inverse of [`value_from_obj`]: scalars are re-boxed; heap/err words are
+/// **borrowed** via [`obj_from_raw`], so the returned `Obj` is a new owned
+/// value and the word is left untouched (it can be decoded again). Invalid
+/// tags become ordinary VM error objects so no malformed word can crash the
+/// interpreter. No refcount is consumed from the word — there is none to
+/// consume, since `VmValue128` is `Copy` and non-owning.
 pub fn obj_from_value(v: VmValue128) -> Obj {
     use crate::jit_cache::{TAG_BOOL, TAG_ERR, TAG_FLOAT, TAG_INT, TAG_NONE, TAG_PTR};
     match v.tag() {
@@ -2654,8 +2658,9 @@ mod tests {
 
 /// Task 6 (D-110): the interpreter keeps `Obj = Rc<RefCell<ObjData>>` and only
 /// converts at the `unrt_*` boundary. These tests pin that boundary word-for-
-/// word against the D-109 tag table; they must not depend on VM internals
-/// changing (the whole point of the decision).
+/// word against the D-109 tag table and the borrow-only ownership contract;
+/// they must not depend on VM internals changing (the whole point of the
+/// decision).
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
@@ -2664,7 +2669,8 @@ mod bridge_tests {
     #[test]
     fn value128_bridge_round_trips_scalars_with_d109_tags() {
         for v in [i64::MIN, -1i64, 0, 1, i64::MAX] {
-            let word = value_from_obj_owned(int(v));
+            let obj = int(v);
+            let word = value_from_obj(&obj);
             assert_eq!(word.tag(), TAG_INT, "int tag for {v}");
             assert_eq!(word.payload(), v, "full i64 payload for {v}");
             match payload(&obj_from_value(word)) {
@@ -2673,7 +2679,8 @@ mod bridge_tests {
             }
         }
         for f in [f64::NAN, -0.0, f64::INFINITY, f64::NEG_INFINITY, 1.5] {
-            let word = value_from_obj_owned(float(f));
+            let obj = float(f);
+            let word = value_from_obj(&obj);
             assert_eq!(word.tag(), TAG_FLOAT, "float tag for {f:?}");
             assert_eq!(word.payload(), f.to_bits() as i64, "exact f64 bits for {f:?}");
             match payload(&obj_from_value(word)) {
@@ -2682,12 +2689,14 @@ mod bridge_tests {
             }
         }
         for b in [false, true] {
-            let word = value_from_obj_owned(boolean(b));
+            let obj = boolean(b);
+            let word = value_from_obj(&obj);
             assert_eq!(word.tag(), TAG_BOOL);
             assert_eq!(word.payload(), b as i64);
             assert!(is_bool(&obj_from_value(word)));
         }
-        let word = value_from_obj_owned(none());
+        let obj = none();
+        let word = value_from_obj(&obj);
         assert_eq!(word.tag(), TAG_NONE);
         assert_eq!(word.payload(), 0);
         assert!(is_none(&obj_from_value(word)));
@@ -2696,7 +2705,7 @@ mod bridge_tests {
     #[test]
     fn value128_bridge_preserves_list_and_error_heap_identity() {
         let list = crate::runtime::collections::list(vec![int(1), int(2)]);
-        let word = value_from_obj_owned(list.clone());
+        let word = value_from_obj(&list);
         assert_eq!(word.tag(), TAG_PTR);
         assert_eq!(word.payload(), Rc::as_ptr(&list) as u64 as i64);
         assert!(Rc::ptr_eq(&obj_from_value(word), &list));
@@ -2704,7 +2713,7 @@ mod bridge_tests {
         // Errors stay heap objects (spec error decision): only the tag moves
         // into the word, so message/header and Rc identity are unchanged.
         let err_obj = err_with_header("Error", "bridge boom");
-        let word = value_from_obj_owned(err_obj.clone());
+        let word = value_from_obj(&err_obj);
         assert_eq!(word.tag(), TAG_ERR);
         let back = obj_from_value(word);
         assert!(Rc::ptr_eq(&back, &err_obj));
@@ -2716,8 +2725,38 @@ mod bridge_tests {
             other => panic!("error bridge changed payload: {other:?}"),
         }
         let panic_obj = divide_by_zero();
-        let word = value_from_obj_owned(panic_obj.clone());
+        let word = value_from_obj(&panic_obj);
         assert_eq!(word.tag(), TAG_ERR);
         assert!(Rc::ptr_eq(&obj_from_value(word), &panic_obj));
+    }
+
+    /// Fix round 1 / Important #1: a `Copy` word with no `Drop` must not carry
+    /// an owned strong ref. Repeated encode/decode must leave the strong count
+    /// exactly where it started; the old `_owned` transfer leaked one per
+    /// cycle. This fails if any bridge function takes or duplicates an owner.
+    #[test]
+    fn value_word_encode_decode_keeps_strong_count_stable() {
+        let obj = err_with_header("Error", "count probe");
+        assert_eq!(Rc::strong_count(&obj), 1);
+        for _ in 0..4 {
+            let word = value_from_obj(&obj);
+            assert_eq!(word.tag(), TAG_ERR);
+            let back = obj_from_value(word);
+            assert!(Rc::ptr_eq(&back, &obj), "heap identity must survive the word");
+            drop(back);
+            assert_eq!(
+                Rc::strong_count(&obj),
+                1,
+                "bridge encode/decode leaked a strong ref"
+            );
+        }
+        let list = crate::runtime::collections::list(vec![int(1), int(2)]);
+        assert_eq!(Rc::strong_count(&list), 1);
+        let word = value_from_obj(&list);
+        assert_eq!(word.tag(), TAG_PTR);
+        let back = obj_from_value(word);
+        assert!(Rc::ptr_eq(&back, &list));
+        drop(back);
+        assert_eq!(Rc::strong_count(&list), 1, "heap bridge leaked a strong ref");
     }
 }

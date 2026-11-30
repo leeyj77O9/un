@@ -1936,3 +1936,25 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   `unrt.rs`의 exe-diff 패턴 테스트(한 `.un` fixture를 `un run`과 plain exe로
   실행해 stdout 바이트 비교), `exe-diff` 78/0, `differential` 102/0,
   `test.ps1` 1638/0, build 0 errors/0 warnings.
+
+- **owned-word 소유권 계약 (fix round 1, verbatim)**:
+  > `VmValue128`(= `JitResultWord`)은 `Copy`이고 `Drop`이 없으므로 **절대 `Rc`
+  > strong ref를 소유할 수 없다**(워드를 복사하면 이중 해제 또는 소유자 중복이
+  > 발생한다). 따라서 모든 값 워드는 **비소유(non-owning) 뷰**다: heap/err
+  > payload는 `Rc::as_ptr`로 얻은 빌린 포인터만 담는다. 인코딩(`value_from_obj`)은
+  > 빌리고, 디코딩(`obj_from_value`)은 `obj_from_raw`로 빌려 새 소유 `Obj`를
+  > 돌려주며 워드는 그대로 재사용 가능하다. raw 핸들의 소유권은 전적으로 호출자가
+  > `to_raw` / `obj_from_raw` 쌍으로 갖는다. `unrt_value_from_obj`는 입력 핸들을
+  > **소비하지 않고 빌리며**, `unrt_obj_from_value`는 **새 소유 핸들**을 돌려준다.
+  > `Copy` 타입에 발판이 되는 "owned word" 생성자는 의도적으로 두지 않는다.
+  > 이는 `Drop`이 없고 tag 2가 materialized 값이 아닌 bail 신호인 JIT
+  > `JitResultWord`와도 일치한다.
+
+  이 계약은 공개 ABI 시그니처를 바꾸지 않는다(두 `unrt_*` 심볼의 타입은 그대로).
+  수정 전 `value_from_obj_owned`가 `Rc::into_raw`로 워드에 소유권을 넘기고
+  `obj_from_value`가 `obj_from_raw`로 빌려오기만 해서 왕복마다 strong ref 1개가
+  누수됐으며, `value_word_round_trip_keeps_exactly_one_owned_handle` 테스트가
+  이를 고정한다(고의로 누수를 재주입하면 `left: 6, right: 2`로 실패).
+  `bridge_round_trip_pin_rejects_wrong_tag_mapping`은 예상 태그를 모듈이 아닌
+  리터럴(0/1/3/4/5/6)로 검증해 잘못된 매핑을 직접 잡아낸다(Int에 tag 3을
+  주입하면 `left: 3, right: 0`으로 실패).
