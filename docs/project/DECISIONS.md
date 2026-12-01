@@ -1830,13 +1830,41 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   > 않는다 — 인자가 0개이고 반환이 RAX의 단일 I64이므로 SysV와 fastcall이 이
   > 시그니처에서 동일하며, 어댑터가 그 우연한 일치를 제거한다. NRT의 간접 호출
   > (`rust/nrt/src/abi.rs`)도 `extern "C"` transmute를 그대로 사용하고 어댑터를
-  > 통해서만 생성 코드에 닿는다. Task 7/8이 NRT 호출부와 old u64 심볼을 전환할 때
-  > 이 어댑터를 함께 제거해 단일 Value128 표면으로 수렴한다.
+  > 통해서만 생성 코드에 닿는다. Task 8의 전체 단일 ABI 수렴 시도는 두 번 모두
+  > 실패했으므로(아래 "Task 8 재범위" 참조), old u64 별칭을 제거하지 않고
+  > 제어된 이중 표면을 채택한다.
 
 - **하지 않은 것**: `un_main`의 공개 시그니처를 두 lane으로 바꾸지 않았다(드라이버와
   NRT가 아직 단어 ABI를 쓰므로 mixed promotion이 됨). Windows ABI 라이브러리를
   SysV로 호출하지도 않았다 — 값을 운반하는 NRT 심볼만 `extern "sysv64"`이고,
   나머지 FFI는 기존 call conv를 유지한다.
+
+- **Task 8 재범위 (controller ruling; 기존 deepened-adapter ruling 대체)**:
+  전체 atomic cutover는 달성되지 않았다. 시도 1(old u64 별칭 62개 제거 +
+  `unbox_obj` 전역 identity)은 exe-diff 59/78, 시도 2(D-108 어댑터 심화)는
+  45/78에 머물렀고, 둘 다 같은 구조적 블로커를 확인했다 — 생성 함수 본문의
+  SSA slot 하나가 직접 호출에서는 inline scalar를, 클로저 호출에서는 boxed
+  handle을 동시에 담아야 했기 때문이다. 이에 따라 **정적 per-site 표현을 가진
+  제어된 이중 표면(controlled dual surface)**을 채택한다:
+
+  1. 직접 NRT 호출 site(`unrt_list_get*`, `unrt_str_*`, `unrt_member_get/set`,
+     dict/set 연산 등)는 이미 추가된 `unrt_*_v128` 심볼을 호출하고 두 lane
+     `(tag, payload)` 워드의 payload lane을 그대로 사용한다 — 그 site의
+     `unbox_obj`와 boxing FFI를 생략한다. 스칼라 연산은 lane에 대한 `iadd`/`fadd`로
+     유지한다.
+  2. 클로저/어댑터 경로(`unrt_call_obj`, devirtualization이 꺼인 경로, 일반
+     메서드 디스패치, 패턴 매칭의 member get)는 기존 boxed u64 핸들과 `unbox_obj`를
+     유지한다.
+  3. 런타임 태그 검사는 하지 않는다 — 각 site의 표현은 TIR 타입으로 정적으로
+     고정되며, 두 표면이 같은 payload 의미(inline scalar / opaque heap handle)를
+     공유하므로 SSA slot 충돌이 없다.
+  4. u64 별칭은 삭제하지 않는다 — closure/adapter 표면으로 남기며 이것이 스펙의
+     anti-goal이 요구하는 **명시적 변환 경계**다. `unrt_wait_v128`의
+     `out_tag: *mut u64`는 Un 값이 아닌 정수 태그 코드를 운반하므로 예외로 유지한다.
+
+  이는 스펙의 anti-goal(명시적 경계)을 만족하고 직접 호출 핫패스
+  (rle/matrix/enum/class/set)의 성능 이점을 제공한다. **비용**: 단일 ABI 표면이
+  없다는 점이며, 이를 의도된 설계로 명시한다.
 
 - **다중 반환**: 내부 전파 함수는 `(tag, payload, error flag)` 세 값을 반환한다.
   SystemV의 첫 두 정수 반환 레지스터는 RAX/RDX이고 세 번째는
@@ -1847,6 +1875,13 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   `cargo test --release --workspace` 전부 통과, `scripts/exe-diff.ps1` 78/0
   (클래스·클로저·모듈·예외 포함 plain exe가 `un run`과 byte-identical),
   `scripts/obj-demo.ps1`의 `un obj` → 링크 → 실행이 `fib = 55`로 통과.
+
+- **검증 (Task 8 재범위)**: 빌드 0 errors/0 warnings,
+  `cargo test --release --workspace` 전부 통과(3-frame error fixture 포함),
+  `scripts/exe-diff.ps1` 78/0, `scripts/test.ps1` 1638/0, `differential` 102/0,
+  `unbc-roundtrip` 51+42/0, `compile-check` 42/0, `edge-fuzz` 7/0,
+  `gowait-parallel` 9/9, JIT strict canary 5/5. 직접 호출 site만 `_v128`로
+  전환했으므로 클로저/어댑터 경로의 동작은 불변이다.
 
 ## D-109 | 바이트코드 JIT 호출 경계의 128비트 인자·결과와 태그 재유도 | Accepted
 

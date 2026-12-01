@@ -60,6 +60,59 @@ fn lane_to_ssa(
     }
 }
 
+/// Expand one SSA value into the two lanes of a `Value128` argument. The tag
+/// is derived statically from the TIR type; no runtime tag test is emitted.
+/// The payload is the unmodified SSA value: `Int` is an inline i64, `Float`
+/// an exact f64 bit pattern, `Bool` a zero-extended 0/1 and every heap type
+/// an opaque handle — exactly the representation the closure/adapter surface
+/// carries, so both surfaces agree on what a payload lane means.
+fn ssa_to_word(
+    v: cranelift_codegen::ir::Value,
+    ty: &TirTy,
+    builder: &mut FunctionBuilder,
+) -> [cranelift_codegen::ir::Value; 2] {
+    let tag = builder.ins().iconst(types::I64, v128_tag(ty));
+    let payload = match ty {
+        TirTy::Float => builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+        TirTy::Bool => builder.ins().uextend(types::I64, v),
+        _ => v,
+    };
+    [tag, payload]
+}
+
+/// Emit one call to a two-lane `extern "sysv64"` NRT bridge and return its
+/// `(tag, payload)` result lanes. `args` are the flattened ABI lanes; use
+/// `ssa_to_word` for each value-carrying argument. The payload lane has the
+/// same SSA representation `unbox_obj` produced (inline scalar for
+/// Int/Float/Bool, opaque handle for heap values), so downstream slots are
+/// unchanged. The tag lane is kept for word-aware error gates; no runtime
+/// test chooses between representations at any site.
+fn call_v128_parts<M: Module>(
+    callee: cranelift_codegen::ir::FuncRef,
+    args: &[cranelift_codegen::ir::Value],
+    builder: &mut FunctionBuilder,
+    _module: &mut M,
+) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    let res = builder.ins().call(callee, args);
+    let results = builder.inst_results(res);
+    (results[0], results[1])
+}
+
+/// Narrow a word-returning NRT call to its payload lane — the direct-call
+/// counterpart of `unbox_obj`. Callers pass the flattened lanes prepared by
+/// `ssa_to_word`; the returned value is already in local SSA form for heap
+/// types and is restored to I8/F64 for Bool/Float.
+fn call_v128_value<M: Module>(
+    callee: cranelift_codegen::ir::FuncRef,
+    args: &[cranelift_codegen::ir::Value],
+    ty: &TirTy,
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+) -> cranelift_codegen::ir::Value {
+    let (_tag, payload) = call_v128_parts(callee, args, builder, module);
+    lane_to_ssa(payload, ty, builder)
+}
+
 #[cfg(test)]
 impl ArgKind {
     /// Derive the JIT parameter class from the single `TirTy` ABI table.
@@ -744,6 +797,27 @@ fn declare_v128_import<M: Module>(
     module.declare_function(name, Linkage::Import, &sig).map_err(|_| ())
 }
 
+/// Declare a direct-call `unrt_*_v128` bridge that returns a full `Value128`
+/// word: two I64 result lanes (tag, payload). Value-carrying parameters are
+/// supplied as a (tag, payload) pair; plain i64/pointer/f64-bit parameters
+/// occupy one lane each. These imports are the *direct-call* half of the
+/// controlled dual surface (D-108): the original u64 aliases stay declared
+/// for closure/adapter callers, which keep `unbox_obj`.
+fn declare_word_import<M: Module>(
+    module: &mut M,
+    name: &str,
+    params: Vec<types::Type>,
+) -> Result<cranelift_module::FuncId, ()> {
+    let mut sig = module.make_signature();
+    sig.call_conv = CallConv::SystemV;
+    for t in params {
+        sig.params.push(AbiParam::new(t));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    module.declare_function(name, Linkage::Import, &sig).map_err(|_| ())
+}
+
 /// Emit the exported single-word adapter for a two-lane generated function.
 ///
 /// The standalone driver (`main.rs`) and NRT's indirect-call shim
@@ -909,13 +983,31 @@ struct FnEmit<'a> {
     active_handlers: Vec<cranelift_codegen::ir::Block>,
     current_span: Option<(usize, usize)>,
     unrt_str_new: Option<cranelift_module::FuncId>,
-    unrt_str_cat: Option<cranelift_module::FuncId>,
     unrt_call_native: Option<cranelift_module::FuncId>,
     unrt_none: Option<cranelift_module::FuncId>,
     /// Value128-aware boxing bridges (extern "sysv64", two I64 lanes in).
     unrt_obj_int_v128: Option<cranelift_module::FuncId>,
     unrt_obj_bool: Option<cranelift_module::FuncId>,
     unrt_obj_float_v128: Option<cranelift_module::FuncId>,
+    /// Direct-call half of the controlled dual surface (D-108): these
+    /// `unrt_*_v128` bridges return a two-lane word and are used only at
+    /// statically known direct NRT call sites, which take the payload lane
+    /// and skip `unbox_obj`. The original u64 aliases (declared below) stay
+    /// on the closure/adapter path as the explicit conversion boundary.
+    unrt_list_get_v128: Option<cranelift_module::FuncId>,
+    unrt_list_set_v128: Option<cranelift_module::FuncId>,
+    unrt_list_push_v128: Option<cranelift_module::FuncId>,
+    unrt_list_insert_v128: Option<cranelift_module::FuncId>,
+    unrt_list_pop_v128: Option<cranelift_module::FuncId>,
+    unrt_dict_get_v128: Option<cranelift_module::FuncId>,
+    unrt_dict_set_v128: Option<cranelift_module::FuncId>,
+    unrt_member_get_v128: Option<cranelift_module::FuncId>,
+    unrt_member_set_v128: Option<cranelift_module::FuncId>,
+    unrt_str_cat_v128: Option<cranelift_module::FuncId>,
+    /// Word-aware error predicate for direct-call error gates. It consumes
+    /// both lanes so an inline scalar payload is never dereferenced as a
+    /// handle; no runtime tag dispatch is emitted in generated code.
+    unrt_obj_is_err_v128: Option<cranelift_module::FuncId>,
     unrt_list_len: Option<cranelift_module::FuncId>,
     unrt_list_get: Option<cranelift_module::FuncId>,
     unrt_list_get_int: Option<cranelift_module::FuncId>,
@@ -933,16 +1025,12 @@ struct FnEmit<'a> {
     unrt_int_from_obj: Option<cranelift_module::FuncId>,
     unrt_float_from_obj: Option<cranelift_module::FuncId>,
     unrt_dict_from_pairs: Option<cranelift_module::FuncId>,
-    unrt_dict_get: Option<cranelift_module::FuncId>,
     unrt_dict_get_int: Option<cranelift_module::FuncId>,
-    unrt_dict_set: Option<cranelift_module::FuncId>,
     unrt_dict_set_int: Option<cranelift_module::FuncId>,
     unrt_dict_keys: Option<cranelift_module::FuncId>,
     unrt_dict_values: Option<cranelift_module::FuncId>,
     unrt_dict_clear: Option<cranelift_module::FuncId>,
-    unrt_list_set: Option<cranelift_module::FuncId>,
     unrt_list_set_int: Option<cranelift_module::FuncId>,
-    unrt_list_push: Option<cranelift_module::FuncId>,
     unrt_write_error: Option<cranelift_module::FuncId>,
     nrt_set_error_site: Option<cranelift_module::FuncId>,
     nrt_push_frame: Option<cranelift_module::FuncId>,
@@ -966,7 +1054,6 @@ struct FnEmit<'a> {
     unrt_make_math_sqrt_neg: Option<cranelift_module::FuncId>,
     unrt_class_new: Option<cranelift_module::FuncId>,
     unrt_member_get: Option<cranelift_module::FuncId>,
-    unrt_member_set: Option<cranelift_module::FuncId>,
     /// Positional field lookup for `TirPattern::Fields`: the member at index
     /// `i` of `collections::all_names(value)` (0 when absent), mirroring the
     /// VM's `Pattern::Fields` positional arm.
@@ -974,11 +1061,9 @@ struct FnEmit<'a> {
     unrt_obj_type_name: Option<cranelift_module::FuncId>,
     unrt_method_call: Option<cranelift_module::FuncId>,
     unrt_bool_from_obj: Option<cranelift_module::FuncId>,
-    unrt_list_pop: Option<cranelift_module::FuncId>,
     unrt_list_pop_at: Option<cranelift_module::FuncId>,
     unrt_list_sort: Option<cranelift_module::FuncId>,
     unrt_list_reverse: Option<cranelift_module::FuncId>,
-    unrt_list_insert: Option<cranelift_module::FuncId>,
     unrt_list_index_of: Option<cranelift_module::FuncId>,
     unrt_list_contains: Option<cranelift_module::FuncId>,
     unrt_obj_is_err: Option<cranelift_module::FuncId>,
@@ -1106,16 +1191,6 @@ fn emit_internal<M: Module>(
     } else {
         None
     };
-    let unrt_str_cat = if mode == NativeMode::Obj {
-        Some(declare_import(
-            module,
-            "unrt_str_concat",
-            vec![types::I64, types::I64],
-            Some(types::I64),
-        )?)
-    } else {
-        None
-    };
     // Task 2's Value128 bridges: `extern "sysv64"` with (tag, payload) lanes.
     // The legacy u64 symbols stay untouched for the other, not-yet-migrated
     // callers; Task 8 renames these bridges to the canonical symbol names.
@@ -1131,6 +1206,30 @@ fn emit_internal<M: Module>(
     };
     let unrt_obj_float_v128 = if mode == NativeMode::Obj {
         Some(declare_v128_import(module, "unrt_obj_float_v128", vec![types::I64, types::I64], Some(types::I64))?)
+    } else {
+        None
+    };
+    // Direct-call Value128 bridges. A value-carrying parameter occupies a
+    // (tag, payload) lane pair; plain i64/pointer parameters occupy one lane.
+    let mut direct_v128 = |name: &str, params: Vec<types::Type>| {
+        if mode == NativeMode::Obj {
+            Some(declare_word_import(module, name, params).expect("declare direct unrt_*_v128 import"))
+        } else {
+            None
+        }
+    };
+    let unrt_list_get_v128 = direct_v128("unrt_list_get_v128", vec![types::I64, types::I64]);
+    let unrt_list_set_v128 = direct_v128("unrt_list_set_v128", vec![types::I64, types::I64, types::I64, types::I64]);
+    let unrt_list_push_v128 = direct_v128("unrt_list_push_v128", vec![types::I64, types::I64, types::I64]);
+    let unrt_list_insert_v128 = direct_v128("unrt_list_insert_v128", vec![types::I64, types::I64, types::I64, types::I64]);
+    let unrt_list_pop_v128 = direct_v128("unrt_list_pop_v128", vec![types::I64]);
+    let unrt_dict_get_v128 = direct_v128("unrt_dict_get_v128", vec![types::I64, types::I64, types::I64]);
+    let unrt_dict_set_v128 = direct_v128("unrt_dict_set_v128", vec![types::I64, types::I64, types::I64, types::I64, types::I64]);
+    let unrt_member_get_v128 = direct_v128("unrt_member_get_v128", vec![types::I64, types::I64, types::I64]);
+    let unrt_member_set_v128 = direct_v128("unrt_member_set_v128", vec![types::I64, types::I64, types::I64, types::I64, types::I64]);
+    let unrt_str_cat_v128 = direct_v128("unrt_str_concat_v128", vec![types::I64, types::I64, types::I64, types::I64]);
+    let unrt_obj_is_err_v128 = if mode == NativeMode::Obj {
+        Some(declare_v128_import(module, "unrt_obj_is_err_v128", vec![types::I64, types::I64], Some(types::I64))?)
     } else {
         None
     };
@@ -1241,11 +1340,6 @@ fn emit_internal<M: Module>(
     } else {
         None
     };
-    let unrt_dict_get = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_dict_get", vec![types::I64, types::I64], Some(types::I64))?)
-    } else {
-        None
-    };
     let unrt_dict_get_int = if mode == NativeMode::Obj {
         Some(declare_import(
             module,
@@ -1263,11 +1357,6 @@ fn emit_internal<M: Module>(
     };
     let unrt_obj_is_panic = if mode == NativeMode::Obj {
         Some(declare_import(module, "unrt_obj_is_panic", vec![types::I64], Some(types::I64))?)
-    } else {
-        None
-    };
-    let unrt_dict_set = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_dict_set", vec![types::I64, types::I64, types::I64], Some(types::I64))?)
     } else {
         None
     };
@@ -1291,18 +1380,8 @@ fn emit_internal<M: Module>(
     } else {
         None
     };
-    let unrt_list_set = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_list_set", vec![types::I64, types::I64, types::I64], Some(types::I64))?)
-    } else {
-        None
-    };
     let unrt_list_set_int = if mode == NativeMode::Obj {
         Some(declare_import(module, "unrt_list_set_int", vec![types::I64, types::I64, types::I64], Some(types::I64))?)
-    } else {
-        None
-    };
-    let unrt_list_push = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_list_push", vec![types::I64, types::I64], Some(types::I64))?)
     } else {
         None
     };
@@ -1454,16 +1533,6 @@ fn emit_internal<M: Module>(
     } else {
         None
     };
-    let unrt_member_set = if mode == NativeMode::Obj {
-        Some(declare_import(
-            module,
-            "unrt_member_set",
-            vec![types::I64, types::I64, types::I64, types::I64],
-            Some(types::I64),
-        )?)
-    } else {
-        None
-    };
     let unrt_method_call = if mode == NativeMode::Obj {
         Some(declare_import(
             module,
@@ -1479,11 +1548,6 @@ fn emit_internal<M: Module>(
     } else {
         None
     };
-    let unrt_list_pop = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_list_pop", vec![types::I64], Some(types::I64))?)
-    } else {
-        None
-    };
     let unrt_list_pop_at = if mode == NativeMode::Obj {
         Some(declare_import(module, "unrt_list_pop_at", vec![types::I64, types::I64], Some(types::I64))?)
     } else {
@@ -1496,11 +1560,6 @@ fn emit_internal<M: Module>(
     };
     let unrt_list_reverse = if mode == NativeMode::Obj {
         Some(declare_import(module, "unrt_list_reverse", vec![types::I64], Some(types::I64))?)
-    } else {
-        None
-    };
-    let unrt_list_insert = if mode == NativeMode::Obj {
-        Some(declare_import(module, "unrt_list_insert", vec![types::I64, types::I64, types::I64], Some(types::I64))?)
     } else {
         None
     };
@@ -1676,12 +1735,22 @@ fn emit_internal<M: Module>(
         active_handlers: Vec::new(),
         current_span: None,
         unrt_str_new,
-        unrt_str_cat,
         unrt_call_native,
         unrt_none,
         unrt_obj_int_v128,
         unrt_obj_bool,
         unrt_obj_float_v128,
+        unrt_list_get_v128,
+        unrt_list_set_v128,
+        unrt_list_push_v128,
+        unrt_list_insert_v128,
+        unrt_list_pop_v128,
+        unrt_dict_get_v128,
+        unrt_dict_set_v128,
+        unrt_member_get_v128,
+        unrt_member_set_v128,
+        unrt_str_cat_v128,
+        unrt_obj_is_err_v128,
         unrt_list_len,
         unrt_list_get,
         unrt_list_get_int,
@@ -1696,16 +1765,12 @@ fn emit_internal<M: Module>(
         unrt_int_from_obj,
         unrt_float_from_obj,
         unrt_dict_from_pairs,
-        unrt_dict_get,
         unrt_dict_get_int,
-        unrt_dict_set,
         unrt_dict_set_int,
         unrt_dict_keys,
         unrt_dict_values,
         unrt_dict_clear,
-        unrt_list_set,
         unrt_list_set_int,
-        unrt_list_push,
         unrt_write_error,
         nrt_set_error_site,
         nrt_push_frame,
@@ -1727,14 +1792,11 @@ fn emit_internal<M: Module>(
         unrt_member_get,
         unrt_obj_field_at,
         unrt_obj_type_name,
-        unrt_member_set,
         unrt_method_call,
         unrt_bool_from_obj,
-        unrt_list_pop,
         unrt_list_pop_at,
         unrt_list_sort,
         unrt_list_reverse,
-        unrt_list_insert,
         unrt_list_index_of,
         unrt_list_contains,
         unrt_obj_is_err,
@@ -2223,6 +2285,10 @@ fn emit_match_pattern<M: Module>(
 
 fn emit_member_get<M: Module>(value: cranelift_codegen::ir::Value, name: &str,
     emitter: &mut FnEmit<'_>, builder: &mut FunctionBuilder, module: &mut M) -> cranelift_codegen::ir::Value {
+    // Pattern matching passes the result on as `TirTy::Obj`, so this site
+    // deliberately keeps the boxed u64 surface + `unbox_obj` (D-108 adapter
+    // boundary). The hot `TirExpr::MemberGet` path uses the direct `_v128`
+    // bridge instead.
     let gv = embed_str_bytes(emitter, module, builder, name.as_bytes());
     let nptr = builder.ins().symbol_value(types::I64, gv);
     let nlen = builder.ins().iconst(types::I64, name.len() as i64);
@@ -2280,13 +2346,7 @@ fn emit_variant_pattern_check<M: Module>(
     // `unrt_obj_eq` ABI instead of adding a new symbol.
     builder.switch_to_block(marker_blk);
     emitter.terminated = false;
-    let mgv = embed_str_bytes(emitter, module, builder, b"__un_variant");
-    let mptr = builder.ins().symbol_value(types::I64, mgv);
-    let mlen = builder.ins().iconst(types::I64, 12);
-    let get_id = emitter.unrt_member_get.expect("unrt_member_get import required for variant patterns");
-    let get_ref = module.declare_func_in_func(get_id, builder.func);
-    let marker_res = builder.ins().call(get_ref, &[handle, mptr, mlen]);
-    let marker = builder.inst_results(marker_res)[0];
+    let marker = emit_member_get(handle, "__un_variant", emitter, builder, module);
     let has_marker = builder.ins().icmp(IntCC::NotEqual, marker, zero);
     let name_blk = builder.create_block();
     builder.ins().brif(has_marker, name_blk, &[], fail_blk, &[]);
@@ -2312,11 +2372,7 @@ fn emit_variant_pattern_check<M: Module>(
     // (not field 0, which is only positional `Pattern::Fields` lookup).
     builder.switch_to_block(payload_blk);
     emitter.terminated = false;
-    let vgv = embed_str_bytes(emitter, module, builder, b"value");
-    let vptr = builder.ins().symbol_value(types::I64, vgv);
-    let vlen = builder.ins().iconst(types::I64, 5);
-    let payload_res = builder.ins().call(get_ref, &[handle, vptr, vlen]);
-    let payload = builder.inst_results(payload_res)[0];
+    let payload = emit_member_get(handle, "value", emitter, builder, module);
     let has_payload = builder.ins().icmp(IntCC::NotEqual, payload, zero);
     let match_blk = builder.create_block();
     builder.ins().brif(has_payload, match_blk, &[], fail_blk, &[]);
@@ -2620,6 +2676,13 @@ fn emit_stmt<M: Module>(
             } else {
                 emitter.unrt_list_get.expect("unrt import required for lists")
             };
+            // Direct list reads use the Value128 bridge and take the payload
+            // lane directly (no `unbox_obj`): the tag comes from the TIR type.
+            let word_get_id = if !tuple_iter && col_ty != TirTy::ListInt {
+                Some(emitter.unrt_list_get_v128.expect("unrt direct list get import required"))
+            } else {
+                None
+            };
             // The trip count only needs one FFI call when the body cannot pop
             // elements from a list. Otherwise keep the per-iteration reload.
             let hoist_len = body_preserves_list_len(body);
@@ -2649,13 +2712,21 @@ fn emit_stmt<M: Module>(
             builder.ins().brif(cont, body_blk, &[], exit_blk, &[]);
             builder.switch_to_block(body_blk);
             let idx2 = builder.use_var(idx_var);
-            let get_ref = module.declare_func_in_func(get_id, builder.func);
-            let elem_res = builder.ins().call(get_ref, &[col_v, idx2]);
-            let elem_raw = builder.inst_results(elem_res)[0];
-            let elem_val = if col_ty == TirTy::ListInt {
-                elem_raw
-            } else {
-                unbox_obj(elem_raw, elem_ty, emitter, builder, module)
+            let elem_val = match word_get_id {
+                Some(wid) => {
+                    let get_ref = module.declare_func_in_func(wid, builder.func);
+                    call_v128_value(get_ref, &[col_v, idx2], &elem_ty, builder, module)
+                }
+                None => {
+                    let get_ref = module.declare_func_in_func(get_id, builder.func);
+                    let elem_res = builder.ins().call(get_ref, &[col_v, idx2]);
+                    let elem_raw = builder.inst_results(elem_res)[0];
+                    if col_ty == TirTy::ListInt {
+                        elem_raw
+                    } else {
+                        unbox_obj(elem_raw, elem_ty, emitter, builder, module)
+                    }
+                }
             };
             builder.def_var(var_var, elem_val);
             emitter.terminated = false;
@@ -2807,20 +2878,21 @@ fn emit_stmt<M: Module>(
             // value, skipping the per-write boxing FFI. The result contract is
             // unchanged (returns `list` on success), so the existing
             // self-return gate still preserves errors, catch and traceback.
-            let (set_id, written) = if lty == TirTy::ListInt && v_ty == TirTy::Int {
-                (
-                    emitter.unrt_list_set_int.expect("unrt int-list import required"),
-                    v_v,
-                )
+            let raw = if lty == TirTy::ListInt && v_ty == TirTy::Int {
+                // The fused `unrt_list_set_int` bridge already takes a raw i64
+                // and needs no boxing; keep its single-word surface.
+                let id = emitter.unrt_list_set_int.expect("unrt int-list import required");
+                let set_ref = module.declare_func_in_func(id, builder.func);
+                let res = builder.ins().call(set_ref, &[list_v, idx_v, v_v]);
+                builder.inst_results(res)[0]
             } else {
-                (
-                    emitter.unrt_list_set.expect("unrt import required for list assignment"),
-                    wrap_as_obj(v_v, v_ty, emitter, builder, module),
-                )
+                // Direct call: pass the value as a (tag, payload) word and take
+                // the payload lane back — no boxing FFI, no `unbox_obj`.
+                let id = emitter.unrt_list_set_v128.expect("unrt direct list set import required");
+                let set_ref = module.declare_func_in_func(id, builder.func);
+                let [tag, payload] = ssa_to_word(v_v, &v_ty, builder);
+                call_v128_value(set_ref, &[list_v, idx_v, tag, payload], &TirTy::Obj, builder, module)
             };
-            let set_ref = module.declare_func_in_func(set_id, builder.func);
-            let res = builder.ins().call(set_ref, &[list_v, idx_v, written]);
-            let raw = builder.inst_results(res)[0];
             // NRT returns `list` on success; only an out-of-range write yields
             // a different (error) handle, so no FFI tag checks are needed.
             emit_self_return_gate(emitter, builder, module, raw, list_v);
@@ -2829,23 +2901,23 @@ fn emit_stmt<M: Module>(
         TirStmt::ListAdd { receiver, arg } => {
             let (list_v, _) = emit_expr(receiver, emitter, builder, module, f);
             let (arg_v, arg_ty) = emit_expr(arg, emitter, builder, module, f);
-            let obj = wrap_as_obj(arg_v, arg_ty, emitter, builder, module);
-            let id = emitter.unrt_list_push.expect("unrt import required for list.add");
+            let id = emitter.unrt_list_push_v128.expect("unrt direct list push import required");
             let push_ref = module.declare_func_in_func(id, builder.func);
-            let _ = builder.ins().call(push_ref, &[list_v, obj]);
+            let [tag, payload] = ssa_to_word(arg_v, &arg_ty, builder);
+            let _ = call_v128_parts(push_ref, &[list_v, tag, payload], builder, module);
             false
         }
         TirStmt::ListInsert { receiver, arg, index } => {
             let (list_v, _) = emit_expr(receiver, emitter, builder, module, f);
             let (arg_v, arg_ty) = emit_expr(arg, emitter, builder, module, f);
-            let obj = wrap_as_obj(arg_v, arg_ty, emitter, builder, module);
             let (idx_v, ity) = emit_expr(index, emitter, builder, module, f);
             if ity != TirTy::Int {
                 panic!("list insert index must be int");
             }
-            let id = emitter.unrt_list_insert.expect("unrt import required for list.insert");
+            let id = emitter.unrt_list_insert_v128.expect("unrt direct list insert import required");
             let insert_ref = module.declare_func_in_func(id, builder.func);
-            let _ = builder.ins().call(insert_ref, &[list_v, obj, idx_v]);
+            let [tag, payload] = ssa_to_word(arg_v, &arg_ty, builder);
+            let _ = call_v128_parts(insert_ref, &[list_v, tag, payload, idx_v], builder, module);
             false
         }
         TirStmt::ListReverse { receiver } => {
@@ -2868,7 +2940,7 @@ fn emit_stmt<M: Module>(
             // needs no error gate: the VM's `list.clear()` never raises.
             let len_id = emitter.unrt_list_len.expect("unrt list-len import required");
             let len_ref = module.declare_func_in_func(len_id, builder.func);
-            let pop_id = emitter.unrt_list_pop.expect("unrt list-pop import required");
+            let pop_id = emitter.unrt_list_pop_v128.expect("unrt direct list pop import required");
             let pop_ref = module.declare_func_in_func(pop_id, builder.func);
             let loop_blk = builder.create_block();
             let body_blk = builder.create_block();
@@ -2881,7 +2953,7 @@ fn emit_stmt<M: Module>(
             let more = builder.ins().icmp(IntCC::SignedGreaterThan, len, zero);
             builder.ins().brif(more, body_blk, &[], done_blk, &[]);
             builder.switch_to_block(body_blk);
-            let _ = builder.ins().call(pop_ref, &[list_v]);
+            let _ = call_v128_parts(pop_ref, &[list_v], builder, module);
             builder.ins().jump(loop_blk, &[]);
             builder.seal_block(body_blk);
             builder.seal_block(loop_blk);
@@ -2915,16 +2987,17 @@ fn emit_stmt<M: Module>(
         TirStmt::MemberSet { receiver, member, value } => {
             let (recv, recv_ty) = emit_expr(receiver, emitter, builder, module, f);
             let (v, v_ty) = emit_expr(value, emitter, builder, module, f);
-            let v = wrap_as_obj(v, v_ty, emitter, builder, module);
             let token = static_field_index(emitter, recv_ty, member.as_ref()).map(fast_field_name);
             let name: &[u8] = token.as_ref().map(|t| t.as_slice()).unwrap_or(member.as_bytes());
             let gv = embed_str_bytes(emitter, module, builder, name);
             let nptr = builder.ins().symbol_value(types::I64, gv);
             let nlen = builder.ins().iconst(types::I64, name.len() as i64);
-            let id = emitter.unrt_member_set.expect("unrt import required for classes");
+            let id = emitter.unrt_member_set_v128.expect("unrt direct member set import required");
             let set_ref = module.declare_func_in_func(id, builder.func);
-            let res = builder.ins().call(set_ref, &[recv, nptr, nlen, v]);
-            let obj = builder.inst_results(res)[0];
+            let [vtag, vpayload] = ssa_to_word(v, &v_ty, builder);
+            let obj = call_v128_value(
+                set_ref, &[recv, nptr, nlen, vtag, vpayload], &TirTy::Obj, builder, module,
+            );
             // NRT returns the receiver on success; a mismatch is the only
             // possible failure (unknown field / bad receiver).
             emit_self_return_gate(emitter, builder, module, obj, recv);
@@ -3021,12 +3094,13 @@ fn emit_stmt<M: Module>(
                 let _ = builder.ins().call(f_ref, &[dict_v, key_v, v_v]);
                 return false;
             }
-            let key_v = wrap_as_obj(key_v, kty, emitter, builder, module);
-            let wrapped = wrap_as_obj(v_v, v_ty, emitter, builder, module);
-            let set_id = emitter.unrt_dict_set.expect("unrt import required for dict assignment");
+            let set_id = emitter.unrt_dict_set_v128.expect("unrt direct dict set import required");
             let set_ref = module.declare_func_in_func(set_id, builder.func);
-            let res = builder.ins().call(set_ref, &[dict_v, key_v, wrapped]);
-            let raw = builder.inst_results(res)[0];
+            let [ktag, kpayload] = ssa_to_word(key_v, &kty, builder);
+            let [vtag, vpayload] = ssa_to_word(v_v, &v_ty, builder);
+            let raw = call_v128_value(
+                set_ref, &[dict_v, ktag, kpayload, vtag, vpayload], &TirTy::Obj, builder, module,
+            );
             // NRT returns the dict handle on success.
             emit_self_return_gate(emitter, builder, module, raw, dict_v);
             false
@@ -3137,6 +3211,20 @@ fn const_int_sign(step: &TirExpr) -> i64 {
             }
         }
         _ => 1,
+    }
+}
+
+/// Static element type of a list TIR type — the type half of
+/// `list_elem_unbox`, reused by direct `_v128` reads whose payload lane is
+/// already the local SSA representation.
+fn list_elem_ty(list_ty: &TirTy) -> TirTy {
+    match list_ty {
+        TirTy::ListInt => TirTy::Int,
+        TirTy::ListFloat => TirTy::Float,
+        TirTy::ListClass(id) => TirTy::Class(*id),
+        TirTy::ListLambda => TirTy::Lambda(u32::MAX),
+        TirTy::ListGen(elem) => tir_of_elem(elem.clone()),
+        _ => panic!("list method requires a list"),
     }
 }
 
@@ -3307,6 +3395,38 @@ fn emit_error_gate_regular<M: Module>(
     let wid = emitter.unrt_write_error.expect("unrt import required");
     let wref = module.declare_func_in_func(wid, builder.func);
     let _ = builder.ins().call(wref, &[obj]);
+    emit_error_dispatch(emitter, builder, module);
+    builder.seal_block(err_blk);
+    builder.switch_to_block(ok_blk);
+}
+
+/// Word-aware counterpart of `emit_error_gate_regular` for direct `_v128`
+/// call results. Both lanes are passed to `unrt_obj_is_err_v128`, which
+/// decodes the tag inside NRT so an inline scalar payload is never mistaken
+/// for a heap handle. The error path is byte-identical to the u64 surface.
+fn emit_error_gate_word_regular<M: Module>(
+    emitter: &mut FnEmit,
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+    tag: cranelift_codegen::ir::Value,
+    payload: cranelift_codegen::ir::Value,
+) {
+    let Some(id) = emitter.unrt_obj_is_err_v128 else {
+        return;
+    };
+    let r = module.declare_func_in_func(id, builder.func);
+    let res = builder.ins().call(r, &[tag, payload]);
+    let raw = builder.inst_results(res)[0];
+    let is_err = builder.ins().ireduce(types::I8, raw);
+    let err_blk = builder.create_block();
+    let ok_blk = builder.create_block();
+    builder.ins().brif(is_err, err_blk, &[], ok_blk, &[]);
+    builder.seal_block(ok_blk);
+    builder.switch_to_block(err_blk);
+    emit_set_error_site(emitter, builder, module);
+    let wid = emitter.unrt_write_error.expect("unrt import required");
+    let wref = module.declare_func_in_func(wid, builder.func);
+    let _ = builder.ins().call(wref, &[payload]);
     emit_error_dispatch(emitter, builder, module);
     builder.seal_block(err_blk);
     builder.switch_to_block(ok_blk);
@@ -4468,13 +4588,11 @@ fn emit_expr<M: Module>(
             let gv = embed_str_bytes(emitter, module, builder, name);
             let nptr = builder.ins().symbol_value(types::I64, gv);
             let nlen = builder.ins().iconst(types::I64, name.len() as i64);
-            let id = emitter.unrt_member_get.expect("unrt import required for classes");
+            let id = emitter.unrt_member_get_v128.expect("unrt direct member get import required");
             let get_ref = module.declare_func_in_func(id, builder.func);
-            let res = builder.ins().call(get_ref, &[recv, nptr, nlen]);
-            let obj = builder.inst_results(res)[0];
-            emit_error_gate_regular(emitter, builder, module, obj);
-            let v = unbox_obj(obj, *ret, emitter, builder, module);
-            (v, *ret)
+            let (tag, payload) = call_v128_parts(get_ref, &[recv, nptr, nlen], builder, module);
+            emit_error_gate_word_regular(emitter, builder, module, tag, payload);
+            (lane_to_ssa(payload, ret, builder), *ret)
         }
         TirExpr::MethodCall { receiver, member, args, ret } => {
             let (recv, recv_ty) = emit_expr(receiver, emitter, builder, module, f);
@@ -4850,13 +4968,12 @@ fn emit_expr<M: Module>(
         }
         TirExpr::ListPop(receiver) => {
             let (list_v, lty) = emit_expr(receiver, emitter, builder, module, f);
-            let _ = lty;
-            let id = emitter.unrt_list_pop.expect("unrt import required for list.pop");
+            let id = emitter.unrt_list_pop_v128.expect("unrt direct list pop import required");
             let pop_ref = module.declare_func_in_func(id, builder.func);
-            let res = builder.ins().call(pop_ref, &[list_v]);
-            let raw = builder.inst_results(res)[0];
-            emit_error_gate_regular(emitter, builder, module, raw);
-            list_elem_unbox(lty, emitter, builder, module, raw)
+            let (tag, payload) = call_v128_parts(pop_ref, &[list_v], builder, module);
+            emit_error_gate_word_regular(emitter, builder, module, tag, payload);
+            let elem_ty = list_elem_ty(&lty);
+            (lane_to_ssa(payload, &elem_ty, builder), elem_ty)
         }
         TirExpr::ListPopAt(receiver, index) => {
             let (list_v, lty) = emit_expr(receiver, emitter, builder, module, f);
@@ -4982,31 +5099,18 @@ fn emit_expr<M: Module>(
                     return (value, TirTy::Int);
                 }
             }
-            let key_v = wrap_as_obj(key_v, kty, emitter, builder, module);
-            let get_id = emitter.unrt_dict_get.expect("unrt import required for dict indexing");
+            let get_id = emitter.unrt_dict_get_v128.expect("unrt direct dict get import required");
             let get_ref = module.declare_func_in_func(get_id, builder.func);
-            let res = builder.ins().call(get_ref, &[dict_v, key_v]);
-            let raw = builder.inst_results(res)[0];
-            emit_error_gate_regular(emitter, builder, module, raw);
-            match dty {
-                TirTy::DictStrInt | TirTy::DictIntInt => {
-                    let id = emitter.unrt_int_from_obj.expect("unrt import required for int unbox");
-                    let ub_ref = module.declare_func_in_func(id, builder.func);
-                    let res = builder.ins().call(ub_ref, &[raw]);
-                    (builder.inst_results(res)[0], TirTy::Int)
-                }
-                TirTy::DictStrFloat => {
-                    let id = emitter.unrt_float_from_obj.expect("unrt import required for float unbox");
-                    let ub_ref = module.declare_func_in_func(id, builder.func);
-                    let res = builder.ins().call(ub_ref, &[raw]);
-                    (builder.inst_results(res)[0], TirTy::Float)
-                }
-                TirTy::DictGen(_, elem) => {
-                    let ty = tir_of_elem(elem);
-                    (unbox_obj(raw, ty, emitter, builder, module), ty)
-                }
+            let [ktag, kpayload] = ssa_to_word(key_v, &kty, builder);
+            let (tag, payload) = call_v128_parts(get_ref, &[dict_v, ktag, kpayload], builder, module);
+            emit_error_gate_word_regular(emitter, builder, module, tag, payload);
+            let vty = match dty {
+                TirTy::DictStrInt | TirTy::DictIntInt => TirTy::Int,
+                TirTy::DictStrFloat => TirTy::Float,
+                TirTy::DictGen(_, elem) => tir_of_elem(elem),
                 _ => panic!("indexing requires a dict with str/int keys"),
-            }
+            };
+            (lane_to_ssa(payload, &vty, builder), vty)
         }
         TirExpr::ListGet(target, index) => {
             let (list_v, lty) = emit_expr(target, emitter, builder, module, f);
@@ -5045,11 +5149,10 @@ fn emit_expr<M: Module>(
                 // Out-of-range: boxed read returns an error handle that the
                 // regular gate routes through the same span/catch/trace code.
                 builder.switch_to_block(oob_blk);
-                let get_id = emitter.unrt_list_get.expect("unrt import required for list indexing");
+                let get_id = emitter.unrt_list_get_v128.expect("unrt direct list get import required");
                 let get_ref = module.declare_func_in_func(get_id, builder.func);
-                let oob_res = builder.ins().call(get_ref, &[list_v, idx_v]);
-                let err_obj = builder.inst_results(oob_res)[0];
-                emit_error_gate_regular(emitter, builder, module, err_obj);
+                let (err_tag, err_obj) = call_v128_parts(get_ref, &[list_v, idx_v], builder, module);
+                emit_error_gate_word_regular(emitter, builder, module, err_tag, err_obj);
                 // The gate either traps or jumps to a handler; this jump only
                 // keeps the CFG well-formed for the (unreachable) fall-through.
                 let zero = builder.ins().iconst(types::I64, 0);
@@ -5058,32 +5161,12 @@ fn emit_expr<M: Module>(
                 builder.switch_to_block(merge_blk);
                 return (merge_val, TirTy::Int);
             }
-            let get_id = emitter.unrt_list_get.expect("unrt import required for list indexing");
+            let get_id = emitter.unrt_list_get_v128.expect("unrt direct list get import required");
             let get_ref = module.declare_func_in_func(get_id, builder.func);
-            let raw = builder.ins().call(get_ref, &[list_v, idx_v]);
-            let raw = builder.inst_results(raw)[0];
-            emit_error_gate_regular(emitter, builder, module, raw);
-            match lty {
-                TirTy::ListInt => {
-                    let id = emitter.unrt_int_from_obj.expect("unrt import required for int unbox");
-                    let ub_ref = module.declare_func_in_func(id, builder.func);
-                    let res = builder.ins().call(ub_ref, &[raw]);
-                    (builder.inst_results(res)[0], TirTy::Int)
-                }
-                TirTy::ListFloat => {
-                    let id = emitter.unrt_float_from_obj.expect("unrt import required for float unbox");
-                    let ub_ref = module.declare_func_in_func(id, builder.func);
-                    let res = builder.ins().call(ub_ref, &[raw]);
-                    (builder.inst_results(res)[0], TirTy::Float)
-                }
-                TirTy::ListClass(id) => (raw, TirTy::Class(id)),
-                TirTy::ListLambda => (raw, TirTy::Lambda(u32::MAX)),
-                TirTy::ListGen(elem) => {
-                    let ty = tir_of_elem(elem);
-                    (unbox_obj(raw, ty, emitter, builder, module), ty)
-                }
-                _ => panic!("indexing requires a list"),
-            }
+            let (tag, raw) = call_v128_parts(get_ref, &[list_v, idx_v], builder, module);
+            emit_error_gate_word_regular(emitter, builder, module, tag, raw);
+            let elem_ty = list_elem_ty(&lty);
+            (lane_to_ssa(raw, &elem_ty, builder), elem_ty)
         }
         TirExpr::Bool(v) => (builder.ins().iconst(types::I8, *v as i64), TirTy::Bool),
         TirExpr::Local(slot) => {
@@ -5414,10 +5497,13 @@ fn emit_binop<M: Module>(
     }
     match op {
         TirBinOp::Add if a_ty == TirTy::Str && b_ty == TirTy::Str => {
-            let id = emitter.unrt_str_cat.expect("unrt import required for Str concat");
+            let id = emitter.unrt_str_cat_v128.expect("unrt direct str concat import required");
             let cat_ref = module.declare_func_in_func(id, builder.func);
-            let res = builder.ins().call(cat_ref, &[a, b]);
-            let obj = builder.inst_results(res)[0];
+            let [atag, apayload] = ssa_to_word(a, &a_ty, builder);
+            let [btag, bpayload] = ssa_to_word(b, &b_ty, builder);
+            let obj = call_v128_value(
+                cat_ref, &[atag, apayload, btag, bpayload], &TirTy::Str, builder, module,
+            );
             (obj, TirTy::Str)
         }
         TirBinOp::Add => match (a_ty, b_ty) {

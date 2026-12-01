@@ -1540,4 +1540,84 @@ main()
         assert_eq!(run_code, built_code, "exit codes differ");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// Review Focus 4: an uncaught error that crosses three generated frames
+    /// (`main -> outer -> inner`). The rendered traceback (error header, source
+    /// spans and frame names; emitted on stdout) must be byte-identical between
+    /// `un run` and a plain no-VM exe. Also pins the u64 error handle as the deliberate
+    /// closure/adapter conversion boundary (D-108): writing and taking the
+    /// pending slot round-trips the exact handle, and the slot then reads empty.
+    const THREE_FRAME_FIXTURE: &str = r#"use io
+
+fn inner() -> int
+    x = 1 // 0
+    -> x
+
+fn outer() -> int
+    -> inner()
+
+fn main() -> none
+    io.write(outer())
+
+main()
+"#;
+
+    #[test]
+    fn three_frame_error_word_and_output_match_plain_exe() {
+        // ABI pin for the legacy u64 surface kept as the conversion boundary.
+        let err = crate::runtime::obj::err_with_header("Error", "three-frame boom");
+        let h = super::to_raw(err);
+        assert_eq!(super::unrt_write_error(h), 0, "write sentinel must be zero");
+        let taken = super::unrt_take_error();
+        assert_eq!(taken, h, "u64 error handle must round-trip the pending slot");
+        assert_eq!(super::unrt_take_error(), 0, "pending slot must be empty after take");
+        drop(consume(taken));
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let exe = std::env::var_os("UN_BRIDGE_EXE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("rust/target/release/un.exe"));
+        assert!(exe.is_file(), "missing executable: {}", exe.display());
+        let tmp = std::env::temp_dir().join(format!(
+            "un_three_frame_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("temp dir");
+        let source = tmp.join("three_frame.un");
+        let target = tmp.join("three_frame.exe");
+        std::fs::write(&source, THREE_FRAME_FIXTURE).expect("fixture");
+        let (run_out, run_err, run_code) = output(Command::new(&exe).current_dir(&root).args([
+            "run",
+            source.to_str().unwrap(),
+        ]));
+        let (build_out, _build_err, build_code) = output(Command::new(&exe).current_dir(&root).args([
+            "build",
+            source.to_str().unwrap(),
+            "-o",
+            target.to_str().unwrap(),
+        ]));
+        assert_eq!(build_code, 0, "plain build failed: {}", String::from_utf8_lossy(&build_out));
+        let (built_out, built_err, built_code) = output(Command::new(&target).current_dir(&root));
+
+        // The VM and the no-VM runtime render uncaught-error tracebacks on
+        // stdout (stderr stays empty); pin the three frame names there and
+        // compare both streams byte-for-byte.
+        let stdout = String::from_utf8_lossy(&run_out);
+        assert!(stdout.contains("un: error trace"), "missing trace header: {stdout}");
+        for frame in ["outer()", "inner()", "main()"] {
+            assert!(stdout.contains(frame), "missing frame {frame:?} in: {stdout}");
+        }
+        assert!(stdout.contains("int division by zero"), "missing error message: {stdout}");
+        assert_eq!(run_out, built_out, "`un run` stdout differs from plain exe");
+        assert_eq!(run_err, built_err, "`un run` stderr differs from plain exe");
+        assert_eq!(run_code, built_code, "exit codes differ");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
