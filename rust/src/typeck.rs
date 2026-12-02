@@ -799,7 +799,14 @@ impl<'a> Checker<'a> {
                 if self.classes.contains_key(name) {
                     return Ty::Class(Rc::from(name));
                 }
-                if self.enums.iter().any(|n| n == name) || self.import_names.iter().any(|n| n == name) {
+                if self.enums.iter().any(|n| n == name) {
+                    let is_value_enum = self.enum_infos.get(name).map(|i| i.variants.is_empty()).unwrap_or(false);
+                    if is_value_enum {
+                        return Ty::Int;
+                    }
+                    return Ty::Any;
+                }
+                if self.import_names.iter().any(|n| n == name) {
                     return Ty::Any;
                 }
                 if depth == 0 {
@@ -4268,6 +4275,10 @@ impl<'a> Checker<'a> {
             return Ty::Class(Rc::from(name.as_str()));
         }
         if self.enums.iter().any(|n| n == &name) {
+            let is_value_enum = self.enum_infos.get(&name).map(|i| i.variants.is_empty()).unwrap_or(false);
+            if is_value_enum {
+                return Ty::Int;
+            }
             return Ty::Any;
         }
         if let Some(sig) = self.lookup_fn(&name) {
