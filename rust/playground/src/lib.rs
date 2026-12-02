@@ -31,8 +31,8 @@ pub struct PlaygroundResult {
     pub needs_input: bool,
 }
 
-fn is_need_input(o: &obj::Obj) -> bool {
-    matches!(obj::payload(o), Payload::Panic { name, .. } if name == "need_input")
+fn is_need_input(value: &obj::Obj) -> bool {
+    matches!(obj::payload(value), Payload::Panic { name, .. } if name == "need_input")
 }
 
 fn render_error(
@@ -41,10 +41,21 @@ fn render_error(
     root: Option<(Rc<Source>, usize)>,
 ) -> String {
     let root_hint = root.as_ref().map(|(source, start)| (source.as_ref(), *start));
-    match context::trace_string(ctx, root_hint) {
-        Some(trace) => format!("{trace}{text}"),
-        None => text,
+    if let Some(trace) = context::trace_string(ctx, root_hint) {
+        format!("{trace}{text}")
+    } else {
+        text
     }
+}
+
+fn render_lang_error_at(
+    ctx: &context::Context,
+    source: &Rc<Source>,
+    error: LangError,
+    start: usize,
+) -> String {
+    let text = error.display(source);
+    render_error(ctx, text, Some((source.clone(), start)))
 }
 
 pub fn run(
@@ -89,44 +100,40 @@ pub fn run(
         match VM::new(Rc::new(program), source.clone()) {
             Ok(mut vm) => match vm.run() {
                 Outcome::Value(_) => {}
-                Outcome::Error(e) => {
+                Outcome::Error(lang_error) => {
                     let root = Some((
-                        e.source.clone().unwrap_or_else(|| source.clone()),
-                        e.start,
+                        lang_error.source.clone().unwrap_or_else(|| source.clone()),
+                        lang_error.start,
                     ));
-                    let text = e.display(&source);
+                    let text = lang_error.display(&source);
                     error = Some(render_error(&vm.ctx, text, root));
                     exit_code = 1;
                 }
                 Outcome::Propagate(err, start, length) => {
-                    let e = LangError::new(start, length, err_message(&err)).with_header(err_header(&err));
-                    let text = e.display(&source);
-                    error = Some(render_error(&vm.ctx, text, Some((source.clone(), start))));
+                    let lang_error = LangError::new(start, length, err_message(&err)).with_header(err_header(&err));
+                    error = Some(render_lang_error_at(&vm.ctx, &source, lang_error, start));
                     exit_code = 1;
                 }
                 Outcome::Return(_, start, length) => {
-                    let e = LangError::new(start, length, "'->' outside function");
-                    let text = e.display(&source);
-                    error = Some(render_error(&vm.ctx, text, Some((source.clone(), start))));
+                    let lang_error = LangError::new(start, length, "'->' outside function");
+                    error = Some(render_lang_error_at(&vm.ctx, &source, lang_error, start));
                     exit_code = 1;
                 }
                 Outcome::Break(start, length) => {
-                    let e = LangError::new(start, length, "'break' outside loop");
-                    let text = e.display(&source);
-                    error = Some(render_error(&vm.ctx, text, Some((source.clone(), start))));
+                    let lang_error = LangError::new(start, length, "'break' outside loop");
+                    error = Some(render_lang_error_at(&vm.ctx, &source, lang_error, start));
                     exit_code = 1;
                 }
                 Outcome::Skip(start, length) => {
-                    let e = LangError::new(start, length, "'skip' outside loop");
-                    let text = e.display(&source);
-                    error = Some(render_error(&vm.ctx, text, Some((source.clone(), start))));
+                    let lang_error = LangError::new(start, length, "'skip' outside loop");
+                    error = Some(render_lang_error_at(&vm.ctx, &source, lang_error, start));
                     exit_code = 1;
                 }
-                Outcome::Panic(o) => {
-                    if is_need_input(&o) {
+                Outcome::Panic(value) => {
+                    if is_need_input(&value) {
                         needs_input = true;
                     } else {
-                        let text = panic_display(&o);
+                        let text = panic_display(&value);
                         error = Some(render_error(&vm.ctx, text, None));
                     }
                     exit_code = 1;
@@ -162,9 +169,9 @@ pub fn result_to_json(result: &PlaygroundResult) -> String {
         "{{\"stdout\": {}, \"error\": {}, \"timedOut\": {}, \"exitCode\": {}, \"needsInput\": {}}}",
         json_string(&result.stdout),
         error,
-        if result.timed_out { "true" } else { "false" },
+        result.timed_out,
         result.exit_code,
-        if result.needs_input { "true" } else { "false" }
+        result.needs_input
     )
 }
 
@@ -211,8 +218,8 @@ fn normalized_with_map(raw: &str) -> (String, Vec<usize>, usize) {
         utf16 += ch.len_utf16();
         if ch == '\r' {
             if chars.peek() == Some(&'\n') {
-                let nl = chars.next().expect("peeked newline");
-                utf16 += nl.len_utf16();
+                let newline = chars.next().expect("peeked newline");
+                utf16 += newline.len_utf16();
             }
             out.push('\n');
         } else {
@@ -294,10 +301,8 @@ pub fn check_source(code: &str, file_name: &str) -> CheckResult {
         }
     };
 
-    let mut checked = false;
-    match typeck::check_program(&shared, &optimized) {
+    let checked = match typeck::check_program(&shared, &optimized) {
         Ok(program) => {
-            checked = true;
             for (name, sig) in &program.sigs {
                 if name.is_empty() {
                     continue;
@@ -322,13 +327,15 @@ pub fn check_source(code: &str, file_name: &str) -> CheckResult {
                     }
                 }
             }
+            true
         }
         Err(errors) => {
             for error in &errors {
                 result.diagnostics.push(diagnostic(error, &source, &map, end));
             }
+            false
         }
-    }
+    };
 
     result.ok = checked;
     result.vars = vars.into_iter().collect();
@@ -381,12 +388,23 @@ fn check_result_to_json(result: &CheckResult) -> String {
         .collect();
     format!(
         "{{\"ok\":{},\"diagnostics\":[{}],\"vars\":[{}],\"fnParams\":[{}],\"fnReturns\":[{}]}}",
-        if result.ok { "true" } else { "false" },
+        result.ok,
         diagnostics.join(","),
         vars.join(","),
         fn_params.join(","),
         fn_returns.join(",")
     )
+}
+
+unsafe fn write_json_out(json: String, out_len: *mut usize) -> *mut u8 {
+    let len = json.len();
+    let buf = playground_alloc(len);
+    if buf.is_null() {
+        return std::ptr::null_mut();
+    }
+    std::ptr::copy_nonoverlapping(json.as_ptr(), buf, len);
+    *out_len = len;
+    buf
 }
 
 /// Runs the real `typeck` checker plus LSP-style type inference over `code`.
@@ -405,26 +423,17 @@ pub unsafe extern "C" fn playground_check(
     let code = String::from_utf8_lossy(read_bytes(code_ptr, code_len)).into_owned();
     let file_name = String::from_utf8_lossy(read_bytes(file_ptr, file_len)).into_owned();
     let result = catch_unwind(AssertUnwindSafe(|| check_source(&code, &file_name)))
-        .unwrap_or_else(|_| {
-            let mut result = CheckResult::default();
-            result.diagnostics.push(CheckDiagnostic {
+        .unwrap_or_else(|_| CheckResult {
+            diagnostics: vec![CheckDiagnostic {
                 start: 0,
                 length: 0,
                 line: 0,
                 column: 0,
                 message: "type checker crashed".to_string(),
-            });
-            result
+            }],
+            ..Default::default()
         });
-    let json = check_result_to_json(&result);
-    let len = json.len();
-    let buf = playground_alloc(len);
-    if buf.is_null() {
-        return std::ptr::null_mut();
-    }
-    std::ptr::copy_nonoverlapping(json.as_ptr(), buf, len);
-    *out_len = len;
-    buf
+    write_json_out(check_result_to_json(&result), out_len)
 }
 
 #[no_mangle]
@@ -499,16 +508,7 @@ pub unsafe extern "C" fn playground_run(
     let allow_eof = allow_eof != 0;
 
     let result = run(&code, &file_name, allowed, &stdin, allow_eof);
-    let json = result_to_json(&result);
-    let len = json.len();
-    let buf = playground_alloc(len);
-    if buf.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    std::ptr::copy_nonoverlapping(json.as_ptr(), buf, len);
-    *out_len = len;
-    buf
+    write_json_out(result_to_json(&result), out_len)
 }
 
 #[cfg(test)]
