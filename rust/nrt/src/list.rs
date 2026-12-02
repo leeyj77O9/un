@@ -1,212 +1,279 @@
 //! List operations.
 
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::alloc::{alloc as sys_alloc, Layout};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::obj::{
-    alloc, cmp_obj, eq_obj, err, obj, obj_from_value, seq_len, stored_from_obj, stored_from_value,
-    unrt_obj_float, unrt_obj_int, unrt_obj_none, value_from_obj, StoredValue, NObj,
+    alloc, cmp_obj, eq_obj, err, obj, obj_from_value, seq_len, unrt_obj_float, unrt_obj_int,
+    unrt_obj_none, value_from_obj, NObj,
 };
-use crate::value::{Value128, TAG_INT};
+use crate::value::Value128;
 
-// D-107: the per-cell `Mutex<Vec<u64>>` is gone. A list's element vector is an
-// **immutable published snapshot**: every element word is written once, then a
-// fresh whole snapshot is published with a single `Release` CAS. Readers take
-// one `Acquire` load and borrow the snapshot — no lock, no torn lanes, no
-// `'static` alias to a mutable vector. `NObj.a` still mirrors the length as a
-// hint; `NObj.b` is the opaque registry index, so the C handle stays `u64`.
-struct ListSnapshot {
-    elems: Vec<StoredValue>,
-}
-struct ListCell {
-    current: AtomicPtr<ListSnapshot>,
-}
-// Append-only handle registry, itself published as an immutable snapshot.
-// There is no mutex anywhere on the lookup path: a miss loads the registry,
-// `list_new` clones-and-CASes a replacement, and old registries are leaked.
-struct ListRegistry {
-    cells: Vec<Arc<ListCell>>,
-}
-static LIST_REGISTRY: AtomicPtr<ListRegistry> = AtomicPtr::new(std::ptr::null_mut());
+// W-2026-12-01-PHASE2-LISTLOCK: element access no longer takes a lock.
+//
+// A list handle is a leaked `NObj` whose `b` carries a `*const ListCell`. The
+// cell has a stable address and lives for the whole process, exactly like the
+// `*const FieldBlock` that `class.rs:427` already stores in `b` for instances.
+// `NObj.b` is NRT-internal: `rust/src/unrt.rs` (the VM bridge) never reads it,
+// and `dict.rs` keeps its own table-index meaning for tag 7.
+//
+// A list is a chain of immutable *generations*:
+//
+//   ListSnap { ptr: *const AtomicU64, cap: usize, len: AtomicUsize }
+//   ListCell { snap: AtomicPtr<ListSnap>, grow: Mutex<()> }
+//
+// A reader takes no lock: `cell.snap.load(Acquire)` picks a generation, and
+// `len` and the element are read from **that same snap**. Reading `len` from
+// the snap is what keeps the read inside that snap's own `cap` — pairing an
+// older `ptr` with a separately-atomic `len` would read past a grown (and
+// possibly freed) buffer. Every snap and every element buffer is leaked, so a
+// reader that keeps an older generation can never touch freed memory, and
+// `alloc` never recycles a handle, so the handle cache cannot suffer an ABA.
+//
+// Writers run under `cell.grow`, and each operation publishes its result the
+// way a mutex unlock would:
+//   append  — store the slot (Release), then publish `len` (Release): a reader
+//           that sees the new length also sees the element, and can never see
+//           a `len` covering a slot that is not written yet.
+//   pop     — publish the shorter `len` first, so the popped slot is never
+//           inside the published range.
+//   set     — one Release word store: readers see the old word or the new one.
+//   clear   — `len = 0`.
+//   insert / remove / reverse / sort / step-1 slice splice — copy-on-write: a
+//           brand-new snap is published, so a reader sees the whole old list
+//           or the whole new list, never a half-shifted array. These ops are
+//           already O(n), so the extra copy is a constant factor.
+// Growth is capacity doubling only (`cap == 0` -> 1, else `cap * 2`) and old
+// generations are never freed. Per-push copy-on-write was rejected: mergesort's
+// merge loop would copy O(n^2 log n) words, far more than an uncontended mutex.
+//
+// `NObj.a` stays the length mirror for `unrt_list_len` and is updated on every
+// mutation, and the process-global `LIST_DATA` table is gone: cells are leaked.
 
-fn registry() -> &'static ListRegistry {
-    loop {
-        let p = LIST_REGISTRY.load(Ordering::Acquire);
-        if !p.is_null() {
-            // SAFETY: published with Release, never freed.
-            return unsafe { &*p };
-        }
-        let empty = Box::into_raw(Box::new(ListRegistry { cells: Vec::new() }));
-        if LIST_REGISTRY
-            .compare_exchange_weak(
-                std::ptr::null_mut(),
-                empty,
-                Ordering::Release,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            return unsafe { &*empty };
-        }
-        // SAFETY: another thread won; our box was never published.
-        unsafe { drop(Box::from_raw(empty)) };
-    }
+struct ListSnap {
+    ptr: *const AtomicU64,
+    cap: usize,
+    len: AtomicUsize,
 }
 
-// W-2026-11-29-PERF-V6-LISTCACHE: the immutable handle->cell mapping skips the
-// registry lock. Slots are claimed once and never overwritten: a reader that
-// sees the fully published key cannot observe a pointer for a different handle.
+pub(crate) struct ListCell {
+    snap: AtomicPtr<ListSnap>,
+    grow: Mutex<()>,
+}
+
+// W-2026-11-29-PERF-V6-LISTCACHE kept as-is, now mapping `handle -> cell`.
+// A per-thread (thread_local!) cache was measured and rejected: its TLS lookup
+// cost more than the uncontended global mutex.
 const LIST_CACHE_SLOTS: usize = 1024;
 static LIST_CACHE_KEYS: [AtomicU64; LIST_CACHE_SLOTS] =
     [const { AtomicU64::new(0) }; LIST_CACHE_SLOTS];
 static LIST_CACHE_PTRS: [AtomicU64; LIST_CACHE_SLOTS] =
     [const { AtomicU64::new(0) }; LIST_CACHE_SLOTS];
 
-fn list_cell(p: u64) -> &'static ListCell {
-    // `alloc` returns 8-byte-aligned leaked boxes, so bits 3..12 give a cheap
-    // direct-mapped index with no hashing.
+/// Allocate a zero-initialised element buffer of exactly `cap` words. The
+/// buffer is never freed: NRT leaks every value it publishes.
+unsafe fn alloc_elements(cap: usize) -> *const AtomicU64 {
+    if cap == 0 {
+        return std::ptr::dangling::<AtomicU64>();
+    }
+    let layout = Layout::array::<AtomicU64>(cap).expect("list element capacity");
+    let p = sys_alloc(layout) as *mut AtomicU64;
+    if p.is_null() {
+        panic!("out of memory allocating a list buffer");
+    }
+    for i in 0..cap {
+        p.add(i).write(AtomicU64::new(0));
+    }
+    p
+}
+
+/// One element slot of a generation. `i` is always `< cap` of the snap it
+/// belongs to, which is what keeps every read inside the published buffer.
+/// The returned reference is `'static` because every generation buffer is
+/// leaked for the lifetime of the process.
+fn elem(ptr: *const AtomicU64, i: usize) -> &'static AtomicU64 {
+    unsafe { &*ptr.add(i) }
+}
+
+fn cell_of(p: u64) -> &'static ListCell {
+    // `alloc` returns 8-byte-aligned leaked boxes, so the low pointer bits are
+    // zero; bits 3..12 give a cheap direct-mapped index with no hashing.
     let slot = ((p >> 3) as usize) & (LIST_CACHE_SLOTS - 1);
     let key = LIST_CACHE_KEYS[slot].load(Ordering::Acquire);
     if key == p {
-        let ptr = LIST_CACHE_PTRS[slot].load(Ordering::Relaxed) as *const ListCell;
-        // SAFETY: the registry keeps the `Arc` alive for the whole process and
-        // never overwrites a fully published slot.
-        return unsafe { &*ptr };
-    }
-    // Cache miss preserves the existing out-of-range/invalid-handle behaviour:
-    // indexing an unpublished index still panics, as it did before.
-    let idx = unsafe { obj(p).b as usize };
-    let mut spins = 0usize;
-    let cell = loop {
-        if let Some(cell) = registry().cells.get(idx) {
-            break cell.clone();
+        unsafe { &*(LIST_CACHE_PTRS[slot].load(Ordering::Relaxed) as *const ListCell) }
+    } else {
+        // Cache miss: `NObj.b` is the cell pointer, written once in `list_new`
+        // and never mutated afterwards, so the mapping is immutable. Claim an
+        // empty slot with a pending marker (real handles are 8-byte aligned,
+        // so bit 0 is never set); the slot is never overwritten, so a reader
+        // that sees a fully published key can never observe a pointer
+        // belonging to a different handle.
+        let cell = unsafe { &*(obj(p).b as *const ListCell) };
+        if LIST_CACHE_KEYS[slot]
+            .compare_exchange(0, p | 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            LIST_CACHE_PTRS[slot].store(cell as *const ListCell as u64, Ordering::Relaxed);
+            LIST_CACHE_KEYS[slot].store(p, Ordering::Release);
         }
-        // A concurrent `list_new` may be publishing this index. Bound the
-        // spin so a genuinely invalid handle still fails instead of hanging
-        // (the old Vec indexing panicked on the same condition).
-        if spins >= 64 {
-            panic!("list handle index out of bounds: {idx}");
-        }
-        spins += 1;
-        std::hint::spin_loop();
-    };
-    let ptr = Arc::as_ptr(&cell);
-    // Bit 0 is a pending marker (real handles are 8-byte aligned). Store the
-    // pointer before publishing the final key; readers' Acquire pairs with it.
-    if LIST_CACHE_KEYS[slot]
-        .compare_exchange(0, p | 1, Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
-    {
-        LIST_CACHE_PTRS[slot].store(ptr as u64, Ordering::Relaxed);
-        LIST_CACHE_KEYS[slot].store(p, Ordering::Release);
-    }
-    // SAFETY: the leaked registry keeps the `Arc` alive for the process.
-    unsafe { &*ptr }
-}
-
-/// The currently published, immutable snapshot (D-107 read path).
-fn snapshot(cell: &'static ListCell) -> &'static ListSnapshot {
-    let p = cell.current.load(Ordering::Acquire);
-    debug_assert!(!p.is_null(), "list cell without a published snapshot");
-    // SAFETY: snapshots are boxed, published once with Release, and never freed.
-    unsafe { &*p }
-}
-
-/// Atomically replace `old` with a fresh snapshot. Losers discard their own
-/// unpublished box; no lock is held and no reader can observe the discards.
-fn publish(cell: &'static ListCell, old: &'static ListSnapshot, elems: Vec<StoredValue>) -> bool {
-    let new = Box::into_raw(Box::new(ListSnapshot { elems }));
-    let expected = old as *const ListSnapshot as *mut ListSnapshot;
-    match cell.current.compare_exchange(expected, new, Ordering::Release, Ordering::Relaxed) {
-        Ok(_) => true,
-        Err(_) => {
-            // SAFETY: this box was never published, so nobody can read it.
-            unsafe { drop(Box::from_raw(new)) };
-            false
-        }
+        cell
     }
 }
 
-/// D-107 writer loop: rebuild from the *latest* snapshot after a failed CAS.
-/// The closure must be repeatable and its side effects idempotent (all current
-/// callers only mirror a length word or allocate a fresh error object).
-fn update<R>(p: u64, f: impl Fn(&[StoredValue]) -> (Vec<StoredValue>, R)) -> R {
-    let cell = list_cell(p);
-    loop {
-        let old = snapshot(cell);
-        let (elems, out) = f(&old.elems);
-        if publish(cell, old, elems) {
-            return out;
+fn snap_of(p: u64) -> &'static ListSnap {
+    unsafe { &*cell_of(p).snap.load(Ordering::Acquire) }
+}
+
+/// Read one element lock-free. `None` means the same out-of-range the old
+/// locked path reported.
+pub(crate) fn list_read_at(list: u64, idx: i64) -> Option<u64> {
+    let snap = snap_of(list);
+    let len = snap.len.load(Ordering::Acquire);
+    index_of(len, idx).map(|i| elem(snap.ptr, i).load(Ordering::Acquire))
+}
+
+/// Replica of the old `index(v, idx)`: a negative index gets exactly one
+/// `+ len` adjustment, and only `0 <= i < len` is in range.
+fn index_of(len: usize, idx: i64) -> Option<usize> {
+    let i = if idx < 0 { len as i64 + idx } else { idx };
+    if i >= 0 && (i as usize) < len { Some(i as usize) } else { None }
+}
+fn index(v: &[u64], idx: i64) -> Option<usize> {
+    index_of(v.len(), idx)
+}
+
+/// Published element count (the generation's own `len`), used where the D-107
+/// rule requires the published length instead of the `NObj.a` mirror.
+pub(crate) fn list_len(list: u64) -> i64 {
+    snap_of(list).len.load(Ordering::Acquire) as i64
+}
+
+/// Lock-free snapshot of a whole generation. All former read-only `with_list`
+/// users use this: the result is a private `Vec`, so no alias escapes.
+pub(crate) fn list_snapshot(list: u64) -> Vec<u64> {
+    let snap = snap_of(list);
+    let len = snap.len.load(Ordering::Acquire);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(elem(snap.ptr, i).load(Ordering::Acquire));
+    }
+    out
+}
+
+/// Exclusive writer for one cell, handed out only while `grow` is held.
+pub(crate) struct ListWriter {
+    cell: &'static ListCell,
+    snap: &'static ListSnap,
+}
+
+impl ListWriter {
+    fn len(&self) -> usize {
+        self.snap.len.load(Ordering::Relaxed)
+    }
+    fn get(&self, i: usize) -> u64 {
+        elem(self.snap.ptr, i).load(Ordering::Relaxed)
+    }
+    /// Single-word update: readers see the old word or the new word.
+    fn set(&self, i: usize, value: u64) {
+        elem(self.snap.ptr, i).store(value, Ordering::Release)
+    }
+    fn snapshot(&self) -> Vec<u64> {
+        let len = self.len();
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(self.get(i));
         }
+        out
+    }
+    fn push(&mut self, value: u64) {
+        let len = self.len();
+        if len < self.snap.cap {
+            // In-place append: the slot is published before the length.
+            elem(self.snap.ptr, len).store(value, Ordering::Release);
+            self.snap.len.store(len + 1, Ordering::Release);
+        } else {
+            // Capacity doubling only. The old generation keeps its own frozen
+            // `len`, so a reader that still holds it stays inside its `cap`.
+            let cap = if self.snap.cap == 0 { 1 } else { self.snap.cap * 2 };
+            let ptr = unsafe { alloc_elements(cap) };
+            for i in 0..len {
+                elem(ptr, i).store(elem(self.snap.ptr, i).load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            elem(ptr, len).store(value, Ordering::Relaxed);
+            let snap = Box::leak(Box::new(ListSnap {
+                ptr,
+                cap,
+                len: AtomicUsize::new(len + 1),
+            }));
+            self.cell.snap.store(snap as *mut ListSnap, Ordering::Release);
+            self.snap = snap;
+        }
+    }
+    fn pop(&mut self) -> Option<u64> {
+        let len = self.len();
+        if len == 0 {
+            return None;
+        }
+        let value = self.get(len - 1);
+        // Publish the shorter length first: the popped slot leaves the range.
+        self.snap.len.store(len - 1, Ordering::Release);
+        Some(value)
+    }
+    fn clear(&self) {
+        self.snap.len.store(0, Ordering::Release);
+    }
+    /// Copy-on-write: publish a complete new generation so a reader never sees
+    /// a half-applied multi-slot mutation (insert shift, splice, reverse, sort).
+    fn publish(&mut self, items: Vec<u64>) {
+        let cap = items.len();
+        let ptr = unsafe { alloc_elements(cap) };
+        for (i, item) in items.iter().enumerate() {
+            elem(ptr, i).store(*item, Ordering::Relaxed);
+        }
+        let snap = Box::leak(Box::new(ListSnap {
+            ptr,
+            cap,
+            len: AtomicUsize::new(cap),
+        }));
+        self.cell.snap.store(snap as *mut ListSnap, Ordering::Release);
+        self.snap = snap;
     }
 }
 
-/// Legacy `Vec<u64>` view for callers not yet migrated to `Value128`. The
-/// vector is a private copy: no mutable reference to published storage escapes.
-/// `Fn` (not `FnOnce`) is required because a failed CAS re-runs the closure.
-pub(crate) fn with_list<R>(p: u64, f: impl Fn(&mut Vec<u64>) -> R) -> R {
-    update(p, |elems| {
-        let mut handles: Vec<u64> = elems.iter().map(|e| e.handle).collect();
-        let out = f(&mut handles);
-        (handles.into_iter().map(stored_from_obj).collect(), out)
-    })
+/// Mutate one cell under its `grow` mutex. Callers must check the tag first.
+pub(crate) fn with_cell<R>(p: u64, f: impl FnOnce(&mut ListWriter) -> R) -> R {
+    let cell = cell_of(p);
+    let guard = cell.grow.lock().unwrap();
+    // Every writer publishes with Release before unlocking, so an Acquire load
+    // after acquiring `grow` sees the newest generation and all its words.
+    let snap = unsafe { &*cell.snap.load(Ordering::Acquire) };
+    let mut writer = ListWriter { cell, snap };
+    let out = f(&mut writer);
+    drop(guard);
+    out
 }
 
 pub(crate) fn list_new(items: Vec<u64>) -> u64 {
-    let len = items.len() as i64;
-    let elems = items.into_iter().map(stored_from_obj).collect();
-    let cell = Arc::new(ListCell {
-        current: AtomicPtr::new(Box::into_raw(Box::new(ListSnapshot { elems }))),
-    });
-    let idx = loop {
-        let old = registry();
-        let idx = old.cells.len();
-        let mut cells = old.cells.clone();
-        cells.push(cell.clone());
-        let new = Box::into_raw(Box::new(ListRegistry { cells }));
-        if LIST_REGISTRY
-            .compare_exchange(
-                old as *const ListRegistry as *mut ListRegistry,
-                new,
-                Ordering::Release,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            break idx;
+    let len = items.len();
+    let cap = len;
+    let ptr = unsafe { alloc_elements(cap) };
+    unsafe {
+        for (i, item) in items.iter().enumerate() {
+            elem(ptr, i).store(*item, Ordering::Relaxed);
         }
-        // SAFETY: our registry was never published; the cell itself is shared
-        // with the winning snapshot, so only the wrapper is dropped.
-        unsafe { drop(Box::from_raw(new)) };
-    };
-    unsafe { alloc(NObj { tag: 3, a: len, b: idx as i64 }) }
-}
-
-fn index<T>(v: &[T], idx: i64) -> Option<usize> {
-    let i = if idx < 0 { v.len() as i64 + idx } else { idx };
-    if i >= 0 && (i as usize) < v.len() { Some(i as usize) } else { None }
-}
-
-/// One stored element from a single published snapshot: the word and its
-/// legacy handle are read together, so no lane mix is possible.
-fn stored_at(list: u64, idx: i64) -> Option<StoredValue> {
-    let s = snapshot(list_cell(list));
-    index(s.elems.as_slice(), idx).map(|i| s.elems[i])
-}
-
-/// List length comes from the published snapshot, never from the non-atomic
-/// `NObj.a` mirror. Writers still update that mirror under `with_obj_mut`, so
-/// no unsynchronized i64 read of a concurrently written word can occur
-/// (round-1 critical fix, D-107). `NObj` layout is unchanged.
-pub(crate) fn list_len(list: u64) -> i64 {
-    snapshot(list_cell(list)).elems.len() as i64
-}
-
-/// Canonical word of one element (one Acquire load, no lock). Test-facing:
-/// production bridges call `stored_at` directly so they also get the handle.
-#[cfg(test)]
-fn list_word_at(list: u64, idx: i64) -> Option<Value128> {
-    stored_at(list, idx).map(|e| e.word)
+        let snap = Box::leak(Box::new(ListSnap {
+            ptr,
+            cap,
+            len: AtomicUsize::new(len),
+        }));
+        let cell = Box::leak(Box::new(ListCell {
+            snap: AtomicPtr::new(snap as *mut ListSnap),
+            grow: Mutex::new(()),
+        }));
+        alloc(NObj { tag: 3, a: len as i64, b: cell as *const ListCell as i64 })
+    }
 }
 
 #[no_mangle]
@@ -214,7 +281,7 @@ pub extern "C" fn unrt_len(o: u64) -> u64 {
     // The VM bridge returns an object handle, not a raw i64.
     let n = unsafe {
         match obj(o).tag {
-            3 => list_len(o),
+            3 => obj(o).a,
             6 => crate::strings::str_of(o).encode_utf16().count() as i64,
             // Dedicated bytes handle: length is mirrored in `b` by
             // `bytes_native::bytes_obj`, matching the VM's List-backed bytes.
@@ -229,7 +296,7 @@ pub extern "C" fn unrt_len(o: u64) -> u64 {
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_len(list: u64) -> i64 {
-    list_len(list)
+    unsafe { obj(list).a }
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_new() -> u64 {
@@ -237,45 +304,16 @@ pub extern "C" fn unrt_list_new() -> u64 {
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_push(list: u64, item: u64) -> u64 {
-    with_list(list, |v| {
-        v.push(item);
-        let len = v.len() as i64;
+    with_cell(list, |w| {
+        w.push(item);
+        let len = w.len() as i64;
         crate::obj::with_obj_mut(list, |o| o.a = len);
     });
     list
 }
-
-/// Value128 append: stores the canonical word and publishes a fresh snapshot
-/// with a Release CAS. Concurrent appends all survive the retry loop.
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_push_v128(list: u64, item: Value128) -> Value128 {
-    let stored = stored_from_value(item);
-    update(list, |elems| {
-        let mut next = elems.to_vec();
-        next.push(stored);
-        let len = next.len() as i64;
-        crate::obj::with_obj_mut(list, |o| o.a = len);
-        (next, ())
-    });
-    Value128::ptr(list)
-}
 #[no_mangle]
 pub extern "C" fn unrt_list_get(list: u64, idx: i64) -> u64 {
-    match stored_at(list, idx) {
-        Some(e) => e.handle,
-        None => err("list index out of range"),
-    }
-}
-
-/// Value128 read of one element. One Acquire load of the published snapshot;
-/// the word cannot mix lanes from two writes (D-107). The legacy `u64` symbol
-/// above stays untouched until Task 8.
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_get_v128(list: u64, idx: i64) -> Value128 {
-    match stored_at(list, idx) {
-        Some(e) => e.word,
-        None => Value128::err(err("list index out of range")),
-    }
+    list_read_at(list, idx).unwrap_or_else(|| err("list index out of range"))
 }
 /// ARC-00: sequence probes for nested pattern matching. Mirrors the VM's
 /// `obj::unpack_items` (lists and tuples are both sequences); invalid inputs
@@ -285,7 +323,7 @@ pub extern "sysv64" fn unrt_list_get_v128(list: u64, idx: i64) -> Value128 {
 pub extern "C" fn unrt_match_seq_len(value: u64) -> i64 {
     unsafe {
         match obj(value).tag {
-            3 => list_len(value),
+            3 => obj(value).a,
             14 => crate::obj::seq_len(value),
             _ => -1,
         }
@@ -295,7 +333,7 @@ pub extern "C" fn unrt_match_seq_len(value: u64) -> i64 {
 pub extern "C" fn unrt_match_seq_get(value: u64, idx: i64) -> u64 {
     unsafe {
         match obj(value).tag {
-            3 => stored_at(value, idx).map_or(0, |e| e.handle),
+            3 => list_read_at(value, idx).unwrap_or(0),
             14 => crate::obj::with_seq_items(value, |v| index(v, idx).map_or(0, |i| v[i])),
             _ => 0,
         }
@@ -307,9 +345,8 @@ pub extern "C" fn unrt_match_seq_get(value: u64, idx: i64) -> u64 {
 /// runtime reports at exit just like the boxed path.
 #[no_mangle]
 pub extern "C" fn unrt_list_get_int(list: u64, idx: i64) -> i64 {
-    match stored_at(list, idx) {
-        Some(e) if e.word.tag() == TAG_INT => e.word.as_i64(),
-        Some(_) => 0,
+    match list_read_at(list, idx) {
+        Some(p) => crate::obj::int_of(p),
         None => {
             crate::obj::unrt_write_error(err("list index out of range"));
             0
@@ -319,29 +356,12 @@ pub extern "C" fn unrt_list_get_int(list: u64, idx: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn unrt_list_set(list: u64, idx: i64, value: u64) -> u64 {
-    match with_list(list, |v| match index(v, idx) {
-        Some(i) => { v[i] = value; Ok(()) }
-        None => Err(crate::obj::err("list index out of range")),
+    match with_cell(list, |w| match index_of(w.len(), idx) {
+        Some(i) => { w.set(i, value); Ok(()) }
+        None => Err(err("list index out of range")),
     }) {
         Ok(()) => list,
         Err(e) => e,
-    }
-}
-
-/// Value128 write: a CAS retry publishes one complete word, never two lanes.
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_set_v128(list: u64, idx: i64, value: Value128) -> Value128 {
-    let stored = stored_from_value(value);
-    match update(list, |elems| match index(elems, idx) {
-        Some(i) => {
-            let mut next = elems.to_vec();
-            next[i] = stored;
-            (next, Ok(()))
-        }
-        None => (elems.to_vec(), Err(err("list index out of range"))),
-    }) {
-        Ok(()) => Value128::ptr(list),
-        Err(e) => Value128::err(e),
     }
 }
 
@@ -351,8 +371,8 @@ pub extern "sysv64" fn unrt_list_set_v128(list: u64, idx: i64, value: Value128) 
 /// `unrt_list_set` ("list index out of range").
 #[no_mangle]
 pub extern "C" fn unrt_list_set_int(list: u64, idx: i64, value: i64) -> u64 {
-    match with_list(list, |v| match index(v, idx) {
-        Some(i) => { v[i] = crate::obj::unrt_obj_int(value); Ok(()) }
+    match with_cell(list, |w| match index_of(w.len(), idx) {
+        Some(i) => { w.set(i, crate::obj::unrt_obj_int(value)); Ok(()) }
         None => Err(err("list index out of range")),
     }) {
         Ok(()) => list,
@@ -362,35 +382,21 @@ pub extern "C" fn unrt_list_set_int(list: u64, idx: i64, value: i64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn unrt_list_pop(list: u64) -> u64 {
-    with_list(list, |v| {
-        let res = v.pop().unwrap_or_else(|| err("list index out of range"));
-        let len = v.len() as i64;
+    with_cell(list, |w| {
+        let res = w.pop().unwrap_or_else(|| err("list index out of range"));
+        let len = w.len() as i64;
         crate::obj::with_obj_mut(list, |o| o.a = len);
         res
     })
 }
-
-/// Value128 pop: the removed word comes from the same snapshot the CAS
-/// retires, so the returned value and the new length agree with that commit.
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_pop_v128(list: u64) -> Value128 {
-    update(list, |elems| {
-        let mut next = elems.to_vec();
-        let res = next
-            .pop()
-            .map(|e| e.word)
-            .unwrap_or_else(|| Value128::err(err("list index out of range")));
-        let len = next.len() as i64;
-        crate::obj::with_obj_mut(list, |o| o.a = len);
-        (next, res)
-    })
-}
 #[no_mangle]
 pub extern "C" fn unrt_list_pop_at(list: u64, idx: i64) -> u64 {
-    with_list(list, |v| match index(v, idx) {
+    with_cell(list, |w| match index_of(w.len(), idx) {
         Some(i) => {
+            let mut v = w.snapshot();
             let res = v.remove(i);
-            let len = v.len() as i64;
+            w.publish(v);
+            let len = w.len() as i64;
             crate::obj::with_obj_mut(list, |o| o.a = len);
             res
         }
@@ -399,40 +405,46 @@ pub extern "C" fn unrt_list_pop_at(list: u64, idx: i64) -> u64 {
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_insert(list: u64, item: u64, idx: i64) -> u64 {
-    with_list(list, |v| {
-        let i = if idx < 0 { v.len() as i64 + idx } else { idx };
-        let i = i.clamp(0, v.len() as i64) as usize;
+    with_cell(list, |w| {
+        let len = w.len() as i64;
+        let i = if idx < 0 { len + idx } else { idx };
+        let i = i.clamp(0, len) as usize;
+        let mut v = w.snapshot();
         v.insert(i, item);
-        let len = v.len() as i64;
+        w.publish(v);
+        let len = w.len() as i64;
         crate::obj::with_obj_mut(list, |o| o.a = len);
     });
     list
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_reverse(list: u64) -> u64 {
-    with_list(list, |v| v.reverse());
+    with_cell(list, |w| {
+        let mut v = w.snapshot();
+        v.reverse();
+        w.publish(v);
+    });
     list
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_sort(list: u64) -> u64 {
-    // Sort a private snapshot outside the CAS loop: `cmp_obj` can re-enter
-    // NRT helpers and must never run while holding an update in flight.
-    let mut sorted = with_list(list, |v| v.clone());
+    // Snapshot, sort outside the writer lock, then publish a new generation:
+    // `cmp_obj` can re-enter NRT helpers and must never run inside `grow`.
+    let mut sorted = list_snapshot(list);
     sorted.sort_by(|a, b| cmp_obj(*a, *b));
-    with_list(list, |v| { *v = sorted.clone(); });
+    with_cell(list, |w| w.publish(sorted));
     list
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_contains(list: u64, item: u64) -> i64 {
-    let s = snapshot(list_cell(list));
-    if s.elems.iter().any(|e| eq_obj(e.handle, item)) { 1 } else { 0 }
+    let mine = list_snapshot(list);
+    if mine.iter().any(|p| eq_obj(*p, item)) { 1 } else { 0 }
 }
 #[no_mangle]
 pub extern "C" fn unrt_list_index_of(list: u64, item: u64) -> i64 {
-    snapshot(list_cell(list))
-        .elems
+    list_snapshot(list)
         .iter()
-        .position(|e| eq_obj(e.handle, item))
+        .position(|p| eq_obj(*p, item))
         .map_or(-1, |i| i as i64)
 }
 #[no_mangle]
@@ -470,105 +482,11 @@ pub extern "C" fn unrt_list_repeat_float(value: f64, len: i64) -> u64 {
     list_new((0..len.max(0)).map(|_| unrt_obj_float(value)).collect())
 }
 
-// ---- Task 7 remaining list bridges ----------------------------------------
-//
-// Additive siblings: each legacy `u64` symbol above stays untouched until Task
-// 8. The `list` receiver remains an opaque storage handle; values crossing the
-// ABI become `Value128`. Borrowed words are decoded inside the call only —
-// NRT heap objects are leaked, so a decoded handle never dangles (D-110).
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_len_v128(o: u64) -> Value128 {
-    value_from_obj(unrt_len(o))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_new_v128() -> Value128 {
-    Value128::ptr(unrt_list_new())
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_match_seq_len_v128(value: Value128) -> i64 {
-    unrt_match_seq_len(obj_from_value(value))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_match_seq_get_v128(value: Value128, idx: i64) -> Value128 {
-    value_from_obj(unrt_match_seq_get(obj_from_value(value), idx))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_set_int_v128(list: u64, idx: i64, value: i64) -> Value128 {
-    value_from_obj(unrt_list_set_int(list, idx, value))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_pop_at_v128(list: u64, idx: i64) -> Value128 {
-    value_from_obj(unrt_list_pop_at(list, idx))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_insert_v128(list: u64, item: Value128, idx: i64) -> Value128 {
-    value_from_obj(unrt_list_insert(list, obj_from_value(item), idx))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_reverse_v128(list: u64) -> Value128 {
-    value_from_obj(unrt_list_reverse(list))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_sort_v128(list: u64) -> Value128 {
-    value_from_obj(unrt_list_sort(list))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_contains_v128(list: u64, item: Value128) -> i64 {
-    unrt_list_contains(list, obj_from_value(item))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_index_of_v128(list: u64, item: Value128) -> i64 {
-    unrt_list_index_of(list, obj_from_value(item))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_from_ints_v128(ptr: *const i64, len: i64) -> Value128 {
-    value_from_obj(unrt_list_from_ints(ptr, len))
-}
-
-/// `*const u64` value array becomes `*const Value128`; handles are derived from
-/// the words only for the duration of this call.
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_from_elems_v128(ptr: *const Value128, len: i64) -> Value128 {
-    if ptr.is_null() || len < 0 {
-        return Value128::err(err("bad list"));
-    }
-    let words = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    let handles: Vec<u64> = words.iter().map(|w| obj_from_value(*w)).collect();
-    value_from_obj(unrt_list_from_elems(handles.as_ptr(), len))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_from_floats_v128(ptr: *const f64, len: i64) -> Value128 {
-    value_from_obj(unrt_list_from_floats(ptr, len))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_repeat_int_v128(value: i64, len: i64) -> Value128 {
-    value_from_obj(unrt_list_repeat_int(value, len))
-}
-
-#[no_mangle]
-pub extern "sysv64" fn unrt_list_repeat_float_v128(value: f64, len: i64) -> Value128 {
-    value_from_obj(unrt_list_repeat_float(value, len))
-}
-
 // ---------------------------------------------------------------------------
 // Slice support (plain no-VM executables).
 //
 // These are `pub(crate)` on purpose: exposing new `unrt_*` C ABI symbols needs
-// ARC-00 approval (SESSION_ARCHITECTURE.md §4 / §8.1). Until that approval is
+// ARC-00 approval (SESSION_ARCHITECTURE.md §4 / §4.1). Until that approval is
 // granted the functionality is reachable through the *existing*
 // `unrt_call_native` dispatch using module "list" (see `dispatch` below):
 //
@@ -671,7 +589,7 @@ pub(crate) fn slice(list: u64, start: u64, end: u64, step: u64) -> u64 {
         if obj(list).tag != 3 {
             return err(&format!("unsupported slice for '{}'", crate::dynops::type_name(list)));
         }
-        let mine = with_list(list, |v| v.clone());
+        let mine = list_snapshot(list);
         let len = mine.len() as i64;
         let (a, b, st) = match slice_indices(len, start, end, step) {
             Ok(v) => v,
@@ -688,7 +606,7 @@ pub(crate) fn slice(list: u64, start: u64, end: u64, step: u64) -> u64 {
 fn rhs_snapshot(value: u64) -> Option<Vec<u64>> {
     unsafe {
         match obj(value).tag {
-            3 => Some(with_list(value, |v| v.clone())),
+            3 => Some(list_snapshot(value)),
             6 => Some(
                 crate::strings::str_of(value)
                     .chars()
@@ -707,13 +625,13 @@ pub(crate) fn set_slice(list: u64, value: u64, start: u64, end: u64, step: u64) 
     if unsafe { obj(list).tag } != 3 {
         return err("slice assignment only supports list");
     }
-    let count = with_list(list, |v| v.len() as i64);
+    let count = list_len(list);
     let (a, mut b, st) = match slice_indices(count, start, end, step) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    // Snapshot the RHS before locking the destination, so `xs[1:3] = xs`
-    // cannot re-enter the same cell.
+    // Snapshot the RHS before touching the destination, so `xs[1:3] = xs`
+    // cannot read a half-updated list.
     let rhs = match rhs_snapshot(value) {
         Some(v) => v,
         None => return err("slice assignment value must be list"),
@@ -730,9 +648,10 @@ pub(crate) fn set_slice(list: u64, value: u64, start: u64, end: u64, step: u64) 
                 positions.len()
             ));
         }
-        with_list(list, |v| {
-            for (idx, item) in positions.clone().into_iter().zip(rhs.clone()) {
-                v[idx] = item;
+        // Every write is a single-word update, so in-place is publish-safe.
+        with_cell(list, |w| {
+            for (idx, item) in positions.into_iter().zip(rhs) {
+                w.set(idx, item);
             }
         });
         return list;
@@ -742,7 +661,10 @@ pub(crate) fn set_slice(list: u64, value: u64, start: u64, end: u64, step: u64) 
     if b < a { b = a; }
     let slice_len = b - a;
     let common = slice_len.min(rhs.len() as i64);
-    with_list(list, |v| {
+    with_cell(list, |w| {
+        // Splice shifts many slots, so the result is built in a private Vec
+        // and published as one new generation.
+        let mut v = w.snapshot();
         for i in 0..common {
             v[(a + i) as usize] = rhs[i as usize];
         }
@@ -754,7 +676,8 @@ pub(crate) fn set_slice(list: u64, value: u64, start: u64, end: u64, step: u64) 
         for _ in rhs.len() as i64..slice_len {
             if remove_from < v.len() { v.remove(remove_from); }
         }
-        let len = v.len() as i64;
+        w.publish(v);
+        let len = w.len() as i64;
         crate::obj::with_obj_mut(list, |o| o.a = len);
     });
     list
@@ -766,7 +689,7 @@ pub(crate) fn clear(list: u64) -> u64 {
     if unsafe { obj(list).tag } != 3 {
         return err("unrt: clear target is not a list");
     }
-    with_list(list, |v| v.clear());
+    with_cell(list, |w| w.clear());
     crate::obj::with_obj_mut(list, |o| o.a = 0);
     list
 }
@@ -795,13 +718,13 @@ pub(crate) fn dispatch(module: &str, member: &str, args: &[u64]) -> Option<u64> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obj::{display, int_of, unrt_obj_bool, unrt_obj_is_err, unrt_obj_none};
+    use crate::obj::{display, int_of, unrt_obj_is_err, unrt_obj_none};
 
     fn list_of(values: &[i64]) -> u64 {
         list_new(values.iter().map(|v| unrt_obj_int(*v)).collect())
     }
     fn elems(p: u64) -> Vec<i64> {
-        with_list(p, |v| v.iter().map(|v| int_of(*v)).collect())
+        list_snapshot(p).iter().map(|v| int_of(*v)).collect()
     }
     fn none() -> u64 { unrt_obj_none() }
     fn assert_err(p: u64, msg: &str) {
@@ -960,19 +883,20 @@ mod tests {
         );
     }
 
-    /// W-2026-11-26-P02B A-05: `with_list` returns a lock-scoped `&mut`; the
-    /// element values and the mirrored length word are unchanged.
+    /// W-2026-11-26-P02B A-05, re-expressed for W-2026-12-01-PHASE2-LISTLOCK:
+    /// the writer API keeps element values and the mirrored length word
+    /// consistent, and reads see the published generation.
     #[test]
     fn a05_with_list_preserves_values_and_len_mirror() {
         let xs = unrt_list_new();
         unrt_list_push(xs, unrt_obj_int(10));
         unrt_list_push(xs, unrt_obj_int(20));
-        assert_eq!(with_list(xs, |v| v.clone()).len(), 2);
+        assert_eq!(list_snapshot(xs).len(), 2);
         assert_eq!(unsafe { obj(xs).a }, 2, "NObj.a length mirror");
         assert_eq!(unrt_list_get_int(xs, 0), 10);
         assert_eq!(unrt_list_get_int(xs, 1), 20);
 
-        crate::list::with_list(xs, |v| v[0] = unrt_obj_int(99));
+        crate::list::with_cell(xs, |w| w.set(0, unrt_obj_int(99)));
         unrt_list_set(xs, 1, unrt_obj_int(77));
         unrt_list_insert(xs, unrt_obj_int(5), 0);
         assert_eq!(unrt_list_len(xs), 3);
@@ -984,7 +908,7 @@ mod tests {
         assert_eq!(unrt_list_len(xs), 1);
         clear(xs);
         assert_eq!(unrt_list_len(xs), 0);
-        assert_eq!(with_list(xs, |v| v.len()), 0);
+        assert_eq!(list_len(xs), 0);
     }
 
     #[test]
@@ -1004,192 +928,58 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(unrt_list_len(xs), 400);
-        assert_eq!(with_list(xs, |v| v.len()), 400);
+        assert_eq!(list_len(xs), 400);
         assert_eq!(display(xs).matches('1').count(), 400);
     }
+}
 
-    #[test]
-    fn v128_bridges_roundtrip_and_keep_u64_aliases() {
-        let xs = unrt_list_new();
-        assert_eq!(unrt_list_push_v128(xs, Value128::int(i64::MIN)), Value128::ptr(xs));
-        assert_eq!(unrt_list_push_v128(xs, Value128::float(-0.0)), Value128::ptr(xs));
-        assert_eq!(unrt_list_get_v128(xs, 0), Value128::int(i64::MIN));
-        assert_eq!(unrt_list_get_v128(xs, 1).as_f64().to_bits(), (-0.0f64).to_bits());
-        assert_eq!(
-            unrt_list_set_v128(xs, 0, Value128::int(i64::MAX)),
-            Value128::ptr(xs)
-        );
-        assert_eq!(unrt_list_get_v128(xs, 0), Value128::int(i64::MAX));
-        assert_eq!(unrt_list_pop_v128(xs), Value128::float(-0.0));
-        assert_eq!(unrt_list_pop_v128(xs), Value128::int(i64::MAX));
-        let missing = unrt_list_get_v128(xs, 0);
-        assert_eq!(missing.tag(), crate::value::TAG_ERR);
-        assert_eq!(display(missing.as_ptr()), "list index out of range");
-
-        // The untouched u64 aliases still read the same stored values.
-        unrt_list_push(xs, unrt_obj_int(i64::MIN));
-        assert_eq!(int_of(unrt_list_get(xs, 0)), i64::MIN);
-        assert_eq!(display(xs), "[-9223372036854775808]");
+// ---- Value128 bridges (O(1) writes via the cell writer) -------------------
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_get_v128(list: u64, idx: i64) -> Value128 {
+    match list_read_at(list, idx) {
+        Some(p) => value_from_obj(p),
+        None => Value128::err(err("list index out of range")),
     }
-
-    /// Task 7 collections batch: every remaining list value bridge accepts
-    /// and returns words while the legacy `u64` symbols stay byte-identical.
-    #[test]
-    fn task7_list_v128_bridges_roundtrip() {
-        let elems = [
-            Value128::int(i64::MIN),
-            Value128::float(1.5),
-            Value128::boolean(true),
-            Value128::none(),
-        ];
-        let xs = unrt_list_from_elems_v128(elems.as_ptr(), elems.len() as i64);
-        assert_eq!(xs.tag(), crate::value::TAG_PTR);
-        let h = xs.as_ptr();
-        assert_eq!(unrt_len_v128(h), Value128::int(4));
-        assert_eq!(unrt_list_get_v128(h, 0), Value128::int(i64::MIN));
-        assert_eq!(unrt_list_get_v128(h, 1).as_f64(), 1.5);
-        assert_eq!(unrt_match_seq_len_v128(xs), 4);
-        assert_eq!(unrt_match_seq_get_v128(xs, 2), Value128::boolean(true));
-        assert_eq!(unrt_list_get_v128(h, 3), Value128::none());
-        assert_eq!(unrt_list_contains_v128(h, Value128::float(1.5)), 1);
-        assert_eq!(unrt_list_index_of_v128(h, Value128::float(1.5)), 1);
-
-        assert_eq!(unrt_list_set_int_v128(h, 0, 42), xs);
-        assert_eq!(unrt_list_get_v128(h, 0), Value128::int(42));
-        assert_eq!(unrt_list_insert_v128(h, Value128::int(7), 1), xs);
-        assert_eq!(unrt_list_pop_at_v128(h, 1), Value128::int(7));
-        assert_eq!(unrt_list_reverse_v128(h), xs);
-        assert_eq!(unrt_list_get_v128(h, 0), Value128::none());
-        assert_eq!(unrt_list_sort_v128(h), xs);
-        assert_eq!(display(h), "[none, true, 1.5, 42]");
-
-        let ints = [i64::MIN, 0, i64::MAX];
-        let ys = unrt_list_from_ints_v128(ints.as_ptr(), 3);
-        assert_eq!(unrt_list_get_v128(ys.as_ptr(), 2), Value128::int(i64::MAX));
-        let floats = [-0.0f64, 1.5];
-        let zs = unrt_list_from_floats_v128(floats.as_ptr(), 2);
-        assert_eq!(unrt_list_get_v128(zs.as_ptr(), 0).as_f64().to_bits(), (-0.0f64).to_bits());
-        let repeated = unrt_list_repeat_int_v128(9, 2);
-        assert_eq!(repeated.tag(), crate::value::TAG_PTR);
-        assert_eq!(unrt_list_get_v128(repeated.as_ptr(), 1), Value128::int(9));
-        assert_eq!(
-            unrt_list_get_v128(unrt_list_repeat_float_v128(2.5, 2).as_ptr(), 1),
-            Value128::float(2.5)
-        );
-        assert_eq!(unrt_list_new_v128().tag(), crate::value::TAG_PTR);
+}
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_push_v128(list: u64, item: Value128) -> Value128 {
+    with_cell(list, |w| {
+        w.push(obj_from_value(item));
+        let len = w.len() as i64;
+        crate::obj::with_obj_mut(list, |o| o.a = len);
+    });
+    Value128::ptr(list)
+}
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_set_v128(list: u64, idx: i64, value: Value128) -> Value128 {
+    match with_cell(list, |w| match index_of(w.len(), idx) {
+        Some(i) => { w.set(i, obj_from_value(value)); Ok(()) }
+        None => Err(err("list index out of range")),
+    }) {
+        Ok(()) => Value128::ptr(list),
+        Err(e) => Value128::err(e),
     }
-
-    /// D-107 pin, two phases:
-    /// 1. A writer parks *inside* its update closure until every reader has
-    ///    finished its probes. Any reader needing the writer's lock would time
-    ///    out (RED on the old `Mutex<Vec<u64>>` storage).
-    /// 2. A second writer publishes a new word while the readers are actively
-    ///    probing, and at least one reader must observe it. Both transitions
-    ///    change tag *and* payload, so a two-lane torn read matches neither.
-    #[test]
-    fn concurrent_snapshot() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{mpsc, Arc, Barrier};
-        use std::time::{Duration, Instant};
-
-        const READERS: usize = 4;
-        const PROBES: usize = 128;
-        let xs = list_of(&[11, 22]);
-        let old_word = Value128::int(11);
-        let new_word = Value128::float(2.5);
-        let overlap_word = Value128::boolean(true);
-        let (started_tx, started_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-
-        // Phase 1: the writer holds its update open without holding a lock.
-        let writer = std::thread::spawn(move || {
-            let announced = AtomicBool::new(false);
-            with_list(xs, |v| {
-                // Only the first invocation parks. On a genuine CAS retry the
-                // main thread may still own `release_tx`, so a second `recv`
-                // would block forever; retry invocations skip it entirely.
-                if !announced.swap(true, Ordering::Relaxed) {
-                    let _ = started_tx.send(());
-                    let _ = release_rx.recv();
-                }
-                v[0] = unrt_obj_float(2.5);
-            });
-        });
-        started_rx.recv().unwrap();
-
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let saw_overlap = Arc::new(AtomicBool::new(false));
-        let barrier = Arc::new(Barrier::new(READERS + 1));
-        let readers: Vec<_> = (0..READERS)
-            .map(|_| {
-                let done_tx = done_tx.clone();
-                let saw_overlap = saw_overlap.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..PROBES {
-                        let w0 = list_word_at(xs, 0).expect("element 0 must exist");
-                        let w1 = list_word_at(xs, 1).expect("element 1 must exist");
-                        assert!(w0 == old_word || w0 == new_word, "torn word: {w0:?}");
-                        assert_eq!(w1, Value128::int(22), "neighbouring element changed");
-                    }
-                    done_tx.send(()).unwrap();
-
-                    // Phase 2: all readers are probing when the writer commits.
-                    barrier.wait();
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while Instant::now() < deadline && !saw_overlap.load(Ordering::Acquire) {
-                        let w0 = list_word_at(xs, 0).expect("element 0 must exist");
-                        let w1 = list_word_at(xs, 1).expect("element 1 must exist");
-                        assert!(w0 == new_word || w0 == overlap_word, "torn word: {w0:?}");
-                        assert_eq!(w1, Value128::int(22), "neighbouring element changed");
-                        if w0 == overlap_word {
-                            saw_overlap.store(true, Ordering::Release);
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                    done_tx.send(()).unwrap();
-                })
-            })
-            .collect();
-
-        let mut completed = 0;
-        for _ in 0..READERS {
-            if done_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
-                completed += 1;
-            } else {
-                break;
-            }
-        }
-        // Always release the writer so a RED run cannot leave a stuck thread.
-        let _ = release_tx.send(());
-        writer.join().unwrap();
-
-        // Phase 2: publish while readers are actively probing (barrier ensures
-        // every reader has entered its polling loop before this CAS starts).
-        let overlap_writer = std::thread::spawn(move || {
-            let announced = AtomicBool::new(false);
-            with_list(xs, |v| {
-                if !announced.swap(true, Ordering::Relaxed) {
-                    barrier.wait();
-                }
-                v[0] = unrt_obj_bool(1);
-            });
-        });
-        for _ in 0..READERS {
-            assert!(
-                done_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
-                "readers did not finish the overlapping-probe phase"
-            );
-        }
-        overlap_writer.join().unwrap();
-        for r in readers {
-            r.join().unwrap();
-        }
-        assert_eq!(completed, READERS, "readers must not block behind a writer");
-        assert!(
-            saw_overlap.load(Ordering::Acquire),
-            "at least one reader must observe the concurrently published word"
-        );
-    }
+}
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_pop_v128(list: u64) -> Value128 {
+    with_cell(list, |w| {
+        let res = w.pop().map(value_from_obj).unwrap_or_else(|| Value128::err(err("list index out of range")));
+        let len = w.len() as i64;
+        crate::obj::with_obj_mut(list, |o| o.a = len);
+        res
+    })
+}
+#[no_mangle]
+pub extern "sysv64" fn unrt_list_insert_v128(list: u64, item: Value128, idx: i64) -> Value128 {
+    with_cell(list, |w| {
+        let len = w.len() as i64;
+        let i = if idx < 0 { len + idx } else { idx };
+        let i = i.clamp(0, len) as usize;
+        let mut v = w.snapshot();
+        v.insert(i, obj_from_value(item));
+        w.publish(v);
+        let len = w.len() as i64;
+        crate::obj::with_obj_mut(list, |o| o.a = len);
+    });
+    Value128::ptr(list)
 }

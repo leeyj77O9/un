@@ -168,7 +168,7 @@ fn go_future_of(p: u64) -> bool {
         if !is_cell(flag) || !is_cell(value) {
             return false;
         }
-        let f = crate::list::with_list(flag, |v| v[0]);
+        let f = crate::list::list_read_at(flag, 0).unwrap_or_else(|| unrt_obj_none());
         obj(f).tag == 0 && (obj(f).a == 0 || obj(f).a == 1)
     }
 }
@@ -901,7 +901,7 @@ fn dispatch(m: &str, name: &str, args: &[u64]) -> u64 {
                 && unsafe { obj(args[1]).tag == 3 }
             {
                 let f = args[0];
-                let items = crate::list::with_list(args[1], |v| v.clone());
+                let items = crate::list::list_snapshot(args[1]);
                 let mut out = Vec::new();
                 for item in items {
                     let r = crate::closure::unrt_call_obj(f, &item, 1);
@@ -920,7 +920,7 @@ fn dispatch(m: &str, name: &str, args: &[u64]) -> u64 {
         }
         ("iter", "min") | ("iter", "max") => {
             let items: Vec<u64> = if args.len() == 1 && unsafe { obj(args[0]).tag == 3 } {
-                crate::list::with_list(args[0], |v| v.clone())
+                crate::list::list_snapshot(args[0])
             } else {
                 args.to_vec()
             };
@@ -935,7 +935,7 @@ fn dispatch(m: &str, name: &str, args: &[u64]) -> u64 {
         }
         ("iter", "sum") => {
             let items: Vec<u64> = if args.len() == 1 && unsafe { obj(args[0]).tag == 3 } {
-                crate::list::with_list(args[0], |v| v.clone())
+                crate::list::list_snapshot(args[0])
             } else { args.to_vec() };
             let mut total = 0.0;
             let mut is_int = true;
@@ -946,7 +946,7 @@ fn dispatch(m: &str, name: &str, args: &[u64]) -> u64 {
         }
         ("iter", "sorted") => {
             let items: Vec<u64> = if args.len() == 1 && unsafe { obj(args[0]).tag == 3 } {
-                crate::list::with_list(args[0], |v| v.clone())
+                crate::list::list_snapshot(args[0])
             } else { args.to_vec() };
             let mut v = items;
             v.sort_by(|a, b| crate::obj::cmp_obj(*a, *b));
@@ -954,7 +954,7 @@ fn dispatch(m: &str, name: &str, args: &[u64]) -> u64 {
         }
         ("iter", "reverse") => {
             let items: Vec<u64> = if args.len() == 1 && unsafe { obj(args[0]).tag == 3 } {
-                crate::list::with_list(args[0], |v| v.clone())
+                crate::list::list_snapshot(args[0])
             } else { args.to_vec() };
             let mut v = items;
             v.reverse();

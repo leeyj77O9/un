@@ -344,8 +344,8 @@ pub(crate) fn eq_obj(a: u64, b: u64) -> bool {
             // when their type names differ (`bytes` vs `list`). This keeps
             // `unrt_obj_eq` byte-identical for both bytes representations.
             (3, 3) => {
-                let left = crate::list::with_list(a, |v| v.clone());
-                let right = crate::list::with_list(b, |v| v.clone());
+                let left = crate::list::list_snapshot(a);
+                let right = crate::list::list_snapshot(b);
                 left.len() == right.len()
                     && left.iter().zip(right.iter()).all(|(x, y)| eq_obj(*x, *y))
             }
@@ -378,8 +378,9 @@ pub(crate) fn display(p: u64) -> String {
                 }
             }
             3 => {
-                // Snapshot before recursing into `display` on the elements.
-                let elems = crate::list::with_list(p, |v| v.clone());
+                // Snapshot the published generation before recursing into
+                // `display` on the elements.
+                let elems = crate::list::list_snapshot(p);
                 let parts: Vec<String> = elems.iter().map(|v| {
                     if obj(*v).tag == 6 {
                         format!("'{}'", display(*v))
@@ -985,7 +986,7 @@ pub(crate) fn set_get(set: u64, key: u64) -> u64 {
 pub(crate) fn collections_dispatch(module: &str, member: &str, args: &[u64]) -> Option<u64> {
     let list_elems = |p: u64| -> Option<Vec<u64>> {
         if unsafe { obj(p).tag } == 3 {
-            Some(crate::list::with_list(p, |v| v.clone()))
+            Some(crate::list::list_snapshot(p))
         } else {
             None
         }
