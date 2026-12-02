@@ -500,20 +500,17 @@ fn run_debuggee(program: String, session: Arc<Session>, events: Sender<AdapterEv
 
 // ---- Snapshot wire format (child -> adapter) --------------------------------
 
-fn json_u64(value: Option<&Json>, key: &str) -> u64 {
-    value
-        .and_then(|object| object.get(key))
-        .and_then(Json::as_f64)
-        .unwrap_or(0.0) as u64
+fn json_u64(value: &Json, key: &str) -> u64 {
+    value.get(key).and_then(Json::as_f64).unwrap_or(0.0) as u64
 }
 
-fn json_usize(value: Option<&Json>, key: &str) -> usize {
+fn json_usize(value: &Json, key: &str) -> usize {
     json_u64(value, key) as usize
 }
 
-fn json_text(value: Option<&Json>, key: &str) -> String {
+fn json_text(value: &Json, key: &str) -> String {
     value
-        .and_then(|object| object.get(key))
+        .get(key)
         .and_then(Json::as_str)
         .unwrap_or("")
         .to_string()
@@ -599,24 +596,24 @@ fn snapshot_from_json(value: &Json) -> Option<DebugSnapshot> {
         .as_arr()?
         .iter()
         .map(|frame| DebugFrame {
-            id: json_u64(Some(frame), "id"),
-            name: json_text(Some(frame), "name"),
-            path: json_text(Some(frame), "path"),
-            line: json_usize(Some(frame), "line"),
-            column: json_usize(Some(frame), "column"),
+            id: json_u64(frame, "id"),
+            name: json_text(frame, "name"),
+            path: json_text(frame, "path"),
+            line: json_usize(frame, "line"),
+            column: json_usize(frame, "column"),
             scopes: frame
                 .get("scopes")
                 .and_then(Json::as_arr)
                 .unwrap_or(&[])
                 .iter()
                 .map(|scope| DebugScope {
-                    name: json_text(Some(scope), "name"),
-                    variables_reference: json_u64(Some(scope), "variables_reference"),
+                    name: json_text(scope, "name"),
+                    variables_reference: json_u64(scope, "variables_reference"),
                     expensive: scope
                         .get("expensive")
                         .is_some_and(|value| matches!(value, Json::Bool(true))),
-                    named_variables: json_usize(Some(scope), "named_variables"),
-                    indexed_variables: json_usize(Some(scope), "indexed_variables"),
+                    named_variables: json_usize(scope, "named_variables"),
+                    indexed_variables: json_usize(scope, "indexed_variables"),
                 })
                 .collect(),
         })
@@ -632,18 +629,18 @@ fn snapshot_from_json(value: &Json) -> Option<DebugSnapshot> {
                 .unwrap_or(&[])
                 .iter()
                 .map(|variable| DebugVariable {
-                    name: json_text(Some(variable), "name"),
-                    value: json_text(Some(variable), "value"),
-                    type_name: json_text(Some(variable), "type_name"),
-                    variables_reference: json_u64(Some(variable), "variables_reference"),
+                    name: json_text(variable, "name"),
+                    value: json_text(variable, "value"),
+                    type_name: json_text(variable, "type_name"),
+                    variables_reference: json_u64(variable, "variables_reference"),
                 })
                 .collect();
             refs.insert(reference, variables);
         }
     }
     Some(DebugSnapshot {
-        reason: json_text(Some(value), "reason"),
-        thread_id: json_u64(Some(value), "thread_id"),
+        reason: json_text(value, "reason"),
+        thread_id: json_u64(value, "thread_id"),
         breakpoint_id: value
             .get("breakpoint_id")
             .and_then(Json::as_f64)
@@ -667,7 +664,7 @@ fn child_emit(value: &Json) {
 fn child_handle_command(message: &Json, session: &Session) {
     match message.get("cmd").and_then(Json::as_str) {
         Some("breakpoints") => {
-            let path = json_text(Some(message), "path");
+            let path = json_text(message, "path");
             let lines: Vec<usize> = message
                 .get("lines")
                 .and_then(Json::as_arr)
@@ -981,11 +978,9 @@ impl Server {
             "stackTrace" => self.stack_trace(request_seq, &command, arguments),
             "scopes" => self.scopes(request_seq, &command, arguments),
             "variables" => self.variables(request_seq, &command, arguments),
-            "continue" => self.run_command(request_seq, &command),
-            "next" => self.run_command(request_seq, &command),
-            "stepIn" => self.run_command(request_seq, &command),
-            "stepOut" => self.run_command(request_seq, &command),
-            "pause" => self.run_command(request_seq, &command),
+            "continue" | "next" | "stepIn" | "stepOut" | "pause" => {
+                self.run_command(request_seq, &command)
+            }
             "evaluate"
             | "setExpression"
             | "setExceptionBreakpoints"
@@ -1307,12 +1302,12 @@ impl Server {
             .and_then(|args| args.get("variablesReference"))
             .and_then(Json::as_f64)
             .unwrap_or(0.0) as u64;
-        let Some(variables) = snapshot.refs.get(&reference) else {
+        let Some(entries) = snapshot.refs.get(&reference) else {
             let detail = format!("unknown variablesReference {reference}");
             self.error_response(request_seq, command, NOT_PAUSED_ID, &detail);
             return;
         };
-        let variables: Vec<Json> = variables
+        let variables: Vec<Json> = entries
             .iter()
             .map(|variable| {
                 Json::obj(vec![
@@ -1326,13 +1321,14 @@ impl Server {
                 ])
             })
             .collect();
+        let named_variables = entries.len();
         self.respond_command(
             request_seq,
             command,
             true,
             Json::obj(vec![
                 ("variables", Json::Arr(variables)),
-                ("namedVariables", Json::Num(snapshot.refs[&reference].len() as f64)),
+                ("namedVariables", Json::Num(named_variables as f64)),
             ]),
             None,
         );
@@ -1363,20 +1359,14 @@ impl Server {
                     }
                 }
                 Some("output") => {
-                    let category = json_text(Some(&message), "category");
-                    let text = json_text(Some(&message), "text");
-                    self.event(
-                        "output",
-                        Json::obj(vec![
-                            ("category", Json::from(category.as_str())),
-                            ("output", Json::from(text.as_str())),
-                        ]),
-                    );
+                    let category = json_text(&message, "category");
+                    let text = json_text(&message, "text");
+                    self.emit_output(&category, &text);
                 }
                 _ => {}
             },
             AdapterEvent::Output { category, text } => {
-                self.event("output", Json::obj(vec![("category", Json::from(category)), ("output", Json::from(text))]));
+                self.emit_output(category, &text);
             }
             AdapterEvent::DebuggeeExited { code } => {
                 if !self.exited_emitted {
@@ -1385,6 +1375,16 @@ impl Server {
             }
             AdapterEvent::CommandFromParent(_) | AdapterEvent::InputClosed => self.done = true,
         }
+    }
+
+    fn emit_output(&mut self, category: &str, output: &str) {
+        self.event(
+            "output",
+            Json::obj(vec![
+                ("category", Json::from(category)),
+                ("output", Json::from(output)),
+            ]),
+        );
     }
 
     fn emit_completion(&mut self, code: Option<i32>) {
