@@ -26,10 +26,13 @@ use crate::value::Value128;
 // A reader takes no lock: `cell.snap.load(Acquire)` picks a generation, and
 // `len` and the element are read from **that same snap**. Reading `len` from
 // the snap is what keeps the read inside that snap's own `cap` — pairing an
-// older `ptr` with a separately-atomic `len` would read past a grown (and
-// possibly freed) buffer. Every snap and every element buffer is leaked, so a
-// reader that keeps an older generation can never touch freed memory, and
-// `alloc` never recycles a handle, so the handle cache cannot suffer an ABA.
+// older `ptr` with a separately-atomic `len` would read past a grown buffer.
+// Nothing is ever freed: the cell, every snap, and every element buffer are
+// leaked, so a reader that keeps an older generation can never touch freed
+// memory, and `alloc` never recycles a handle, so the cache cannot suffer an ABA.
+// (Trade-off, F-1/TD: this accumulates; acceptable for a short-lived no-VM
+// exe and NRT's existing process-lifetime arena, NOT a bound for long-running
+// processes. Safe reclamation would need epoch/hazard-pointer tracking.)
 //
 // Writers run under `cell.grow`, and each operation publishes its result the
 // way a mutex unlock would:

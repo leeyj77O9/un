@@ -77,7 +77,7 @@ fix mapping in `docs/project/PROJECT_AUDIT.md`; the register of remaining debt i
 | Gate | Result |
 | --- | --- |
 | `cargo build --release` | 0 errors, **0 warnings** |
-| `cargo test --release --workspace` | **484 passed / 0 failed** (nrt 110 + nrt scheduler_spike 5 + lib 333 + un bin 28 + playground 8; includes P05/P02B/P03/P04/P06/P07 unit tests + 5 NRT tests from TD-54/55/56 + ANNA/CONSTGEN/IR/DAP2/INCR2 unit tests) |
+| `cargo test --release --workspace` | **513 passed / 0 failed** (nrt 125 + nrt scheduler_spike 5 + lib 347 + un bin 28 + playground 8; 2026-12-02 re-measured +29 D-112/D-113 tests; was 484 / nrt 110 / lib 333 on 2026-11-23; includes P05/P02B/P03/P04/P06/P07 + TD-54/55/56 + ANNA/CONSTGEN/IR/DAP2/INCR2 unit tests) |
 | `scripts/test.ps1` | Positive **51 files / 1638 passed** / 0 failed / 0 crashed; Negative **51 matched / 0 divergences**; Known **0**; exit **0** |
 | `scripts/differential.ps1` | **102 files, 0 differences** (JIT on vs off, byte-identical) |
 | `scripts/unbc-roundtrip.ps1 -IncludeNegative` | Positive **51/51**; Negative compilable **42/42** identical (+ 9 compile-rejected skip) |
