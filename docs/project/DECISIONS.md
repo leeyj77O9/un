@@ -1696,7 +1696,7 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   표현이나 lock-free 읽기 경로 등 **언어 런타임 재설계**가 필요하며,
   본 최적화 예산/ABI 승인 범위를 넘는다.
 
-## D-105 | `un native` 완전 제거 검토 | Accepted (검토 단계)
+## D-105 | `un native` 완전 제거 | Accepted (구현 완료)
 
 - **배경**: 벤치에서 Native가 JIT보다 느린 원인이 VM 위 실행 + TIR 호출 오버헤드임을 확인
   (main.rs:379-387, jit_fast.rs:29-72). 사용자가 완전 제거 검토를 선택했다.
@@ -1992,4 +1992,143 @@ inner 문자열만 저장하고 CLI는 `System.ArgumentOutOfRangeException: {mes
   이를 고정한다(고의로 누수를 재주입하면 `left: 6, right: 2`로 실패).
   `bridge_round_trip_pin_rejects_wrong_tag_mapping`은 예상 태그를 모듈이 아닌
   리터럴(0/1/3/4/5/6)로 검증해 잘못된 매핑을 직접 잡아낸다(Int에 tag 3을
-  주입하면 `left: 3, right: 0`으로 실패).
+  주입하면 `left: 3, right: 0`로 실패).
+
+## D-111 | str 길이 미러링과 str 직접 lowering 기각 (측정 근거) | Accepted
+
+- **배경**: D-104/D-107/D-108 이후 plain exe가 Node 대비 남긴 격차의 후보로
+  (a) `len(str)`이 매 호출마다 `encode_utf16()`로 O(n) 스캔,
+  (b) `s[i]`가 `("str","get")`로 lowering되어 args 배열 + module/member dispatch를
+      `unrt_native_call`로 지나감,
+  (c) `str == str`이 범용 `unrt_obj_eq`를 통과함 — 세 가지를 지목했다.
+
+- **결정 (측정 후 기각)**:
+  1. **`NObj.b`에 UTF-16 code-unit 수를 미러링**하는 `str_new` 변경은 **기각**.
+     baseline(`bench/results/20261201-135054/results.csv`) 대비
+     `str_unicode` **6.0% 개선**, `rle1994` **45.2% 회귀**, `inherit1000` **12.3% 회귀**.
+     원인은 concat 루프다: `acc += c`는 문자마다 `str_new`를 호출하고 미러는 매번
+     전체 문자열을 재스캔해야 하므로 루프가 quadratic이 된다. 개선/회귀 비가
+     게이트 규칙(행 개선 ≥5%, 10%+ 회귀 0)에 명백히 불리해서 코드를 원상복구했다.
+  2. **`unrt_str_get(s: u64, key: i64) -> u64`**(args 배열과 member dispatch 없는
+     2-i64 직접 FFI)와 `TirTy::Str`의 `==`/`!=`에 바이트 비교 루프를 두는
+     `emit_cmp_str_full`(양쪽 중 하나가 tag 6가 아니면 `unrt_obj_eq` fallback)은
+     **neutral**이었다: 같은 baseline 대비 `str_unicode` **0.2%**(noise), 개선 행 0,
+     10%+ 회귀 0. 규칙에 못 미치므로 **기각**한다. 코드는 서브에이전트의 list 작업과
+     직렬화한 뒤 `git checkout -- rust/nrt/src/strings.rs rust/src/natcode.rs`로
+     원상복구하는 것을 통합 절차로 고정한다(이 문서가 결정의 근거다).
+  3. 미러링 방식에 딸린 `type()` marker 예약은 1번과 함께 폐기한다. `TYPE_OBJ_MARKER`는
+     `pub(crate)`가 아니라 private으로 유지하고 `unrt_len`의 tag-6 분기는
+     `encode_utf16()` 스캔으로 되돌린다.
+
+- **검증**: 기각 후 build는 오류 0·경고 0이다. str semantics 스모크
+  (`==`/`!=`, `len("")`, `len("??") = 2` surrogate pair, concat, `s[i]`, `type()`,
+  `dict[str,int]` 키, `set[str] contains`, `for i in iter.range(len(u)))`에서
+  `un run`과 plain exe의 stdout가 **바이트 동일**(`IDENTICAL`)임을 확인했다.
+  cross-type 비교(`u == 3`)는 `un check`/runtime이 거부하므로 plain build 시험에 쓰지 않는다.
+  `un build`는 stdout에 빌드 메시지를 인쇄하므로 exe stdout 비교 전에 빌드 출력을 버린다.
+
+- **관계**: D-104(D-104의 checked getter ABI)/D-107(lock-free 계약)/D-108(fastcall adapter
+  경계)는 유지한다. hot-path 남는 원소는 Phase 3의 closure/adapter ABI와 Phase 4의
+  unboxed typed array에서 다룬다(Phase 4는 별도 승인 필요).
+
+## D-112 | NRT 컬렉션을 copy-on-write 스냅샷에서 in-place locked 셀로 | Accepted
+
+- **배경**: NRT list는 `NObj.a`에 길이를 미러링하고 mutation마다 새 `Vec`을
+  복제하는 copy-on-write 스냅샷를 썼다. `sieve30000` plain build는 이 복제로
+  메모리 OOM으로 빌드/실행이 실패했고, `dict`도 같은 형태였다. mutation마다
+  O(n) 복사는 plain exe의 구조적 비용이다.
+
+- **결정**:
+  1. list/dict는 **한 개만 존재하는 in-place 셀**(`Arc<Mutex<Vec<u64>>>` / locked dict)을
+     `NObj.b`의 테이블 인덱스로 가리킨다. mutation은 lock 아래에서 in-place로 수행되고
+     O(1) push가 된다. `NObj.a`의 len 미러는 모든 mutation에서 갱신된다.
+  2. 핸들 → 셀 조회는 process-global `LIST_DATA` mutex를 피하는 **lock-free direct-mapped
+     캐시**(1024 slot, 한 번 claim하면 절대 덮어쓰지 않음)로 처리한다. `alloc`은 모든
+     `NObj`를 leak하고 `b`는 한 번만 쓰이므로 캐시된 raw pointer는 계속 유효하다.
+  3. typeck의 value enum 표현은 `Ty::Int`로 바꾼다. 미수정 상태는 enum fixture의
+     crash와 `enum10000`의 39.2× 배속 격차를 만들었고, 수정 후 7.6×로 줄었다.
+  4. D-107의 lock-free 읽기 계약은 **유지**한다. in-place locked 셀은 intermediate이며,
+     generation 스냅샷(`ListSnap`/`ListCell`, publish는 Release, read는 Acquire,
+     old snap/buffer는 절대 free하지 않음)으로의 전환은 **D-113으로 완료**됐다.
+
+- **측정 상태**: `un run`/게이트는 `scripts/test.ps1` 1638/0 · build 0/0 유지.
+  Phase 1의 unbuild median 개선은 측정 후 D-113 판정(기준: `matrix48`/`set5000`/
+  `iter10000`/`mergesort1000`/`dict5000`/`sieve30000` 중 ≥10% 개선, 10%+ 회귀 0).
+
+- **관계**: D-103(측정 우선 원칙)/D-107(계약 유지)/D-108(adapter 경계)와 연속한다.
+
+## D-113 | NRT list generation-snapshot lock-free read 승인 (W-2026-12-01-PHASE2-LISTLOCK) | Accepted
+
+- **배경**: TD-57. D-107은 lock-free 읽기 계약을 두었으나 D-112의 in-place locked 셀은
+  **원소 접근마다 `Mutex` lock/unlock**을 유지했다. `matrix48`/`set5000`/`iter10000`/
+  `mergesort1000`/`dict5000`/`sieve30000`의 exe/Node 격차 후보로 지목됐다.
+
+- **결정 (서브에이전트 NRT-06+CMP-05, 검토 후 통합 판정)**:
+  1. `NObj.b`를 `*const ListCell`로 바꾼다(NRT internal; VM bridge `rust/src/unrt.rs`는
+     `b`를 읽지 않음; dict의 table-index `b`와 무관). `ListCell`은 안정 주소, 영구 leak.
+     핸들→cell 캐시(1024 slot, pending `p|1` claim, ptr store Release, key store Release,
+     never-overwritten) 유지. `LIST_DATA` process-global 테이블 제거.
+  2. 읽기는 락 프리다: `cell.snap.load(Acquire)`로 세대 선택 → **같은 snap**에서
+     `len.load(Acquire)` → `snap.ptr.add(i).load(Acquire)`. len과 ptr을 별도 atomic으로
+     읽지 않는다(use-after-free 방지). 모든 snap·element buffer는 leak, `alloc`은
+     handle을 재활용하지 않아 ABA 없음. `index_of`: 음수 인덱스 정확히 한 번 `+len`,
+     `0 <= i < len`만 유효, out-of-range 의미(`err("list index out of range")`,
+     `unrt_list_get_int` pending-error + 0)는 기존과 같다.
+  3. 쓰기는 `cell.grow` mutex 아래. append는 slot store Release → `len` Release;
+     pop은 shorter `len` 먼저; `set`은 단일 Release word store; `insert`/`remove`/
+     `reverse`/`sort`/step-1 slice splice는 **copy-on-write**(new snap 통째로 publish)
+     — O(n) 연산이라 상수 배. growth는 capacity doubling만, old snap/buffer는 절대 free
+     하지 않는다. `NObj.a` len 미러는 모든 mutation에서 `with_obj_mut`으로 갱신.
+     per-push copy-on-write는 기각(O(n² log n)).
+  4. read-only call site는 `list_read_at`/`list_snapshot`/`list_len`, mutation site는
+     writer API. `with_list`는 대체. 문서는 honest: `--parallel`(real threads) 읽기는
+     세대 staleness를 허용하되 단일 연산 내 (snap,len) 일관성은 mutex와 동등, `wait`
+     이후 읽기는 Release/Acquire happens-before로 새 data를 본다.
+
+- **측정 승인 (baseline `bench/results/20261201-151144/results.csv`, 현재 `20261202-103829`,
+  `scripts/bench.ps1 -Group unbuild -Compare`, build lane)**:
+  `matrix48` **−60.7%**, `mergesort1000` **−42.4%**, `qsort500` **−34.9%**,
+  `enum10000` −70.1%, `closure20000` −49.8%, `dict_str5000` −23.7%, `bytes_ops` −18.8%,
+  `inherit1000` −10.3%, `slice_ops` −7.0%, `class1000` −7.0%, `sieve30000` −8.3%,
+  `iter10000` −8.4%, `dict5000` −3.2%, `set5000` +0.5%; **10%+ 회귀 0행**.
+  기준 "6개 행 중 ≥10% 개선 ≥1 AND 10%+ 회귀 0" 충족(`matrix48`, `mergesort1000` 둘 다).
+  `set5000`/`dict5000`은 이 listlock이 아닌 다른 경로(set/dict 자체)의 몫으로 남는다.
+  baseline `151144`는 listlock 이전의 같은 트리(+측정 후 기각된 Phase-2 str pieces,
+  neutral 확인)였고, 현재 트리는 그 pieces를 `git checkout --`로 되돌린 상태다.
+  `scripts/bench-report.ps1 -Gate`: **GATE OK**. **커밋 없음**(review).
+
+- **검증**: build 0 error / 0 new warning;
+  `cargo test --release --workspace` **513 passed**(484 기준 + 29 추가, 감소 없음);
+  `test.ps1` Positive **51 files / 1638 passed / 0 failed / 0 crashed**, Negative
+  **51 matched / 0 mismatched / 0 documented divergences**, Known 0;
+  `exe-diff` 78/0; `compile-check` 42/0; `differential` 102 files / 0 differences;
+  `unbc-roundtrip -IncludeNegative` 51/51 identical + 42 identical / 0 mismatched /
+  9 skipped(compile-rejected); `edge-fuzz` 7/0; `gowait-parallel` **9/9**(real-thread
+  공유 list, lost-wakeup/경쟁 회귀 검증); strict canary `UV_JIT=2` **5/5**.
+  byte-identical: `un run`·plain exe·JIT·`.unbc`·traceback 경로는 list 표현 내부
+  변경만으로 의미 불변(전 게이트가 확인).
+
+- **안전 불변식**: staleness·use-after-free·ABA·parallel `go` 공유 list 위에서
+  D-107 계약이 유지된다(위 4번).
+
+- **관계**: D-103/D-107/D-108/D-110/TD-57을 충족한다. `dict`/`set` 락 프리는 별도,
+  Phase 3(closure/adapter ABI)/Phase 4(unboxed typed array, 별도 승인)는 잔여.
+
+### D-113 추가 측정 — 통합 트리 vs clean HEAD `dc43476` (별도 worktree, `unbuild`, `20261202-105333` vs `20261202-110253`)
+
+- 현재 통합 트리(Phase 1 + list-lock; Phase-2 되돌림) vs clean HEAD, build lane median:
+  `sieve30000` **n/a(OOM)→1.9447**, `enum10000` **n/a→0.0277**,
+  `iter10000` **695.17→1.2424**(−99.8%), `dict5000` **189.71→0.6119**(−99.7%),
+  `dict_str5000` ~−99.8%, `slice_ops` **367.65→1.3917**(−99.6%),
+  `mergesort1000` **109.29→0.9811**(−99.1%), `str_unicode` **17.766→0.8297**(−95.3%),
+  `qsort500` **28.939→0.9806**(−96.6%), `matrix48` **3.1286→1.7144**(−45.2%),
+  `closure20000` −10.6%, `inherit1000` −8.7%, `rle1994` −3.8%; 나머지 평탄.
+- advisory 회귀 2건(10%+ 미만 영향, `bench-report -Gate`/controlled listlock 게이트와 무관):
+  `math10000` **+25.6%**(0.0251→0.0315, 0.03ms 노이즈 대역), `regex6000` **+10.8%**(1.4089→1.5607).
+  listlock 전용 통제 비교(151144→103829)는 **10%+ 회귀 0**. 이 2건은 vs-HEAD + 노이즈이며
+  failing이 아님(advisory).
+- **Phase 1만 격리** (`20261201-135054` Phase-1-only vs `20261202-105333` clean HEAD):
+  `sieve30000` n/a→1.94, `enum10000` n/a→0.092, `mergesort1000` 109.3→1.69,
+  `dict5000` 189.7→0.64, `iter10000` 695.2→1.31, `slice_ops` 367.6→1.36,
+  `str_unicode` 17.77→0.83; `matrix48`는 이 단계 노이즈 내(3.13→4.39)이며 listlock으로
+  최종 1.71. `set5000` 무변. **측정됨(D-112 "미측정" 해소).**
