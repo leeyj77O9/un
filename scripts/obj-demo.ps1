@@ -93,7 +93,7 @@ fn fib(n) -> int
 
 io.write(fib(10))
 '@ -Encoding ascii
-    & $Exe build --embed $embedSrc -o embed_fib.exe
+    & $Exe build --embed --allow-dynamic $embedSrc -o embed_fib.exe
     if ($LASTEXITCODE -ne 0) { exit 1 }
     $out3 = & .\embed_fib.exe
     Write-Host "obj-demo (un build --embed): $out3"
