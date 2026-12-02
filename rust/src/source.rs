@@ -58,7 +58,6 @@ impl Source {
         position - self.line_starts[line - 1] + 1
     }
     pub fn get_line_start(&self, position: usize) -> usize {
-        let position = position.min(self.code.len());
         self.line_starts[self.get_line(position) - 1]
     }
     pub fn get_line_text(&self, position: usize) -> String {
