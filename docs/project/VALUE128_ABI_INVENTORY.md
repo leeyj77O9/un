@@ -178,7 +178,7 @@ unchanged: the v128 sibling only converts at the ABI boundary.
 | Symbol | Classification | Task 7 action |
 |---|---|---|
 | `unrt_go(func_index: i64, caps: *const u64, cap_count: usize) -> u64` | value-carrying (word array in + future out) | `unrt_go_v128(.., caps: *const Value128, ..) -> Value128` |
-| `unrt_wait(handle: u64, out_value: *mut u64, out_tag: *mut u64) -> i64` | value-carrying out-param | `unrt_wait_v128(handle: u64, out_value: *mut Value128, out_tag: *mut u64) -> i64`; the tag out-param stays `u64` (it is a tag code, not a value) |
+| `unrt_wait(handle: u64, out_value: *mut u64, out_tag: *mut u64) -> i64` | value-carrying out-param | natcode plain-build parallel calls **`unrt_wait`** (not `unrt_wait_v128`); `unrt_wait.out_tag` stays `*mut u64`. Value128 sibling **`unrt_wait_v128(handle: u64, out_value: *mut Value128, out_tag: *mut u64) -> i64`**; `unrt_wait_v128` has **no generated-code caller** (only NRT-internal tests); `unrt_wait_v128.out_tag` stays `*mut u64` — tag code is not a value; **D-108 verbatim intentional exception**. Separate `rust/src/unrt.rs` `unrt_wait` (`extern "C"`, `*mut u64`, `unvm`/`--embed`) unchanged. **`unrt_wait_v128.out_tag *mut u8` NOT adopted** (Phase3 slice1 `rejected`; needs explicit D-108 superseding). |
 | `unrt_trace(handle: u64, buf: *mut u8, cap: usize) -> u64` | non-value (`u64` is a byte count) | none |
 
 ### `rust/nrt/src/trace.rs`
