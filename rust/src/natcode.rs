@@ -1041,7 +1041,7 @@ struct FnEmit<'a> {
     /// parallel `go`/`wait`; `None` everywhere else so the plain-build object
     /// stream is unchanged.
     unrt_go: Option<cranelift_module::FuncId>,
-    unrt_wait: Option<cranelift_module::FuncId>,
+    unrt_wait_v128: Option<cranelift_module::FuncId>,
     /// Mirrors `emit_internal`'s flag; gates the two emission branches.
     parallel: bool,
     unrt_global_get: Option<cranelift_module::FuncId>,
@@ -1426,10 +1426,10 @@ fn emit_internal<M: Module>(
             Some(types::I64),
         )?)
     } else { None };
-    let unrt_wait = if mode == NativeMode::Obj && parallel {
-        Some(declare_import(
+    let unrt_wait_v128 = if mode == NativeMode::Obj && parallel {
+        Some(declare_v128_import(
             module,
-            "unrt_wait",
+            "unrt_wait_v128",
             vec![types::I64, types::I64, types::I64],
             Some(types::I64),
         )?)
@@ -1778,7 +1778,7 @@ fn emit_internal<M: Module>(
         unrt_obj_closure,
         unrt_call_obj,
         unrt_go,
-        unrt_wait,
+        unrt_wait_v128,
         parallel,
         unrt_global_get,
         unrt_global_set,
@@ -3756,9 +3756,9 @@ fn unbox_obj<M: Module>(
     }
 }
 
-/// Convert the raw u64 slot written by `unrt_wait` into the CLIF type for the
-/// statically known TIR result type (the parallel ABI returns bits, not an
-/// NRT boxed handle, so `unbox_obj` does not apply).
+/// Convert the `Value128.hi` payload written by `unrt_wait_v128` into the CLIF
+/// type for the statically known TIR result type (the parallel ABI returns raw
+/// bits, not an NRT boxed handle, so `unbox_obj` does not apply).
 fn raw_value_for_ty(
     raw: cranelift_codegen::ir::Value,
     ty: TirTy,
@@ -4019,14 +4019,14 @@ fn emit_expr<M: Module>(
                     }
                 }
                 let out_slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 8, 8,
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 16, 8,
                 ));
                 let value_ptr = builder.ins().stack_addr(types::I64, out_slot, 0);
                 let tag_slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
                     cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 8, 8,
                 ));
                 let tag_ptr = builder.ins().stack_addr(types::I64, tag_slot, 0);
-                let wait_id = emitter.unrt_wait.expect("parallel wait import required");
+                let wait_id = emitter.unrt_wait_v128.expect("parallel wait import required");
                 let wait_ref = module.declare_func_in_func(wait_id, builder.func);
                 let wait_call = builder.ins().call(wait_ref, &[handle, value_ptr, tag_ptr]);
                 let status = builder.inst_results(wait_call)[0];
@@ -4046,13 +4046,14 @@ fn emit_expr<M: Module>(
                 // error/trace. Route it through the same gate as every other
                 // NRT call (panic bypasses handlers, regular error is catchable).
                 builder.switch_to_block(wait_err_blk);
-                // `unrt_wait` writes the worker's error object into `out_value`
-                // and installs its trace frames on this thread. Do NOT call
-                // `unrt_take_error` here: it clears the installed frames/site,
-                // which would lose the worker's traceback. Feed the object
-                // straight into the normal gate, which re-parks it in the
-                // thread-local pending cell for `emit_error_dispatch`.
-                let taken = builder.ins().load(types::I64, MemFlagsData::new(), value_ptr, 0);
+                // `unrt_wait_v128` writes the worker's error object into
+                // `Value128.hi` (`out_value`) and installs its trace frames on
+                // this thread. Do NOT call `unrt_take_error` here: it clears the
+                // installed frames/site, which would lose the worker's
+                // traceback. Feed the object straight into the normal gate,
+                // which re-parks it in the thread-local pending cell for
+                // `emit_error_dispatch`.
+                let taken = builder.ins().load(types::I64, MemFlagsData::new(), value_ptr, 8);
                 let gate_blk = builder.create_block();
                 builder.append_block_param(gate_blk, types::I64);
                 let synth_blk = builder.create_block();
@@ -4096,7 +4097,7 @@ fn emit_expr<M: Module>(
                     builder.switch_to_block(cont_blk);
                 }
                 // Regular catchable error: park the object returned by
-                // `unrt_wait` without touching the restored error site. Keep
+                // `unrt_wait_v128` without touching the restored error site. Keep
                 // `emit_error_gate`'s branch shape (err / ok blocks) so the
                 // dispatch terminator and the neutral fall-through value live
                 // in separate blocks.
@@ -4137,7 +4138,7 @@ fn emit_expr<M: Module>(
                         let _ = builder.ins().call(pop_ref, &[]);
                     }
                 }
-                let raw = builder.ins().load(types::I64, MemFlagsData::new(), value_ptr, 0);
+                let raw = builder.ins().load(types::I64, MemFlagsData::new(), value_ptr, 8);
                 let val = raw_value_for_ty(raw, *ret, builder);
                 builder.ins().jump(done_blk, &[val.into()]);
                 builder.seal_block(wait_ok_blk);
