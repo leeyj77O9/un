@@ -11,18 +11,13 @@ pub fn nl() -> &'static str {
 /// Turns a control-flow outcome that escaped a module body into its
 /// diagnostic. The message literals are part of the stderr contract.
 pub fn outcome_error(outcome: &Outcome) -> Option<LangError> {
-    match outcome {
-        Outcome::Return(_, start, length) => {
-            Some(LangError::new(*start, *length, "'->' outside function"))
-        }
-        Outcome::Break(start, length) => {
-            Some(LangError::new(*start, *length, "'break' outside loop"))
-        }
-        Outcome::Skip(start, length) => {
-            Some(LangError::new(*start, *length, "'skip' outside loop"))
-        }
-        _ => None,
-    }
+    let (start, length, message) = match outcome {
+        Outcome::Return(_, start, length) => (*start, *length, "'->' outside function"),
+        Outcome::Break(start, length) => (*start, *length, "'break' outside loop"),
+        Outcome::Skip(start, length) => (*start, *length, "'skip' outside loop"),
+        _ => return None,
+    };
+    Some(LangError::new(start, length, message))
 }
 
 #[derive(Debug, Clone)]
@@ -32,10 +27,7 @@ pub struct Panic {
 }
 impl Panic {
     pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            name: "panic".to_string(),
-            message: message.into(),
-        }
+        Self::named("panic", message)
     }
 
     pub fn named(name: impl Into<String>, message: impl Into<String>) -> Self {
@@ -80,15 +72,12 @@ impl LangError {
     }
 
     pub fn display(&self, source: &Source) -> String {
-        let source: &Source = self.source.as_ref().map(|s| s.as_ref()).unwrap_or(source);
+        let source = self.source.as_deref().unwrap_or(source);
         let line_text = source.get_line_text(self.start);
         let line_start = source.get_line_start(self.start);
 
         let column = self.start as i64 - line_start as i64;
-        let indent = line_text
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .count();
+        let indent = line_text.chars().take_while(|c| c.is_whitespace()).count();
         let display: String = line_text.chars().skip(indent).collect();
         let column = (column - indent as i64).max(0) as usize;
         let caret_len = self.length.max(1);
