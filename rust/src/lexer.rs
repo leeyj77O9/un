@@ -68,17 +68,13 @@ impl<'a> Lexer<'a> {
         }
     }
     fn eof(&self) -> bool {
-        self.index >= self.source.code.len()
+        self.out_of_range(self.index)
     }
     fn out_of_range(&self, pos: usize) -> bool {
         self.source.code.len() <= pos
     }
     fn peek(&self) -> char {
-        if self.eof() {
-            '\0'
-        } else {
-            self.source.code[self.index]
-        }
+        self.peek_at(0)
     }
     fn peek_at(&self, offset: usize) -> char {
         let i = self.index + offset;
@@ -89,15 +85,18 @@ impl<'a> Lexer<'a> {
         }
     }
     fn peek_is(&self, c: char) -> bool {
-        !self.eof() && self.source.code[self.index] == c
+        self.peek() == c
+    }
+    /// Whether `quote quote quote` begins at the current position; the guard
+    /// keeps `self.source.code[self.index + 2]` in bounds.
+    fn at_triple_quote(&self, quote: char) -> bool {
+        !self.out_of_range(self.index + 2)
+            && self.peek_is(quote)
+            && self.source.code[self.index + 1] == quote
+            && self.source.code[self.index + 2] == quote
     }
     fn consume(&mut self, c: char) -> bool {
-        if self.eof() || self.source.code[self.index] != c {
-            false
-        } else {
-            self.index += 1;
-            true
-        }
+        self.consume_pred(|x| x == c)
     }
     fn consume_pred(&mut self, pred: impl Fn(char) -> bool) -> bool {
         if self.eof() || !pred(self.source.code[self.index]) {
@@ -108,11 +107,14 @@ impl<'a> Lexer<'a> {
         }
     }
     fn match_str(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        if self.out_of_range(self.index + chars.len()) {
+        let len = text.chars().count();
+        if self.out_of_range(self.index + len) {
             return false;
         }
-        self.source.code[self.index..self.index + chars.len()] == chars[..]
+        self.source.code[self.index..self.index + len]
+            .iter()
+            .copied()
+            .eq(text.chars())
     }
     fn tok(&mut self, start: usize, typ: TokenType, length: usize) -> Token {
         self.index += length;
@@ -124,42 +126,8 @@ impl<'a> Lexer<'a> {
     pub fn lex(&mut self) -> Result<Vec<Token>, LangError> {
         let mut tokens: Vec<Token> = Vec::new();
         while !self.eof() {
-            if self.line_start {
-                let mut indent = 0;
-                let start = self.index;
-                loop {
-                    if self.consume(' ') {
-                        indent += 1;
-                    } else if self.consume('\t') {
-                        indent += TAB_WIDTH;
-                    } else {
-                        break;
-                    }
-                }
-                if self.peek_is('\n') {
-                    self.index += 1;
-                    tokens.push(Token::new(start, 1, TokenType::NewLine));
-                    self.line_start = true;
-                    continue;
-                }
-                if self.peek_is('#') {
-                    self.line_start = false;
-                    continue;
-                }
-                let current = *self.indents.last().unwrap();
-                if indent > current {
-                    self.indents.push(indent);
-                    tokens.push(Token::new(start, indent, TokenType::Indent));
-                } else {
-                    while indent < *self.indents.last().unwrap() {
-                        self.indents.pop();
-                        tokens.push(Token::new(start, 0, TokenType::Dedent));
-                    }
-                    if indent != *self.indents.last().unwrap() {
-                        return Err(self.error(start, "invalid indentation"));
-                    }
-                }
-                self.line_start = false;
+            if self.line_start && self.lex_line_start(&mut tokens)? {
+                continue;
             }
             if self.consume('\n') {
                 if self.group_depth > 0 {
@@ -213,6 +181,48 @@ impl<'a> Lexer<'a> {
         tokens.push(Token::new(self.index, 0, TokenType::Eof));
         Ok(tokens)
     }
+    /// Handles the start-of-line phase: consume leading ` `/`\t`, emit
+    /// `NewLine`/`Indent`/`Dedent`, track `line_start`. Returns `Ok(true)`
+    /// when the caller must `continue` the main loop (blank line / comment),
+    /// `Ok(false)` when scanning the line body should proceed.
+    fn lex_line_start(&mut self, tokens: &mut Vec<Token>) -> Result<bool, LangError> {
+        let mut indent = 0;
+        let start = self.index;
+        loop {
+            if self.consume(' ') {
+                indent += 1;
+            } else if self.consume('\t') {
+                indent += TAB_WIDTH;
+            } else {
+                break;
+            }
+        }
+        if self.peek_is('\n') {
+            self.index += 1;
+            tokens.push(Token::new(start, 1, TokenType::NewLine));
+            self.line_start = true;
+            return Ok(true);
+        }
+        if self.peek_is('#') {
+            self.line_start = false;
+            return Ok(true);
+        }
+        let current = *self.indents.last().unwrap();
+        if indent > current {
+            self.indents.push(indent);
+            tokens.push(Token::new(start, indent, TokenType::Indent));
+        } else {
+            while indent < *self.indents.last().unwrap() {
+                self.indents.pop();
+                tokens.push(Token::new(start, 0, TokenType::Dedent));
+            }
+            if indent != *self.indents.last().unwrap() {
+                return Err(self.error(start, "invalid indentation"));
+            }
+        }
+        self.line_start = false;
+        Ok(false)
+    }
     fn get_string_token(&mut self) -> Result<Token, LangError> {
         let start = self.index;
         let quote = if self.consume('"') {
@@ -240,11 +250,7 @@ impl<'a> Lexer<'a> {
                     self.index += 1;
                     return Ok(Token::new(start, self.index - start, TokenType::String));
                 }
-            } else if !self.out_of_range(self.index + 2)
-                && self.peek_is(quote)
-                && self.source.code[self.index + 1] == quote
-                && self.source.code[self.index + 2] == quote
-            {
+            } else if self.at_triple_quote(quote) {
                 self.index += 3;
                 return Ok(Token::new(start, self.index - start, TokenType::String));
             }
@@ -293,11 +299,7 @@ impl<'a> Lexer<'a> {
                     self.index += 1;
                     return Ok(Token::new(start, self.index - start, TokenType::Bytes));
                 }
-            } else if !self.out_of_range(self.index + 2)
-                && self.peek_is(quote)
-                && self.source.code[self.index + 1] == quote
-                && self.source.code[self.index + 2] == quote
-            {
+            } else if self.at_triple_quote(quote) {
                 self.index += 3;
                 return Ok(Token::new(start, self.index - start, TokenType::Bytes));
             }
@@ -331,11 +333,7 @@ impl<'a> Lexer<'a> {
                     self.index += 1;
                     return Ok(Token::new(start, self.index - start, TokenType::FString));
                 }
-            } else if !self.out_of_range(self.index + 2)
-                && self.peek_is('`')
-                && self.source.code[self.index + 1] == '`'
-                && self.source.code[self.index + 2] == '`'
-            {
+            } else if self.at_triple_quote('`') {
                 self.index += 3;
                 return Ok(Token::new(start, self.index - start, TokenType::FString));
             }
@@ -394,19 +392,19 @@ impl<'a> Lexer<'a> {
                 if !self.read_digits(|c| c.is_ascii_hexdigit(), start)? {
                     return Err(self.error(start, "expected hex digit"));
                 }
-                return self.validate_number(start, is_float);
+                return self.validate_number(start, false);
             }
             if self.consume('b') || self.consume('B') {
                 if !self.read_digits(|c| c == '0' || c == '1', start)? {
                     return Err(self.error(start, "expected binary digit"));
                 }
-                return self.validate_number(start, is_float);
+                return self.validate_number(start, false);
             }
             if self.consume('o') || self.consume('O') {
                 if !self.read_digits(|c| ('0'..='7').contains(&c), start)? {
                     return Err(self.error(start, "expected octal digit"));
                 }
-                return self.validate_number(start, is_float);
+                return self.validate_number(start, false);
             }
             self.index -= 1;
         }
@@ -476,7 +474,7 @@ impl<'a> Lexer<'a> {
             "_" => TokenType::Underscore,
             _ => TokenType::Identifier,
         };
-        Ok(Token::new(start, text.chars().count(), typ))
+        Ok(Token::new(start, self.index - start, typ))
     }
     fn get_operator_token(&mut self) -> Result<Token, LangError> {
         let start = self.index;
