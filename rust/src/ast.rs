@@ -104,15 +104,7 @@ impl Node {
         }
     }
     pub fn with_op(start: usize, length: usize, kind: NodeKind, op: TokenType, children: Vec<Node>) -> Self {
-        Self {
-            start,
-            length,
-            kind,
-            op: Some(op),
-            children,
-            value: None,
-            annotations: None,
-        }
+        Self::with_children(start, length, kind, Some(op), children)
     }
     pub fn with_children(start: usize, length: usize, kind: NodeKind, op: Option<TokenType>, children: Vec<Node>) -> Self {
         Self {
