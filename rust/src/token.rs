@@ -152,24 +152,8 @@ impl TokenType {
     /// Assignment operators accepted by the parser, including plain `=` and
     /// `:=`. The set is exactly the parser's historical one: `?=` is absent.
     pub fn is_assignment_operator(&self) -> bool {
-        matches!(
-            self,
-            TokenType::Assign
-                | TokenType::ColonAssign
-                | TokenType::PlusAssign
-                | TokenType::MinusAssign
-                | TokenType::AsteriskAssign
-                | TokenType::SlashAssign
-                | TokenType::DoubleSlashAssign
-                | TokenType::DoubleAsteriskAssign
-                | TokenType::PercentAssign
-                | TokenType::BAndAssign
-                | TokenType::BOrAssign
-                | TokenType::BXorAssign
-                | TokenType::LeftShiftAssign
-                | TokenType::RightShiftAssign
-                | TokenType::DoubleQuestionAssign
-        )
+        matches!(self, TokenType::Assign | TokenType::ColonAssign)
+            || self.as_compound_binary().is_some()
     }
 
     /// Binary operator produced when desugaring a compound assignment.
