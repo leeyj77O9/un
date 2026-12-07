@@ -1,4 +1,4 @@
-﻿
+
 pub(crate) mod transfer;
 
 pub use self::transfer::dump_register_plan;
@@ -2503,16 +2503,50 @@ pub(crate) fn jit_call(
     assert!(args.len() == entry.arity as usize);
     crate::jit_cache::JIT_NATIVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp_mark = crate::runtime::int_class::temp_mark();
+    #[cfg(target_arch = "wasm32")]
+    type F0 = unsafe extern "C" fn(*mut i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F1 = unsafe extern "C" fn(*mut i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F2 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F3 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F4 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F5 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F6 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F7 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F8 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F9 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(target_arch = "wasm32")]
+    type F10 = unsafe extern "C" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+
+    #[cfg(not(target_arch = "wasm32"))]
     type F0 = unsafe extern "sysv64" fn(*mut i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F1 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F2 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F3 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F4 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F5 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F6 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F7 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F8 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F9 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+    #[cfg(not(target_arch = "wasm32"))]
     type F10 = unsafe extern "sysv64" fn(*mut i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
     let mut out = [0i64; 2];
     let ptr = out.as_mut_ptr();

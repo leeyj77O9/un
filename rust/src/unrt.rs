@@ -964,24 +964,60 @@ pub extern "C" fn unrt_obj_none() -> u64 {
 // imported here.
 
 /// Full-range Int value word; no heap box and no overflow fallback (D-110).
+///
+/// `extern "sysv64"` on native (D-108); wasm32 does not support `sysv64`,
+/// so `wasm32-unknown-unknown` uses `extern "C"`. Symbol name, parameters,
+/// return type, and behavior are unchanged; `VmValue128` is `#[repr(C)]`.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_int(v: i64) -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_INT, v)
+}
+
+/// Full-range Int value word; no heap box and no overflow fallback (D-110).
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_int(v: i64) -> crate::runtime::obj::VmValue128 {
     crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_INT, v)
 }
 
 /// Float value word carrying the exact `f64` bit pattern (NaN / `-0.0` / ±Inf).
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_float(v: f64) -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_FLOAT, v.to_bits() as i64)
+}
+
+/// Float value word carrying the exact `f64` bit pattern (NaN / `-0.0` / ±Inf).
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_float(v: f64) -> crate::runtime::obj::VmValue128 {
     crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_FLOAT, v.to_bits() as i64)
 }
 
 /// Bool value word; `hi` holds `0` or `1`.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_bool(v: i64) -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_BOOL, (v != 0) as i64)
+}
+
+/// Bool value word; `hi` holds `0` or `1`.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_bool(v: i64) -> crate::runtime::obj::VmValue128 {
     crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_BOOL, (v != 0) as i64)
 }
 
 /// None value word; no payload.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_none() -> crate::runtime::obj::VmValue128 {
+    crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_NONE, 0)
+}
+
+/// None value word; no payload.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_none() -> crate::runtime::obj::VmValue128 {
     crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_NONE, 0)
@@ -989,6 +1025,17 @@ pub extern "sysv64" fn unrt_none() -> crate::runtime::obj::VmValue128 {
 
 /// Value128-accepting form of `unrt_obj_int` for generated code not yet
 /// migrated to scalar words. The decode goes through the D-110 boundary.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_obj_int_v128(
+    v: crate::runtime::obj::VmValue128,
+) -> u64 {
+    to_raw(crate::runtime::obj::obj_from_value(v))
+}
+
+/// Value128-accepting form of `unrt_obj_int` for generated code not yet
+/// migrated to scalar words. The decode goes through the D-110 boundary.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_obj_int_v128(
     v: crate::runtime::obj::VmValue128,
@@ -997,6 +1044,16 @@ pub extern "sysv64" fn unrt_obj_int_v128(
 }
 
 /// Value128-accepting form of `unrt_obj_float`, bit-exact.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_obj_float_v128(
+    v: crate::runtime::obj::VmValue128,
+) -> u64 {
+    to_raw(crate::runtime::obj::obj_from_value(v))
+}
+
+/// Value128-accepting form of `unrt_obj_float`, bit-exact.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_obj_float_v128(
     v: crate::runtime::obj::VmValue128,
@@ -1009,6 +1066,21 @@ pub extern "sysv64" fn unrt_obj_float_v128(
 /// clones, `value_from_obj` borrows, and the temporary clone is dropped at
 /// the end of the arm. The word is `Copy`/non-owning, so no strong ref is
 /// transferred into it — the caller still owns `o`.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_value_from_obj(o: u64) -> crate::runtime::obj::VmValue128 {
+    match crate::runtime::obj::obj_from_raw(o) {
+        Some(obj) => crate::runtime::obj::value_from_obj(&obj),
+        None => crate::runtime::obj::VmValue128::new(crate::jit_cache::TAG_PTR, 0),
+    }
+}
+
+/// Borrow an owned raw handle and encode it as a canonical value word.
+/// **Does not consume the input handle** (D-110 fix round 1): `obj_from_raw`
+/// clones, `value_from_obj` borrows, and the temporary clone is dropped at
+/// the end of the arm. The word is `Copy`/non-owning, so no strong ref is
+/// transferred into it — the caller still owns `o`.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_value_from_obj(o: u64) -> crate::runtime::obj::VmValue128 {
     match crate::runtime::obj::obj_from_raw(o) {
@@ -1021,6 +1093,17 @@ pub extern "sysv64" fn unrt_value_from_obj(o: u64) -> crate::runtime::obj::VmVal
 /// Heap words are borrowed, so `obj_from_value` clones without consuming the
 /// word and `to_raw` transfers that clone out. The caller owns the returned
 /// handle and is responsible for releasing it; the word remains reusable.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn unrt_obj_from_value(v: crate::runtime::obj::VmValue128) -> u64 {
+    to_raw(crate::runtime::obj::obj_from_value(v))
+}
+
+/// Decode a value word back into a NEW owned raw handle for legacy consumers.
+/// Heap words are borrowed, so `obj_from_value` clones without consuming the
+/// word and `to_raw` transfers that clone out. The caller owns the returned
+/// handle and is responsible for releasing it; the word remains reusable.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "sysv64" fn unrt_obj_from_value(v: crate::runtime::obj::VmValue128) -> u64 {
     to_raw(crate::runtime::obj::obj_from_value(v))
