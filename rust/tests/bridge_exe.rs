@@ -68,6 +68,20 @@ fn root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// Plain (`un build`) exes need the Windows GNU toolchain's mingw linker
+/// (`rust/src/main.rs`), so the exe comparison only runs on Windows. The ABI
+/// assertions above still run on every platform.
+fn exe_comparison_supported() -> bool {
+    if cfg!(windows) {
+        true
+    } else {
+        eprintln!(
+            "skipping plain-exe comparison: `un build` requires the Windows GNU toolchain"
+        );
+        false
+    }
+}
+
 fn un_exe() -> std::path::PathBuf {
     std::env::var_os("UN_BRIDGE_EXE")
         .map(std::path::PathBuf::from)
@@ -98,6 +112,9 @@ fn unrt_value_word_bridges_and_plain_exe_match_interpreter() {
 
     // exe-diff pattern: one fixture, scalar + list + caught error, through
     // `un run` and a plain (no-VM) exe, compared byte-for-byte.
+    if !exe_comparison_supported() {
+        return;
+    }
     let root = root();
     let exe = un_exe();
     assert!(exe.is_file(), "missing executable: {}", exe.display());
@@ -149,6 +166,9 @@ fn three_frame_error_word_and_output_match_plain_exe() {
     assert_eq!(unrt::unrt_take_error(), 0, "pending slot must be empty after take");
     drop(consume(taken));
 
+    if !exe_comparison_supported() {
+        return;
+    }
     let root = root();
     let exe = un_exe();
     assert!(exe.is_file(), "missing executable: {}", exe.display());
