@@ -6131,7 +6131,14 @@ mod tests {
     fn exported_adapter_keeps_single_word_fastcall() {
         let module = test_module();
         let sig = legacy_signature(&module, &scalar_fn(), NativeMode::Obj, false);
-        assert_eq!(sig.call_conv, CallConv::WindowsFastcall);
+        // `extern "C"` `un_main` adapter uses the platform C calling
+        // convention: `WindowsFastcall` on Windows, `SystemV` elsewhere.
+        let expected_call_conv = if cfg!(windows) {
+            CallConv::WindowsFastcall
+        } else {
+            CallConv::SystemV
+        };
+        assert_eq!(sig.call_conv, expected_call_conv);
         assert_eq!(sig.params.len(), 1, "single Int word on the legacy boundary");
         assert_eq!(sig.returns.len(), 1, "single Int payload on the legacy boundary");
         assert!(sig.params.iter().chain(sig.returns.iter())

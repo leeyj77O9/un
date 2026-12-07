@@ -1402,7 +1402,7 @@ main()
 "#;
 
     fn output(cmd: &mut Command) -> (Vec<u8>, Vec<u8>, i32) {
-        let out = cmd.output().expect("un.exe must be runnable");
+        let out = cmd.output().expect("un executable must be runnable");
         (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
     }
 
@@ -1591,7 +1591,12 @@ main()
             .to_path_buf();
         let exe = std::env::var_os("UN_BRIDGE_EXE")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| root.join("rust/target/release/un.exe"));
+            .unwrap_or_else(|| {
+                root.join("rust").join("target").join("release").join(format!(
+                    "un{}",
+                    std::env::consts::EXE_SUFFIX
+                ))
+            });
         assert!(exe.is_file(), "missing executable: {}", exe.display());
         let tmp = std::env::temp_dir().join(format!(
             "un_vm_bridge_{}_{}",
@@ -1662,7 +1667,12 @@ main()
             .to_path_buf();
         let exe = std::env::var_os("UN_BRIDGE_EXE")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| root.join("rust/target/release/un.exe"));
+            .unwrap_or_else(|| {
+                root.join("rust").join("target").join("release").join(format!(
+                    "un{}",
+                    std::env::consts::EXE_SUFFIX
+                ))
+            });
         assert!(exe.is_file(), "missing executable: {}", exe.display());
         let tmp = std::env::temp_dir().join(format!(
             "un_three_frame_{}_{}",
