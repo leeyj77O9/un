@@ -1709,7 +1709,14 @@ fn emit_internal<M: Module>(
     let error_route_blk = if propagate_error { propagate_blk } else { defer_drain_blk };
     let defer_flushes = collect_defer_flushes(f);
 
-    builder.switch_to_block(body_entry);
+    // `fid_enter == None` returns `body_entry == entry`; `entry` is already
+    // active and (unterminated) not filled, which `switch_to_block` rejects.
+    // Only switch when a separate `body_entry` was created and `entry` was
+    // already terminated (`brif` / `emit_internal_return` above). No semantic
+    // change; release `debug_assert`s hide this on non-debug builds.
+    if body_entry != entry {
+        builder.switch_to_block(body_entry);
+    }
     let mut emitter = FnEmit {
         internal_fids,
         fns,
