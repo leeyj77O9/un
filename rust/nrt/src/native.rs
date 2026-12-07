@@ -1364,7 +1364,15 @@ pub extern "C" fn unrt_call_native(
             std::str::from_utf8_unchecked(std::slice::from_raw_parts(member, member_len)),
         )
     };
-    let vals = unsafe { std::slice::from_raw_parts(args, argc) };
+    // `slice::from_raw_parts` requires a non-null, aligned pointer even for an
+    // empty slice; callers pass `null`/dangling `args` when `argc == 0`
+    // (e.g. `set.new`, zero-argument native calls). Only read `argc` words
+    // when there are any; `argc == 0` dispatches an empty argument list.
+    let vals = if argc == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(args, argc) }
+    };
     dispatch(m, name, vals)
 }
 
